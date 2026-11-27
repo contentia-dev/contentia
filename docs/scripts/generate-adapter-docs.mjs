@@ -28,6 +28,68 @@ export const REPOSITORY_TYPES = [
   { field: 'assets', title: 'Assets' },
 ];
 
+/**
+ * Adapter categories, in the order the Adapters page lists them. Every adapter in `adapters.yaml`
+ * names one by `id`.
+ */
+export const CATEGORIES = [
+  {
+    id: 'files',
+    title: 'Files and the browser',
+    note: 'A directory on disk, a WebDAV share, or storage inside the browser itself.',
+  },
+  {
+    id: 'object',
+    title: 'Object and blob storage',
+    note: 'Buckets and blob containers: content lives as objects, served from wherever the store runs.',
+  },
+  {
+    id: 'sql',
+    title: 'SQL databases',
+    note: 'Drizzle reaches every SQL dialect it speaks; the others talk to a database over its HTTP API.',
+  },
+  {
+    id: 'nosql',
+    title: 'NoSQL and multi-model',
+    note: 'Document, columnar and multi-model databases, each through its own query language.',
+  },
+  {
+    id: 'kv-graph-search',
+    title: 'Key-value, graph and search',
+    note: 'Key-value stores, graph databases, search indexes and time series behind the same contract.',
+  },
+  {
+    id: 'git',
+    title: 'Git hosts',
+    note: 'A repository as the content store: every save is a commit.',
+  },
+  {
+    id: 'headless',
+    title: 'Headless CMSes',
+    note: 'Content that already lives in another CMS, read and written through one API.',
+  },
+  {
+    id: 'collab',
+    title: 'Collaboration tools and file hosts',
+    note: 'Where teams already write: documents, drives and boards.',
+  },
+  {
+    id: 'media',
+    title: 'Media services',
+    note: 'Image hosts with their own delivery URLs and transformations.',
+  },
+  {
+    id: 'decentralized',
+    title: 'Decentralized and directories',
+    note: 'Content-addressed networks, the social web and directory servers.',
+  },
+  {
+    id: 'remote',
+    title: 'Another Contentia server',
+    note: 'Repositories that forward to a Contentia JSON:API server elsewhere.',
+  },
+];
+
 const SOURCE_URL = 'https://github.com/contentia-dev/contentia/blob/develop';
 const KEY_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const LINK_RE = /(!?\[[^\]]*\]\()([^)\s]+)((?:\s+"[^"]*")?\))/g;
@@ -49,6 +111,9 @@ export function readAdapters(rootDir, file = join(rootDir, 'adapters.yaml')) {
     if (seen.has(adapter.key)) throw new Error(`${where}: duplicate key`);
     seen.add(adapter.key);
     if (typeof adapter.name !== 'string' || !adapter.name) throw new Error(`${where}: "name" is required`);
+    if (!CATEGORIES.some(c => c.id === adapter.category)) {
+      throw new Error(`${where}: "category" must be one of ${CATEGORIES.map(c => c.id).join(', ')}`);
+    }
     for (const field of ['icon', 'iconDark']) {
       if (field === 'iconDark' && adapter.iconDark === undefined) continue;
       if (typeof adapter[field] !== 'string' || !adapter[field].endsWith('.svg')) {
@@ -143,16 +208,27 @@ function adapterPage(rootDir, adapter) {
   ].join('\n');
 }
 
+/** The adapters grouped by category, in {@link CATEGORIES} order; empty categories are left out. */
+export function adaptersByCategory(adapters) {
+  return CATEGORIES
+    .map(category => ({ category, adapters: adapters.filter(a => a.category === category.id) }))
+    .filter(group => group.adapters.length > 0);
+}
+
+/** One table per category, each under a heading with the category's note. */
 export function adapterList(adapters) {
   const header = `|  | Adapter | ${REPOSITORY_TYPES.map(t => t.title).join(' | ')} |`;
   const divider = `| - | - | ${REPOSITORY_TYPES.map(() => ':-:').join(' | ')} |`;
-  const rows = adapters.map(adapter => {
-    const cells = REPOSITORY_TYPES.map(({ field, title }) =>
-      adapter[field] === undefined ? '' : `[${title}](./${adapter.key}#${field})`
-    );
-    return `| ${iconMarkdown(adapter)} | [${adapter.name}](./${adapter.key}) | ${cells.join(' | ')} |`;
+  const sections = adaptersByCategory(adapters).map(({ category, adapters: members }) => {
+    const rows = members.map(adapter => {
+      const cells = REPOSITORY_TYPES.map(({ field, title }) =>
+        adapter[field] === undefined ? '' : `[${title}](./${adapter.key}#${field})`
+      );
+      return `| ${iconMarkdown(adapter)} | [${adapter.name}](./${adapter.key}) | ${cells.join(' | ')} |`;
+    });
+    return [`### ${category.title} {#${category.id}}`, '', category.note, '', header, divider, ...rows].join('\n');
   });
-  return [header, divider, ...rows, ''].join('\n');
+  return sections.join('\n\n') + '\n';
 }
 
 /** A row of linked adapter logos, for pages that point at the Adapters section. */
@@ -191,7 +267,14 @@ export function generateAdapterDocs({ rootDir, docsRoot }) {
   writeFileSync(join(generatedDir, 'logos.md'), adapterLogos(adapters));
   writeFileSync(
     join(generatedDir, 'sidebar.json'),
-    JSON.stringify(adapters.map(a => ({ key: a.key, text: a.name, link: `/adapters/${a.key}` })), null, 2) + '\n',
+    JSON.stringify(
+      adaptersByCategory(adapters).map(({ category, adapters: members }) => ({
+        text: category.title,
+        items: members.map(a => ({ key: a.key, text: a.name, link: `/adapters/${a.key}` })),
+      })),
+      null,
+      2,
+    ) + '\n',
   );
   return { adapterCount: adapters.length };
 }

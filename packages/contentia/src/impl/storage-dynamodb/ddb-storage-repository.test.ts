@@ -1,0 +1,254 @@
+import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import { runStorageRepositoryContract } from 'contentia/storage/testing';
+import { describe, expect, it } from 'vitest';
+
+import { DdbStorageRepository } from './ddb-storage-repository.js';
+import { ddbContractCase, inMemoryDynamoDBCommands, InMemoryDynamoDBDocumentClient } from './testing/index.js';
+
+runStorageRepositoryContract(ddbContractCase);
+
+const TABLE = 'storage-table';
+
+const setup = (options: { partitionPrefix?: string, maxPageItems?: number } = {}) => {
+  const client = new InMemoryDynamoDBDocumentClient({
+    tables: { [TABLE]: { partitionKey: 'PK', sortKey: 'SK' } },
+    maxPageItems: options.maxPageItems,
+  });
+  const makeRepo = (partitionPrefix = options.partitionPrefix ?? 'STORAGE#') =>
+    new DdbStorageRepository({
+      client,
+      commands: inMemoryDynamoDBCommands,
+      tableName: TABLE,
+      partitionPrefix,
+      serializerRegistry: {
+        md: {
+          format: { mediaType: 'text/markdown' } as never,
+          serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
+          deserializeDocumentFileContents: async raw => ({ body: raw }),
+        },
+      },
+      defaultFileExtension: 'md',
+    });
+  const rows = client.table(TABLE);
+
+  const partition = (pk: string) => {
+    let rowsInPartition = rows.get(pk);
+    if (!rowsInPartition) rows.set(pk, rowsInPartition = new Map());
+    return rowsInPartition;
+  };
+  const seedFile = (parent: string, name: string, content = '', extension = 'md'): void => {
+    const pk = `STORAGE#${parent}`;
+    partition(pk).set(name, {
+      PK: pk,
+      SK: name,
+      Type: 'file',
+      Content: content,
+      Extension: extension,
+      CreatedAt: new Date('2026-05-01').toISOString(),
+      UpdatedAt: new Date('2026-05-01').toISOString(),
+      ETag: `etag-seed-${parent}-${name}`,
+    });
+  };
+  const seedFolder = (parent: string, name: string): void => {
+    const pk = `STORAGE#${parent}`;
+    partition(pk).set(name, {
+      PK: pk,
+      SK: name,
+      Type: 'folder',
+      CreatedAt: new Date('2026-05-01').toISOString(),
+      UpdatedAt: new Date('2026-05-01').toISOString(),
+      ETag: `etag-seed-folder-${parent}-${name}`,
+    });
+  };
+
+  return { client, repo: makeRepo(), makeRepo, rows, seedFile, seedFolder };
+};
+
+const listAll = { depth: 1, pagination: { offset: 0, limit: 100 } };
+
+describe('DdbStorageRepository listing', () => {
+  it('sorts numeric filenames naturally and strips extensions', async () => {
+    const { repo, seedFile, seedFolder } = setup();
+    seedFolder('', 'root-marker'); // satisfy folderExists for root
+    seedFile('', '1.md');
+    seedFile('', '2.md');
+    seedFile('', '10.md');
+    seedFile('', '11.md');
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.listAtomSummaries('', listAll));
+
+    expect(collected.data.map(s => s.key)).toEqual(['1', '2', '10', '11', 'root-marker']);
+  });
+
+  it('classifies files as object-summary and folders as folder-summary', async () => {
+    const { repo, seedFile, seedFolder } = setup();
+    seedFolder('', 'notes');
+    seedFile('notes', 'a.md');
+    seedFile('', 'top.md');
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.listAtomSummaries('', listAll));
+    const byKey = Object.fromEntries(collected.data.map(s => [s.key, s.type] as const));
+    expect(byKey).toEqual({ notes: 'folder-summary', top: 'object-summary' });
+  });
+
+  it('reports a missing folder as a recoverable NotFoundError, not a fatal failure', async () => {
+    const { repo } = setup();
+    const collected = await ContentiaStream.runPromiseCollect(repo.listAtomSummaries('does/not/exist', listAll));
+    expect(collected.data).toEqual([]);
+    expect(collected.recoverableErrors).toHaveLength(1);
+    expect(collected.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+  });
+
+  it('follows LastEvaluatedKey through every Query page', async () => {
+    const { client, repo, seedFile } = setup({ maxPageItems: 2 });
+    for (const name of ['a.md', 'b.md', 'c.md', 'd.md', 'e.md']) seedFile('', name);
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.listAtomSummaries('', listAll));
+
+    expect(collected.data.map(s => s.key)).toEqual(['a', 'b', 'c', 'd', 'e']);
+    const queries = client.sent.filter(c => c instanceof inMemoryDynamoDBCommands.QueryCommand) as Array<
+      InstanceType<typeof inMemoryDynamoDBCommands.QueryCommand>
+    >;
+    expect(queries.some(q => q.input.ExclusiveStartKey !== undefined)).toBe(true);
+  });
+});
+
+describe('DdbStorageRepository reads', () => {
+  it('resolves an extension-free key to its own row, not a dotted sibling', async () => {
+    const { repo, seedFile } = setup();
+    // `begins_with(SK, "v1.")` matches all three rows; only `v1.md` is `v1`.
+    seedFile('', 'v1.2.md', 'two');
+    seedFile('', 'v1.10.md', 'ten');
+    seedFile('', 'v1.md', 'one');
+
+    const object = await ContentiaTask.runPromise(repo.getObject('v1'));
+    expect(object.content).toEqual({ body: 'one' });
+    expect((await ContentiaTask.runPromise(repo.getObject('v1.2'))).content).toEqual({ body: 'two' });
+  });
+
+  it('finds a row that sits past the first Query page', async () => {
+    const { repo, seedFile } = setup({ maxPageItems: 1 });
+    seedFile('', 'a.b.md', 'b');
+    seedFile('', 'a.c.md', 'c');
+    seedFile('', 'a.md', 'a'); // sorts after both siblings ('b' < 'c' < 'm'): page 3
+
+    const object = await ContentiaTask.runPromise(repo.getObject('a'));
+    expect(object.content).toEqual({ body: 'a' });
+  });
+
+  it('creates an object whose key is a dotted sibling of an existing one', async () => {
+    const { repo } = setup();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'v1.2', content: { body: 'two' } }));
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'v1', content: { body: 'one' } }),
+    );
+    expect(created.content).toEqual({ body: 'one' });
+  });
+
+  it('reads with ConsistentRead so a write is visible to the readback after it', async () => {
+    const { client, repo } = setup();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b', content: { body: 'x' } }));
+    await ContentiaStream.runPromiseCollect(repo.listAtomSummaries('a', listAll));
+
+    const { GetCommand, QueryCommand } = inMemoryDynamoDBCommands;
+    const reads = client.sent.filter(c => c instanceof GetCommand || c instanceof QueryCommand) as Array<
+      InstanceType<typeof GetCommand> | InstanceType<typeof QueryCommand>
+    >;
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.every(c => c.input.ConsistentRead === true)).toBe(true);
+  });
+});
+
+describe('DdbStorageRepository CRUD round-trip', () => {
+  it('creates, reads, updates and deletes an object', async () => {
+    const { repo, rows } = setup();
+
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'hi' } }),
+    );
+    expect(created.key).toBe('hello');
+    expect(created.content).toEqual({ body: 'hi' });
+    expect(created.metadata?.extension).toBe('md');
+    expect(created.metadata?.revisionId).toBeTruthy();
+    expect(rows.get('STORAGE#')?.get('hello.md')).toBeTruthy();
+
+    const updated = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'hello', content: { body: 'updated' } }),
+    );
+    expect(updated.content).toEqual({ body: 'updated' });
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['hello']));
+    expect(removed.data).toEqual(['hello']);
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(rows.get('STORAGE#')?.get('hello.md')).toBeUndefined();
+  });
+
+  it('createObject auto-creates ancestor folder markers for deep keys', async () => {
+    const { repo, rows } = setup();
+    await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'a/b/c', content: { body: 'deep' } }),
+    );
+    expect(rows.get('STORAGE#')?.get('a')?.Type).toBe('folder');
+    expect(rows.get('STORAGE#a')?.get('b')?.Type).toBe('folder');
+    expect(rows.get('STORAGE#a/b')?.get('c.md')?.Type).toBe('file');
+  });
+
+  it('rejects a second createObject for the same key', async () => {
+    const { repo } = setup();
+    await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    await expect(
+      ContentiaTask.runPromise(
+        repo.createObject({ type: 'object', key: 'hello', content: { body: 'two' } }),
+      ),
+    ).rejects.toThrow(/already exists/i);
+  });
+
+  it('createFolder writes a folder marker that subsequent listings expose', async () => {
+    const { repo, rows } = setup();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    expect(rows.get('STORAGE#')?.get('notes')?.Type).toBe('folder');
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.listAtomSummaries('', listAll));
+    expect(collected.data.map(s => s.key)).toEqual(['notes']);
+    expect(collected.data[0].type).toBe('folder-summary');
+  });
+
+  it('refuses to delete a non-empty folder (recoverable warning, not fatal)', async () => {
+    const { repo, rows } = setup();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'x' } }),
+    );
+
+    const attempt = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(attempt.data).toEqual([]);
+    expect(attempt.done.skipped).toBe(1);
+    expect(attempt.recoverableErrors).toHaveLength(1);
+    expect(rows.get('STORAGE#')?.get('notes')).toBeTruthy();
+  });
+});
+
+describe('DdbStorageRepository multi-tenant', () => {
+  it('honours partitionPrefix — tenants never see each other', async () => {
+    const { makeRepo, rows } = setup();
+    const tenantA = makeRepo('TENANT_A#');
+    const tenantB = makeRepo('TENANT_B#');
+
+    await ContentiaTask.runPromise(
+      tenantA.createObject({ type: 'object', key: 'shared', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(
+      tenantB.createObject({ type: 'object', key: 'shared', content: { body: 'b' } }),
+    );
+
+    const a = await ContentiaTask.runPromise(tenantA.getObject('shared'));
+    const b = await ContentiaTask.runPromise(tenantB.getObject('shared'));
+    expect(a.content).toEqual({ body: 'a' });
+    expect(b.content).toEqual({ body: 'b' });
+    expect(rows.has('TENANT_A#')).toBe(true);
+    expect(rows.has('TENANT_B#')).toBe(true);
+  });
+});

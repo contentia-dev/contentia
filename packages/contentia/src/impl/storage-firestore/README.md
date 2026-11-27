@@ -1,0 +1,118 @@
+# Cloud Firestore
+
+`contentia/storage/firestore` is a `StorageRepository` on Cloud Firestore, using the Firestore REST
+API over `fetch`. Every folder is a Firestore document that owns an `items` subcollection of its
+children, so listing a folder is one native subcollection `GET` rather than a prefix scan. It runs
+anywhere `fetch` does.
+
+```bash
+pnpm add contentia
+```
+
+## Usage
+
+```ts
+import { jsonSerializer } from 'contentia/serializers/json';
+import { FirestoreStorageRepository } from 'contentia/storage/firestore';
+
+const repo = new FirestoreStorageRepository({
+  auth: {
+    accessToken: process.env.GCP_ACCESS_TOKEN!,
+    // or: tokenProvider: () => mintFreshGcpAccessToken(),
+  },
+  projectId: 'my-gcp-project',
+  serializerRegistry: { json: jsonSerializer },
+  defaultFileExtension: 'json',
+});
+```
+
+### Options
+
+| Option                 | Required | Default                               | Description                                                                                            |
+| ---------------------- | -------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `auth`                 | yes      | —                                     | `{ accessToken }` or `{ tokenProvider }` (called before every request), plus optional extra `headers`. |
+| `projectId`            | yes      | —                                     | The GCP project id.                                                                                    |
+| `serializerRegistry`   | yes      | —                                     | Maps file extension → `StorageSerializer`, same as every other `StorageRepository`.                    |
+| `defaultFileExtension` | yes      | —                                     | Extension used for new objects when no other extension is determined. A leading `.` is stripped.       |
+| `databaseId`           | no       | `'(default)'`                         | The Firestore database.                                                                                |
+| `rootCollection`       | no       | `'contentia'`                         | Top-level collection that every key lives under.                                                       |
+| `itemsCollection`      | no       | `'items'`                             | Name of the subcollection that holds a folder's children.                                              |
+| `determineExtension`   | no       | `defaultDetermineExtension`           | Overrides how the extension of a new object is chosen.                                                 |
+| `apiUrl`               | no       | `https://firestore.googleapis.com/v1` | API base URL.                                                                                          |
+| `fetch`                | no       | `globalThis.fetch`                    | Custom `fetch`, for tests and non-standard runtimes.                                                   |
+
+### Auth
+
+The repository sends the token as `Authorization: Bearer …` and never refreshes it itself; pass a
+`tokenProvider` to hand it fresh tokens. Firestore accepts two kinds:
+
+- A Google OAuth2 access token, for example for a service account. Access is governed by IAM and
+  bypasses Firestore security rules.
+- A Firebase Authentication ID token. Requests are evaluated against your security rules, and a
+  denied request fails with `ForbiddenError`.
+
+## Path mapping
+
+Firestore alternates `collection / document / collection / document / ...`. The repository maps each
+`/`-separated key segment onto a document, with folders as `_type: 'folder'` marker documents and
+files as documents named `<segment>.<extension>`:
+
+```
+Key / atom              Wire path
+"" (root)               contentia                               (collection)
+folder hello            contentia/hello                         (document)
+file hello/world        contentia/hello/items/world.json        (document)
+folder a/b              contentia/a/items/b                     (document)
+file a/b/c              contentia/a/items/b/items/c.json        (document)
+```
+
+Listing `a/b` is one `GET contentia/a/items/b/items`, which returns only its direct children.
+Writing an object creates marker documents for any missing parent folders.
+
+### Document layout
+
+Each document carries reserved fields, converted to and from Firestore's typed values with the
+exported `toFirestoreFields` / `fromFirestoreFields`:
+
+```
+_type       'file' | 'folder'
+_extension  on-server file extension                    (files only)
+_content    serialized object content (string)          (files only)
+```
+
+Firestore's own `createTime` / `updateTime` become `createdAt` / `updatedAt`.
+
+### Key segments
+
+Each key segment must match `^[A-Za-z0-9._-]+$` (exported as `SEGMENT_REGEX`) and must not have the
+form `__*__`, which Firestore reserves. Other keys fail up front with `BadRequestError`. Sanitize
+keys on the way in if your editors produce human-readable names.
+
+## Behaviour notes
+
+- **`revisionId`** is the document's `updateTime`. Writes are unconditional `PATCH`es that replace
+  the whole document, so the last writer wins.
+- **Deletes.** `removeAtoms` deletes one document at a time. It refuses to delete a non-empty folder
+  or the root, reporting either as a recoverable `ForbiddenError`.
+- **Missing folders.** Listing a folder with no marker document returns `total: 0` with a
+  recoverable `NotFoundError`.
+- **Capabilities.** Pagination is in-memory offset/page slicing over the full subcollection listing.
+  Cursor pagination and `subscribeChanges` are not supported.
+
+## Errors
+
+| HTTP                 | Contentia error           |
+| -------------------- | ------------------------- |
+| 401                  | `AuthenticationError`     |
+| 403                  | `ForbiddenError`          |
+| 404                  | `NotFoundError`           |
+| 409 / 412            | `VersionMismatchError`    |
+| 429                  | `TooManyRequestsError`    |
+| 5xx, network failure | `ServiceUnavailableError` |
+| Other                | `InternalError`           |
+
+## What this does not do
+
+- No real-time listeners. `onSnapshot` is not part of the storage contract; use the Firestore SDK
+  directly for it.
+- No transactions or batched writes.

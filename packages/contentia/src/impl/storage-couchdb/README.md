@@ -1,0 +1,130 @@
+# CouchDB
+
+`contentia/storage/couchdb` is a `StorageRepository` on an
+[Apache CouchDB](https://couchdb.apache.org/) database, over CouchDB's HTTP API. It works against
+Apache CouchDB, IBM Cloudant and other CouchDB-compatible servers, and only needs `fetch`, so it
+runs on Node, Bun, Deno, Cloudflare Workers and in the browser.
+
+```bash
+pnpm add contentia
+```
+
+## Usage
+
+```ts
+import { markdownSerializer } from 'contentia/serializers/markdown';
+import { CouchDbDataSource, CouchDbStorageRepository } from 'contentia/storage/couchdb';
+
+const dataSource = new CouchDbDataSource({
+  url: 'https://example.cloudant.com/cms',
+  auth: {
+    basic: { username: 'admin', password: process.env.COUCH_PASSWORD! },
+    // or `cookie`, `authorizationHeader`, or `headerProvider`
+  },
+});
+
+const repo = new CouchDbStorageRepository({
+  dataSource,
+  serializerRegistry: { md: markdownSerializer },
+  defaultFileExtension: 'md',
+});
+
+await repo.createObject({ key: 'notes/hello', content: { body: 'hi' } });
+await repo.removeAtoms(['notes/hello']).collect();
+```
+
+`CouchDbDataSource` takes `url` (the server URL including the database name), `auth` and an optional
+`fetch`. `CouchDbStorageRepository` takes `dataSource`, `serializerRegistry`,
+`defaultFileExtension`, and optionally `ignoreList` (default
+`['**/.keep', '**/.DS_Store', '**/Thumbs.db', '**/desktop.ini', '**/.catalog', '**/.contentia']`,
+see [ignore lists](../../domain/storage/README.md#ignore-lists)) and `determineExtension`.
+
+## Document shape
+
+Each Contentia object is one CouchDB document, and each folder is one with `type: 'folder'`. The
+`_id` is the key (with the extension, for files), `parent` is the containing folder path, and `name`
+is the last path segment without extension.
+
+```json
+// File: key = "notes/hello"
+{
+  "_id":       "notes/hello.md",
+  "_rev":      "1-abc…",
+  "type":      "file",
+  "parent":    "notes",
+  "name":      "hello",
+  "extension": "md",
+  "content":   "..."
+}
+
+// Folder: key = "notes"
+{
+  "_id":    "notes",
+  "_rev":   "1-def…",
+  "type":   "folder",
+  "parent": "",
+  "name":   "notes"
+}
+```
+
+`metadata.revisionId` is the document's `_rev`. Documents store no timestamps, so `createdAt` and
+`updatedAt` are the time of the read.
+
+## Operation mapping
+
+| Contentia operation         | CouchDB call(s)                                                                                                                                |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getObject(key)`            | `POST /_find {selector: {type, parent, name}}`                                                                                                 |
+| `createObject(key, …)`      | `POST /_find` (probe), then `PUT /{id}`                                                                                                        |
+| `updateObject(key, …)`      | `POST /_find` (reads `_rev`), then `PUT /{id}` with that `_rev`                                                                                |
+| `createOrUpdateObject`      | The same as `updateObject` when the probe finds a document, otherwise as `createObject`                                                        |
+| `createFolder(key)`         | `HEAD /{id}`, then `PUT /{id}` if missing                                                                                                      |
+| `removeAtoms([k₁…kₙ])`      | One `POST /_find` for all file keys, two more `POST /_find` per key that isn't a file (folder document, children), then one `POST /_bulk_docs` |
+| `listAtomSummaries(folder)` | `POST /_find {selector: {parent: folder}}` per folder level                                                                                    |
+| `getCapabilities()`         | No I/O.                                                                                                                                        |
+
+`{id}` is the whole `_id`, URL-encoded: `notes/hello.md` is requested as `/notes%2Fhello.md`,
+because CouchDB reads a raw `/` as `/{doc}/{attachment}`.
+
+`removeAtoms` deletes all resolved files and empty folders in one `_bulk_docs` request with
+`_deleted: true` markers. A non-empty folder is reported as a recoverable `ForbiddenError` and a
+missing key as a recoverable `NotFoundError`.
+
+## Auth
+
+```ts
+new CouchDbDataSource({
+  url: BASE,
+  auth: {
+    basic: { username, password }, // HTTP Basic
+    cookie: 'AuthSession=…', // from POST /_session; refreshing it is up to you
+    authorizationHeader: 'Bearer <iam-token>', // Cloudant IAM, etc.
+    headerProvider: async () => ({ Authorization: '…' }),
+  },
+});
+```
+
+At least one is required. `headerProvider` replaces all the others when present. Otherwise
+`authorizationHeader` takes precedence over `basic`, and `cookie` is sent alongside either.
+
+## Caveats
+
+- **The repository never creates indexes.** Without a Mango index, CouchDB answers `_find` with a
+  full scan and a warning. Create indexes on `parent` and on `(type, parent, name)`:
+  ```bash
+  curl -X POST $BASE/_index -d '{"index": {"fields": ["parent"]}}'
+  curl -X POST $BASE/_index -d '{"index": {"fields": ["type", "parent", "name"]}}'
+  ```
+- **Folders.** Listings show only folders that have a folder document, made by `createFolder`.
+  Writing `notes/hello` does not create a `notes` folder document. `getFolder` does find a folder
+  that has no document but has children.
+- **Revisions.** `updateObject` writes with the `_rev` it has just read, so a concurrent write in
+  between makes CouchDB answer 409, which surfaces as `EntryAlreadyExistsError`.
+- **`_bulk_docs` is atomic per document, not per batch.** One document can be deleted while another
+  conflicts. Conflicts are reported as recoverable errors and counted as skipped.
+- **Listing size.** Each folder level is one `_find` with `limit: 1000`; bookmarks are not followed.
+  Pagination is in-memory offset/page slicing over that result. Cursor pagination and
+  `subscribeChanges` are not supported.
+- **Errors.** HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, 404 → `NotFoundError`, 409 →
+  `EntryAlreadyExistsError`, 429 → `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, anything
+  else → `InternalError`.

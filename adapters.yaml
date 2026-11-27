@@ -4,6 +4,8 @@
 #   key       unique, stable identifier — also the docs URL (/adapters/<key>). Matches the CLI's
 #             `backend` name and the `contentia/storage/<key>` subpath where those exist.
 #   name      display name
+#   category  where the Adapters page lists it; one of the ids in CATEGORIES in
+#             docs/scripts/generate-adapter-docs.mjs
 #   icon      path (from the repo root) to the adapter's SVG, shown in light mode
 #   iconDark  optional: the SVG for dark mode, for logos that disappear on a dark background.
 #             Defaults to `icon`.
@@ -13,78 +15,331 @@
 #
 # Paths are repo-relative so the adapters can live anywhere (core subpaths or their own packages).
 
-- key: github
-  name: GitHub
-  icon: packages/contentia/src/impl/storage-github/icon.svg
-  iconDark: packages/contentia/src/impl/storage-github/icon-dark.svg
-  storage: packages/contentia/src/impl/storage-github
-
-- key: gitlab
-  name: GitLab
-  icon: packages/contentia/src/impl/storage-gitlab/icon.svg
-  storage: packages/contentia/src/impl/storage-gitlab
-
-- key: bitbucket
-  name: Bitbucket
-  icon: packages/contentia/src/impl/storage-bitbucket/icon.svg
-  iconDark: packages/contentia/src/impl/storage-bitbucket/icon-dark.svg
-  storage: packages/contentia/src/impl/storage-bitbucket
-
-- key: github-cdn
-  name: GitHub CDN
-  icon: packages/contentia/src/impl/storage-github-cdn/icon.svg
-  storage: packages/contentia/src/impl/storage-github-cdn
-
-- key: r2
-  name: Cloudflare R2
-  icon: packages/contentia/src/impl/storage-r2/icon.svg
-  storage: packages/contentia/src/impl/storage-r2
-  assets: packages/contentia/src/impl/assets-r2
-
-- key: s3
-  name: S3-compatible
-  icon: packages/contentia/src/impl/storage-s3/icon.svg
-  iconDark: packages/contentia/src/impl/storage-s3/icon-dark.svg
-  storage: packages/contentia/src/impl/storage-s3
-
-- key: drizzle
-  name: Drizzle ORM
-  icon: packages/contentia/src/impl/storage-drizzle/icon.svg
-  storage: packages/contentia/src/impl/storage-drizzle
-  documents: packages/contentia/src/impl/documents-drizzle
-
 - key: fs
   name: Filesystem
+  category: files
   icon: packages/contentia/src/impl/storage-fs/icon.svg
   iconDark: packages/contentia/src/impl/storage-fs/icon-dark.svg
   storage: packages/contentia/src/impl/storage-fs
 
 - key: web-fs
   name: Browser File System
+  category: files
   icon: packages/contentia/src/impl/storage-web-fs/icon.svg
   iconDark: packages/contentia/src/impl/storage-web-fs/icon-dark.svg
   storage: packages/contentia/src/impl/storage-web-fs
 
 - key: web
   name: Web Storage
+  category: files
   icon: packages/contentia/src/impl/storage-web/icon.svg
   iconDark: packages/contentia/src/impl/storage-web/icon-dark.svg
   storage: packages/contentia/src/impl/storage-web
 
 - key: webdav
   name: WebDAV
+  category: files
   icon: packages/contentia/src/impl/storage-webdav/icon.svg
   iconDark: packages/contentia/src/impl/storage-webdav/icon-dark.svg
   storage: packages/contentia/src/impl/storage-webdav
 
 - key: obsidian
   name: Obsidian
+  category: files
   icon: packages/contentia/src/impl/documents-obsidian/icon.svg
   documents: packages/contentia/src/impl/documents-obsidian
   assets: packages/contentia/src/impl/assets-obsidian
 
+- key: r2
+  name: Cloudflare R2
+  category: object
+  icon: packages/contentia/src/impl/storage-r2/icon.svg
+  storage: packages/contentia/src/impl/storage-r2
+  assets: packages/contentia/src/impl/assets-r2
+
+- key: s3
+  name: S3-compatible
+  category: object
+  icon: packages/contentia/src/impl/storage-s3/icon.svg
+  iconDark: packages/contentia/src/impl/storage-s3/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-s3
+  assets: packages/contentia/src/impl/assets-s3
+
+- key: azure-blob
+  name: Azure Blob Storage
+  category: object
+  icon: packages/contentia/src/impl/storage-azure-blob/icon.svg
+  iconDark: packages/contentia/src/impl/storage-azure-blob/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-azure-blob
+
+- key: b2
+  name: Backblaze B2
+  category: object
+  icon: packages/contentia/src/impl/storage-b2/icon.svg
+  storage: packages/contentia/src/impl/storage-b2
+
+- key: vercel-blob
+  name: Vercel Blob
+  category: object
+  icon: packages/contentia/src/impl/storage-vercel-blob/icon.svg
+  iconDark: packages/contentia/src/impl/storage-vercel-blob/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-vercel-blob
+
+- key: drizzle
+  name: Drizzle ORM
+  category: sql
+  icon: packages/contentia/src/impl/storage-drizzle/icon.svg
+  storage: packages/contentia/src/impl/storage-drizzle
+  documents: packages/contentia/src/impl/documents-drizzle
+
+- key: d1
+  name: Cloudflare D1
+  category: sql
+  icon: packages/contentia/src/impl/storage-d1/icon.svg
+  storage: packages/contentia/src/impl/storage-d1
+
+- key: libsql
+  name: libSQL / Turso
+  category: sql
+  icon: packages/contentia/src/impl/storage-libsql/icon.svg
+  storage: packages/contentia/src/impl/storage-libsql
+
+- key: postgrest
+  name: PostgREST
+  category: sql
+  icon: packages/contentia/src/impl/storage-postgrest/icon.svg
+  storage: packages/contentia/src/impl/storage-postgrest
+
+- key: mongodb
+  name: MongoDB
+  category: nosql
+  icon: packages/contentia/src/impl/storage-mongodb/icon.svg
+  storage: packages/contentia/src/impl/storage-mongodb
+
+- key: dynamodb
+  name: Amazon DynamoDB
+  category: nosql
+  icon: packages/contentia/src/impl/storage-dynamodb/icon.svg
+  iconDark: packages/contentia/src/impl/storage-dynamodb/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-dynamodb
+
+- key: couchdb
+  name: CouchDB
+  category: nosql
+  icon: packages/contentia/src/impl/storage-couchdb/icon.svg
+  storage: packages/contentia/src/impl/storage-couchdb
+
+- key: firestore
+  name: Cloud Firestore
+  category: nosql
+  icon: packages/contentia/src/impl/storage-firestore/icon.svg
+  storage: packages/contentia/src/impl/storage-firestore
+
+- key: convex
+  name: Convex
+  category: nosql
+  icon: packages/contentia/src/impl/storage-convex/icon.svg
+  storage: packages/contentia/src/impl/storage-convex
+
+- key: surrealdb
+  name: SurrealDB
+  category: nosql
+  icon: packages/contentia/src/impl/storage-surrealdb/icon.svg
+  storage: packages/contentia/src/impl/storage-surrealdb
+
+- key: arangodb
+  name: ArangoDB
+  category: nosql
+  icon: packages/contentia/src/impl/storage-arangodb/icon.svg
+  storage: packages/contentia/src/impl/storage-arangodb
+
+- key: gel
+  name: Gel
+  category: nosql
+  icon: packages/contentia/src/impl/storage-gel/icon.svg
+  iconDark: packages/contentia/src/impl/storage-gel/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-gel
+
+- key: clickhouse
+  name: ClickHouse
+  category: nosql
+  icon: packages/contentia/src/impl/storage-clickhouse/icon.svg
+  storage: packages/contentia/src/impl/storage-clickhouse
+
+- key: upstash-redis
+  name: Upstash Redis
+  category: kv-graph-search
+  icon: packages/contentia/src/impl/storage-upstash-redis/icon.svg
+  storage: packages/contentia/src/impl/storage-upstash-redis
+
+- key: etcd
+  name: etcd
+  category: kv-graph-search
+  icon: packages/contentia/src/impl/storage-etcd/icon.svg
+  storage: packages/contentia/src/impl/storage-etcd
+
+- key: neo4j
+  name: Neo4j
+  category: kv-graph-search
+  icon: packages/contentia/src/impl/storage-neo4j/icon.svg
+  storage: packages/contentia/src/impl/storage-neo4j
+
+- key: algolia
+  name: Algolia
+  category: kv-graph-search
+  icon: packages/contentia/src/impl/storage-algolia/icon.svg
+  storage: packages/contentia/src/impl/storage-algolia
+
+- key: meilisearch
+  name: Meilisearch
+  category: kv-graph-search
+  icon: packages/contentia/src/impl/storage-meilisearch/icon.svg
+  storage: packages/contentia/src/impl/storage-meilisearch
+
+- key: influxdb
+  name: InfluxDB
+  category: kv-graph-search
+  icon: packages/contentia/src/impl/storage-influxdb/icon.svg
+  storage: packages/contentia/src/impl/storage-influxdb
+
+- key: github
+  name: GitHub
+  category: git
+  icon: packages/contentia/src/impl/storage-github/icon.svg
+  iconDark: packages/contentia/src/impl/storage-github/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-github
+
+- key: gitlab
+  name: GitLab
+  category: git
+  icon: packages/contentia/src/impl/storage-gitlab/icon.svg
+  storage: packages/contentia/src/impl/storage-gitlab
+
+- key: bitbucket
+  name: Bitbucket
+  category: git
+  icon: packages/contentia/src/impl/storage-bitbucket/icon.svg
+  iconDark: packages/contentia/src/impl/storage-bitbucket/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-bitbucket
+
+- key: github-cdn
+  name: GitHub CDN
+  category: git
+  icon: packages/contentia/src/impl/storage-github-cdn/icon.svg
+  storage: packages/contentia/src/impl/storage-github-cdn
+
+- key: gist
+  name: GitHub Gist
+  category: git
+  icon: packages/contentia/src/impl/storage-gist/icon.svg
+  iconDark: packages/contentia/src/impl/storage-gist/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-gist
+
+- key: contentful
+  name: Contentful
+  category: headless
+  icon: packages/contentia/src/impl/storage-contentful/icon.svg
+  storage: packages/contentia/src/impl/storage-contentful
+
+- key: sanity
+  name: Sanity
+  category: headless
+  icon: packages/contentia/src/impl/storage-sanity/icon.svg
+  iconDark: packages/contentia/src/impl/storage-sanity/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-sanity
+
+- key: hygraph
+  name: Hygraph
+  category: headless
+  icon: packages/contentia/src/impl/storage-hygraph/icon.svg
+  iconDark: packages/contentia/src/impl/storage-hygraph/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-hygraph
+
+- key: pocketbase
+  name: PocketBase
+  category: headless
+  icon: packages/contentia/src/impl/storage-pocketbase/icon.svg
+  storage: packages/contentia/src/impl/storage-pocketbase
+
+- key: airtable
+  name: Airtable
+  category: headless
+  icon: packages/contentia/src/impl/storage-airtable/icon.svg
+  storage: packages/contentia/src/impl/storage-airtable
+
+- key: notion
+  name: Notion
+  category: collab
+  icon: packages/contentia/src/impl/storage-notion/icon.svg
+  iconDark: packages/contentia/src/impl/storage-notion/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-notion
+
+- key: dropbox
+  name: Dropbox
+  category: collab
+  icon: packages/contentia/src/impl/storage-dropbox/icon.svg
+  storage: packages/contentia/src/impl/storage-dropbox
+
+- key: google-drive
+  name: Google Drive
+  category: collab
+  icon: packages/contentia/src/impl/storage-google-drive/icon.svg
+  storage: packages/contentia/src/impl/storage-google-drive
+
+- key: onedrive
+  name: OneDrive
+  category: collab
+  icon: packages/contentia/src/impl/storage-onedrive/icon.svg
+  iconDark: packages/contentia/src/impl/storage-onedrive/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-onedrive
+
+- key: trello
+  name: Trello
+  category: collab
+  icon: packages/contentia/src/impl/storage-trello/icon.svg
+  storage: packages/contentia/src/impl/storage-trello
+
+- key: cloudinary
+  name: Cloudinary
+  category: media
+  icon: packages/contentia/src/impl/assets-cloudinary/icon.svg
+  assets: packages/contentia/src/impl/assets-cloudinary
+
+- key: cloudflare-images
+  name: Cloudflare Images
+  category: media
+  icon: packages/contentia/src/impl/assets-cloudflare-images/icon.svg
+  assets: packages/contentia/src/impl/assets-cloudflare-images
+
+- key: pinata
+  name: Pinata (IPFS)
+  category: decentralized
+  icon: packages/contentia/src/impl/storage-pinata/icon.svg
+  storage: packages/contentia/src/impl/storage-pinata
+
+- key: solid
+  name: Solid
+  category: decentralized
+  icon: packages/contentia/src/impl/storage-solid/icon.svg
+  iconDark: packages/contentia/src/impl/storage-solid/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-solid
+
+- key: atproto
+  name: AT Protocol
+  category: decentralized
+  icon: packages/contentia/src/impl/storage-atproto/icon.svg
+  storage: packages/contentia/src/impl/storage-atproto
+
+- key: ldap
+  name: LDAP
+  category: decentralized
+  icon: packages/contentia/src/impl/storage-ldap/icon.svg
+  iconDark: packages/contentia/src/impl/storage-ldap/icon-dark.svg
+  storage: packages/contentia/src/impl/storage-ldap
+
 - key: jsonapi-proxy
   name: JSON:API proxy
+  category: remote
   icon: packages/contentia/src/impl/storage-jsonapi-proxy/icon.svg
   iconDark: packages/contentia/src/impl/storage-jsonapi-proxy/icon-dark.svg
   storage: packages/contentia/src/impl/storage-jsonapi-proxy

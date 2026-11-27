@@ -1,0 +1,602 @@
+import * as Effect from 'effect/Effect';
+import * as Result from 'effect/Result';
+
+import {
+  BadRequestError,
+  type ContentiaError,
+  type ContentiaResult,
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+} from 'contentia/core';
+import type {
+  Atom,
+  AtomSummary,
+  Folder,
+  FolderCreate,
+  ListAtomsDone,
+  ListAtomsOptions,
+  RemoveAtomsDone,
+  StorageObject,
+  StorageObjectContent,
+  StorageObjectCreate,
+  StorageObjectUpdate,
+  StorageSerializerRegistry,
+} from 'contentia/storage';
+import {
+  applyPagination,
+  type Capabilities,
+  collectAtomSummariesWithDepth,
+  CompatibilityDate,
+  defaultDetermineExtension,
+  type DetermineExtension,
+  naturalCompare,
+  StorageRepository,
+} from 'contentia/storage';
+import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
+
+import { EtcdDataSource, type EtcdKv, type TxnOp } from './etcd-datasource.js';
+
+export interface EtcdStorageRepositoryOptions {
+  readonly dataSource: EtcdDataSource;
+  /**
+   * Optional key prefix scoping every operation. Default `''`. Multiple
+   * Contentia instances can share an etcd cluster by passing distinct prefixes
+   * (`/contentia/site-a`, `/contentia/site-b`).
+   */
+  readonly basePath?: string;
+  readonly serializerRegistry: StorageSerializerRegistry;
+  readonly defaultFileExtension: string;
+  readonly ignoreList?: readonly string[];
+  readonly determineExtension?: DetermineExtension;
+}
+
+const DEFAULT_IGNORE_LIST = [
+  '**/.keep',
+  '**/.DS_Store',
+  '**/Thumbs.db',
+  '**/desktop.ini',
+  '**/.catalog',
+  '**/.contentia',
+];
+
+const TYPE_FILE = 'file';
+const TYPE_FOLDER = 'folder';
+
+const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
+  Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
+
+const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
+
+/**
+ * The on-wire value stored at each etcd key. JSON-encoded, then base64'd
+ * by the data source on its way to the gateway.
+ */
+interface StoredAtom {
+  readonly type: 'file' | 'folder';
+  readonly extension?: string;
+  readonly content?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+/**
+ * A {@link StorageRepository} backed by an etcd v3 cluster, talking the
+ * JSON gRPC gateway over `fetch`. Key layout encodes the type so a folder
+ * named `notes` and a file named `notes/anything` never collide:
+ *
+ *     /<basePath>/d/<full-path>            ← folder marker
+ *     /<basePath>/f/<full-path>.<ext>      ← file
+ *
+ * Three traits shape it:
+ *
+ *  - **Prefix-scan via `[key, range_end)` pair.** etcd has no `?prefix=`
+ *    parameter; instead you compute the smallest key strictly greater
+ *    than every key beginning with `prefix` (increment the last byte of
+ *    `prefix` — `/` → `0`). The helper {@link prefixRangeEnd} encapsulates
+ *    that idiom.
+ *
+ *  - **Atomic multi-key delete via `Txn`.** `removeAtoms(N)` packs N
+ *    `requestDeleteRange` ops into one `Txn.success` array. etcd
+ *    transactions are linearisable — either all N deletes commit or none
+ *    do. The HTTP wire shape is **one** POST regardless of N.
+ *
+ *  - **Real MVCC revisions surface as `revisionId`.** Every etcd key
+ *    carries `mod_revision` — a monotonic cluster-global revision
+ *    incremented on each mutation. The repository plumbs this into
+ *    `metadata.revisionId`.
+ */
+export class EtcdStorageRepository extends StorageRepository {
+  private readonly dataSource: EtcdDataSource;
+  private readonly serializerRegistry: StorageSerializerRegistry;
+  private readonly defaultFileExtension: string;
+  private readonly availableExtensions: readonly string[];
+  private readonly basePath: string;
+  private readonly isIgnored: IgnoreMatcher;
+  private readonly determineExtension: DetermineExtension;
+
+  constructor(options: EtcdStorageRepositoryOptions) {
+    super();
+    const {
+      dataSource,
+      basePath = '',
+      serializerRegistry,
+      defaultFileExtension,
+      ignoreList = DEFAULT_IGNORE_LIST,
+      determineExtension = defaultDetermineExtension,
+    } = options;
+
+    this.dataSource = dataSource;
+    this.basePath = stripSlashes(basePath);
+    this.serializerRegistry = serializerRegistry;
+    this.defaultFileExtension = defaultFileExtension.startsWith('.')
+      ? defaultFileExtension.slice(1)
+      : defaultFileExtension;
+    this.availableExtensions = Object.keys(serializerRegistry);
+    this.determineExtension = determineExtension;
+    this.isIgnored = compileIgnoreList(ignoreList);
+  }
+
+  // ───────────────────────── key shaping ─────────────────────────
+
+  private rootPrefix(): string {
+    return this.basePath === '' ? '/' : `/${this.basePath}/`;
+  }
+
+  private folderKey(key: string): string {
+    const k = stripSlashes(key);
+    return `${this.rootPrefix()}d/${k}`;
+  }
+
+  private filePrefix(key: string): string {
+    const k = stripSlashes(this.stripExtension(key));
+    return `${this.rootPrefix()}f/${k}`;
+  }
+
+  private fileKey(key: string, extension: string): string {
+    return `${this.filePrefix(key)}.${extension}`;
+  }
+
+  private stripExtension(key: string): string {
+    for (const ext of this.availableExtensions) {
+      if (key.endsWith(`.${ext}`)) return key.slice(0, -(ext.length + 1));
+    }
+    return key;
+  }
+
+  private resolveExtension(key: string, metadata: StorageObject['metadata'] | undefined): string {
+    const requested = this.determineExtension(key, {
+      metadata,
+      defaultExtension: this.defaultFileExtension,
+    });
+    if (requested && this.serializerRegistry[requested]) return requested;
+    return this.defaultFileExtension;
+  }
+
+  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
+    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
+    const serializer = this.serializerRegistry[ext];
+    if (!serializer) {
+      throw new BadRequestError(
+        `No serializer found for file extension: .${ext}. `
+          + `Available formats: ${this.availableExtensions.join(', ')}`,
+      );
+    }
+    return serializer.serializeDocumentFileContents(content, {});
+  }
+
+  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
+    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
+    const serializer = this.serializerRegistry[ext];
+    if (!serializer) {
+      throw new BadRequestError(
+        `No serializer found for file extension: .${ext}. `
+          + `Available formats: ${this.availableExtensions.join(', ')}`,
+      );
+    }
+    return serializer.deserializeDocumentFileContents(raw, {});
+  }
+
+  /**
+   * Resolve an extension-free key to its `(etcd-key, EtcdKv)` pair via a
+   * single prefix scan of `/<base>/f/<key>.` — the dot suffix prevents
+   * matching `notes/foo` against `notes/foo/bar.md`.
+   */
+  private async resolveFile(key: string): Promise<{ etcdKey: string, kv: EtcdKv, extension: string } | null> {
+    const prefix = `${this.filePrefix(key)}.`;
+    const scanned = await this.dataSource.listPrefix(prefix);
+    if (Result.isFailure(scanned)) return null;
+    for (const kv of scanned.success) {
+      // Tail after the prefix must be exactly `<ext>` — no slashes (would
+      // mean a deeper subkey, not this key).
+      const tail = kv.key.slice(prefix.length);
+      if (tail.includes('/')) continue;
+      if (this.availableExtensions.includes(tail)) {
+        return { etcdKey: kv.key, kv, extension: tail };
+      }
+    }
+    return null;
+  }
+
+  // ───────────────────────── contract methods ─────────────────────────
+
+  getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
+    return ContentiaTask.make<StorageObject>(() =>
+      Effect.gen({ self: this }, function*() {
+        const resolved = yield* Effect.promise(() => this.resolveFile(key));
+        if (!resolved) {
+          return yield* Effect.fail(new NotFoundError(`etcd key not found: ${key}`));
+        }
+        const stored = yield* Effect.try({
+          try: () => JSON.parse(resolved.kv.value) as StoredAtom,
+          catch: () => new InternalError(`etcd value at ${resolved.etcdKey} is not valid JSON`),
+        });
+        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, stored.content ?? ''));
+        return {
+          type: 'object',
+          key: stripSlashes(key),
+          createdAt: stored.createdAt,
+          updatedAt: stored.updatedAt,
+          content,
+          metadata: { extension: resolved.extension, revisionId: resolved.kv.modRevision },
+        } satisfies StorageObject;
+      })
+    );
+  }
+
+  getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {
+    return ContentiaTask.make<Folder>(() =>
+      Effect.gen({ self: this }, function*() {
+        const k = stripSlashes(key);
+        if (k === '') {
+          // Root: succeed if anything exists under either /f/ or /d/.
+          const probe = yield* liftResult(this.dataSource.listPrefix(this.rootPrefix(), { limit: 1 }));
+          if (probe.length === 0) {
+            return yield* Effect.fail(new NotFoundError('etcd folder not found: <root>'));
+          }
+          const now = new Date().toISOString();
+          return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
+        }
+        const explicit = yield* liftResult(this.dataSource.get(this.folderKey(k)));
+        if (explicit) {
+          const stored = JSON.parse(explicit.value) as StoredAtom;
+          return {
+            type: 'folder',
+            key: k,
+            createdAt: stored.createdAt,
+            updatedAt: stored.updatedAt,
+          } satisfies Folder;
+        }
+        // Implicit folder — any descendant file under `/f/<k>/`?
+        const childProbe = yield* liftResult(
+          this.dataSource.listPrefix(`${this.filePrefix(k)}/`, { limit: 1 }),
+        );
+        if (childProbe.length > 0) {
+          const now = new Date().toISOString();
+          return { type: 'folder', key: k, createdAt: now, updatedAt: now } satisfies Folder;
+        }
+        return yield* Effect.fail(new NotFoundError(`etcd folder not found: ${k}`));
+      })
+    );
+  }
+
+  getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
+    return ContentiaTask.make<Atom>(emit =>
+      Effect.gen({ self: this }, function*() {
+        const file = yield* Effect.promise(() => this.resolveFile(key));
+        if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
+        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
+        if (Result.isSuccess(folder)) return folder.success;
+        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+      })
+    );
+  }
+
+  createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
+    return ContentiaTask.make<StorageObject>(emit =>
+      Effect.gen({ self: this }, function*() {
+        if (!create.content) {
+          return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
+        }
+        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        if (existing) {
+          return yield* Effect.fail(
+            new EntryAlreadyExistsError(
+              `An object with key "${create.key}" already exists with extension .${existing.extension}`,
+            ),
+          );
+        }
+        const extension = this.resolveExtension(create.key, create.metadata);
+        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const now = new Date().toISOString();
+        const etcdKey = this.fileKey(create.key, extension);
+        const value: StoredAtom = {
+          type: TYPE_FILE,
+          extension,
+          content: serialized,
+          createdAt: now,
+          updatedAt: now,
+        };
+        // Use a `Txn` with `compare: createRevision == 0` to make this
+        // create-only at the cluster level — even if a concurrent writer
+        // raced past `resolveFile`, the Txn won't commit.
+        const txn = yield* liftResult(this.dataSource.txn({
+          compare: [{ target: 'CREATE', key: etcdKey, result: 'EQUAL', createRevision: '0' }],
+          success: [{ requestPut: { key: etcdKey, value: JSON.stringify(value) } }],
+        }));
+        if (!txn.succeeded) {
+          return yield* Effect.fail(
+            new EntryAlreadyExistsError(`etcd CAS lost: ${create.key} was created concurrently`),
+          );
+        }
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
+      })
+    );
+  }
+
+  updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
+    return ContentiaTask.make<StorageObject>(emit =>
+      Effect.gen({ self: this }, function*() {
+        const existing = yield* Effect.promise(() => this.resolveFile(update.key));
+        if (!existing) {
+          return yield* Effect.fail(new NotFoundError(`etcd key not found: ${update.key}`));
+        }
+        if (update.content) {
+          const stored = JSON.parse(existing.kv.value) as StoredAtom;
+          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
+          const newValue: StoredAtom = {
+            ...stored,
+            content: serialized,
+            updatedAt: new Date().toISOString(),
+          };
+          yield* liftResult(this.dataSource.put(existing.etcdKey, JSON.stringify(newValue)));
+        }
+        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
+      })
+    );
+  }
+
+  createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
+    return ContentiaTask.make<StorageObject>(emit =>
+      Effect.gen({ self: this }, function*() {
+        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
+        const serialized = create.content
+          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          : '';
+        const now = new Date().toISOString();
+        const etcdKey = existing?.etcdKey ?? this.fileKey(create.key, extension);
+        const existingStored = existing
+          ? (JSON.parse(existing.kv.value) as StoredAtom)
+          : null;
+        const newValue: StoredAtom = {
+          type: TYPE_FILE,
+          extension,
+          content: serialized,
+          createdAt: existingStored?.createdAt ?? now,
+          updatedAt: now,
+        };
+        yield* liftResult(this.dataSource.put(etcdKey, JSON.stringify(newValue)));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
+      })
+    );
+  }
+
+  createFolder(folderCreate: FolderCreate): ContentiaTask.ContentiaTask<Folder> {
+    return ContentiaTask.make<Folder>(emit =>
+      Effect.gen({ self: this }, function*() {
+        const k = stripSlashes(folderCreate.key);
+        if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
+        const etcdKey = this.folderKey(k);
+        const existing = yield* liftResult(this.dataSource.get(etcdKey));
+        const now = new Date().toISOString();
+        if (!existing) {
+          const value: StoredAtom = { type: TYPE_FOLDER, createdAt: now, updatedAt: now };
+          yield* liftResult(this.dataSource.put(etcdKey, JSON.stringify(value)));
+        }
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
+      })
+    );
+  }
+
+  removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
+    return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
+      Effect.gen({ self: this }, function*() {
+        const cleanKeys = keys.map(s => stripSlashes(s)).filter(s => s !== '');
+        const skipped0 = keys.length - cleanKeys.length;
+        if (cleanKeys.length === 0) {
+          for (let i = 0; i < skipped0; i++) {
+            yield* emit.recoverableError(new BadRequestError('Refusing to delete empty key'));
+          }
+          return { removed: 0, skipped: skipped0 };
+        }
+
+        // ── Round-trip 1: resolve every key to its etcd key, or classify as
+        //    empty/non-empty folder, or truly missing.
+        type ResolvedEntry =
+          | { kind: 'file', key: string, etcdKey: string }
+          | { kind: 'empty-folder', key: string, etcdKey: string }
+          | { kind: 'non-empty-folder', key: string }
+          | { kind: 'missing', key: string };
+
+        const resolved = yield* Effect.promise(async (): Promise<ResolvedEntry[]> => {
+          return await Promise.all(cleanKeys.map(async k => {
+            const r = await this.resolveFile(k);
+            if (r) return { kind: 'file', key: k, etcdKey: r.etcdKey };
+            // Not a file — check for folder (explicit marker or implicit from files).
+            const folderEtcdKey = this.folderKey(k);
+            const [explicitKv, fileChildren, folderChildren] = await Promise.all([
+              this.dataSource.get(folderEtcdKey),
+              this.dataSource.listPrefix(`${this.filePrefix(k)}/`, { limit: 1 }),
+              this.dataSource.listPrefix(`${folderEtcdKey}/`, { limit: 1 }),
+            ]);
+            const isFolder = (Result.isSuccess(explicitKv) && explicitKv.success !== null)
+              || (Result.isSuccess(fileChildren) && fileChildren.success.length > 0)
+              || (Result.isSuccess(folderChildren) && folderChildren.success.length > 0);
+            if (!isFolder) return { kind: 'missing', key: k };
+            // Folder exists — check for children under /d/<k>/ or /f/<k>/.
+            const hasChildren = (Result.isSuccess(fileChildren) && fileChildren.success.length > 0)
+              || (Result.isSuccess(folderChildren) && folderChildren.success.length > 0);
+            if (hasChildren) return { kind: 'non-empty-folder', key: k };
+            return { kind: 'empty-folder', key: k, etcdKey: folderEtcdKey };
+          }));
+        });
+
+        const fileEntries = resolved.filter((r): r is Extract<ResolvedEntry, { kind: 'file' }> => r.kind === 'file');
+        const emptyFolders = resolved.filter(
+          (r): r is Extract<ResolvedEntry, { kind: 'empty-folder' }> => r.kind === 'empty-folder',
+        );
+        const nonEmptyFolders = resolved.filter(r => r.kind === 'non-empty-folder');
+        const missingEntries = resolved.filter(r => r.kind === 'missing');
+
+        // ── Round-trip 2: ONE etcd Txn with N `requestDeleteRange` ops for
+        //    files and empty folders. etcd transactions are linearisable.
+        const deletable = [...fileEntries, ...emptyFolders];
+        if (deletable.length > 0) {
+          const ops: TxnOp[] = deletable.map(f => ({
+            requestDeleteRange: { key: f.etcdKey },
+          }));
+          yield* liftResult(this.dataSource.txn({ success: ops }));
+        }
+
+        for (const f of deletable) yield* emit.data(f.key);
+        for (const f of nonEmptyFolders) {
+          yield* emit.recoverableError(new ForbiddenError(`Refusing to delete non-empty folder "${f.key}"`));
+        }
+        for (const m of missingEntries) {
+          yield* emit.recoverableError(new NotFoundError(`etcd key not found: ${m.key}`));
+        }
+        return { removed: deletable.length, skipped: skipped0 + nonEmptyFolders.length + missingEntries.length };
+      })
+    );
+  }
+
+  listAtomSummaries(
+    folderKey: string,
+    options: ListAtomsOptions,
+  ): ContentiaStream.ContentiaStream<AtomSummary, ListAtomsDone> {
+    return ContentiaStream.make<AtomSummary, ListAtomsDone>(emit =>
+      Effect.gen({ self: this }, function*() {
+        const { summaries, aggregateTotal } = yield* this.collectFilteredSummaries(folderKey, options);
+        if (summaries.length > 0) yield* emit.dataMany(summaries);
+        return { total: aggregateTotal };
+      })
+    );
+  }
+
+  listAtoms(folderKey: string, options: ListAtomsOptions): ContentiaStream.ContentiaStream<Atom, ListAtomsDone> {
+    return ContentiaStream.make<Atom, ListAtomsDone>(emit =>
+      Effect.gen({ self: this }, function*() {
+        const { summaries, aggregateTotal } = yield* this.collectFilteredSummaries(folderKey, options);
+        for (const summary of summaries) {
+          if (summary.type === 'object-summary') {
+            const result = yield* Effect.result(ContentiaTask.runValueForwarding(this.getObject(summary.key), emit));
+            if (Result.isFailure(result)) yield* emit.recoverableError(result.failure);
+            else yield* emit.data(result.success);
+          } else {
+            const result = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(summary.key), emit));
+            if (Result.isFailure(result)) yield* emit.recoverableError(result.failure);
+            else yield* emit.data(result.success);
+          }
+        }
+        return { total: aggregateTotal };
+      })
+    );
+  }
+
+  /**
+   * Two prefix scans — one over `/d/<folder>/` for explicit folder
+   * children, one over `/f/<folder>/` for files. etcd has no client-side
+   * delimiter parameter, so we reconstruct subfolder hierarchy from the
+   * key tail.
+   */
+  private collectFilteredSummaries(
+    folderKey: string,
+    options: ListAtomsOptions,
+  ): Effect.Effect<{ summaries: ReadonlyArray<AtomSummary>, aggregateTotal: number }, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const all = yield* collectAtomSummariesWithDepth(folderKey, key => this.listFolderLevel(key), options.depth);
+      const sorted = [...all].sort((a, b) => naturalCompare(a.key, b.key));
+      const aggregateTotal = sorted.length;
+      return { summaries: applyPagination(sorted, options.pagination), aggregateTotal };
+    });
+  }
+
+  private listFolderLevel(folderKey: string): Effect.Effect<AtomSummary[], ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const k = stripSlashes(folderKey);
+      const dPrefix = k === '' ? `${this.rootPrefix()}d/` : `${this.folderKey(k)}/`;
+      const fPrefix = k === '' ? `${this.rootPrefix()}f/` : `${this.filePrefix(k)}/`;
+
+      const [folders, files] = yield* Effect.all(
+        [
+          liftResult(this.dataSource.listPrefix(dPrefix)),
+          liftResult(this.dataSource.listPrefix(fPrefix)),
+        ],
+        { concurrency: 2 },
+      );
+
+      const seenFiles = new Set<string>();
+      const seenFolders = new Set<string>();
+
+      for (const kv of files) {
+        const tail = kv.key.slice(fPrefix.length);
+        if (tail === '') continue;
+        const slash = tail.indexOf('/');
+        if (slash === -1) {
+          let leaf = tail;
+          for (const ext of this.availableExtensions) {
+            if (leaf.endsWith(`.${ext}`)) {
+              leaf = leaf.slice(0, -(ext.length + 1));
+              break;
+            }
+          }
+          seenFiles.add(leaf);
+        } else {
+          // Deeper file — implies an implicit subfolder at this level.
+          seenFolders.add(tail.slice(0, slash));
+        }
+      }
+      for (const kv of folders) {
+        const tail = kv.key.slice(dPrefix.length);
+        if (tail === '') continue;
+        const slash = tail.indexOf('/');
+        if (slash === -1) seenFolders.add(tail);
+        else seenFolders.add(tail.slice(0, slash));
+      }
+
+      const callerPrefix = k === '' ? '' : `${k}/`;
+      const fileSummaries: AtomSummary[] = [...seenFiles].map(name => ({
+        type: 'object-summary',
+        key: callerPrefix + name,
+      }));
+      const folderSummaries: AtomSummary[] = [...seenFolders].map(name => ({
+        type: 'folder-summary',
+        key: callerPrefix + name,
+      }));
+
+      return [...fileSummaries, ...folderSummaries]
+        .filter(s => !this.isIgnored(s.key));
+    });
+  }
+
+  getCapabilities(): ContentiaTask.ContentiaTask<Capabilities> {
+    return ContentiaTask.succeed<Capabilities>({
+      compatibilityDate: CompatibilityDate.make('2026-05-20'),
+      fileExtensions: {
+        supported: true,
+        description: 'Each object is one etcd key under /f/, with the extension encoded in the key tail.',
+        supportedExtensions: this.serializerRegistry,
+      },
+      pagination: {
+        supported: true,
+        description: 'In-memory slicing over etcd range responses; native `limit` is the only pushdown.',
+        styles: { offset: true, page: true, cursor: false },
+      },
+      changes: unsupportedChanges,
+    });
+  }
+}

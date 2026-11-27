@@ -118,3 +118,39 @@ isIgnored('posts/hello.md'); // false
 - `contentia/storage/jsonapi-proxy` - Storage JSON:API proxy
 - `contentia/storage/web-fs` - Browser File System API (any directory handle: origin-private or
   user-picked)
+- `contentia/storage/airtable` - Airtable base (one record per object)
+- `contentia/storage/algolia` - Algolia index
+- `contentia/storage/arangodb` - ArangoDB (AQL over HTTP)
+- `contentia/storage/atproto` - AT Protocol repository (Bluesky PDS)
+- `contentia/storage/azure-blob` - Azure Blob Storage container (bring your own `ContainerClient`)
+- `contentia/storage/b2` - Backblaze B2 native API (use `contentia/storage/s3` for B2's S3 endpoint)
+- `contentia/storage/clickhouse` - ClickHouse (HTTP interface)
+- `contentia/storage/contentful` - Contentful (Content Management API)
+- `contentia/storage/convex` - Convex deployment
+- `contentia/storage/couchdb` - Apache CouchDB
+- `contentia/storage/d1` - Cloudflare D1
+- `contentia/storage/dropbox` - Dropbox (HTTP API v2)
+- `contentia/storage/dynamodb` - Amazon DynamoDB (bring your own `DynamoDBDocumentClient`)
+- `contentia/storage/etcd` - etcd v3
+- `contentia/storage/firestore` - Cloud Firestore (REST)
+- `contentia/storage/gel` - Gel, formerly EdgeDB (EdgeQL over HTTP)
+- `contentia/storage/gist` - A GitHub Gist
+- `contentia/storage/google-drive` - Google Drive
+- `contentia/storage/hygraph` - Hygraph (GraphQL Content API)
+- `contentia/storage/influxdb` - InfluxDB v2
+- `contentia/storage/ldap` - LDAP directory (bring your own client)
+- `contentia/storage/libsql` - libSQL / Turso over HTTP, no driver
+- `contentia/storage/meilisearch` - Meilisearch index
+- `contentia/storage/mongodb` - MongoDB collection (bring your own driver)
+- `contentia/storage/neo4j` - Neo4j (Cypher over HTTP)
+- `contentia/storage/notion` - Notion pages
+- `contentia/storage/onedrive` - OneDrive / SharePoint via Microsoft Graph
+- `contentia/storage/pinata` - IPFS via Pinata
+- `contentia/storage/pocketbase` - PocketBase
+- `contentia/storage/postgrest` - PostgREST, including Supabase
+- `contentia/storage/sanity` - Sanity dataset
+- `contentia/storage/solid` - Solid Pod (Linked Data Platform)
+- `contentia/storage/surrealdb` - SurrealDB
+- `contentia/storage/trello` - Trello board
+- `contentia/storage/upstash-redis` - Upstash Redis (REST API)
+- `contentia/storage/vercel-blob` - Vercel Blob

@@ -38,14 +38,20 @@ const adapterSidebarFile = resolve(__dirname, 'adapters', 'sidebar.json');
 // Sidebar text is HTML, so the logos (light + dark; custom.css shows one) need the base path.
 // The docs are the whole site: contentia.dev is served from this build's root.
 const base = '/';
+// One collapsed group per adapter category.
 const adapterSidebarItems = existsSync(adapterSidebarFile)
-  ? (JSON.parse(readFileSync(adapterSidebarFile, 'utf8')) as { key: string, text: string, link: string }[]).map(
-    ({ key, text, link }) => ({
+  ? (JSON.parse(readFileSync(adapterSidebarFile, 'utf8')) as {
+    text: string,
+    items: { key: string, text: string, link: string }[],
+  }[]).map(group => ({
+    text: group.text,
+    collapsed: true,
+    items: group.items.map(({ key, text, link }) => ({
       text: `<img class="adapter-icon adapter-icon-light" src="${base}adapters/${key}.svg" alt="">`
         + `<img class="adapter-icon adapter-icon-dark" src="${base}adapters/${key}-dark.svg" alt="">${text}`,
       link,
-    }),
-  )
+    })),
+  }))
   : [];
 
 const siteUrl = 'https://contentia.dev/';

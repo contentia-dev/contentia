@@ -161,14 +161,18 @@ flowchart TB
 
 2. **Asset Repository**
    - Manages binary files like images, PDFs, videos
-   - Implementations: assets-r2, assets-catalog, assets-obsidian, assets-jsonapi-proxy
+   - Implementations: assets-r2, assets-catalog, assets-obsidian, assets-jsonapi-proxy, assets-s3,
+     assets-cloudinary, assets-cloudflare-images
 
 3. **Storage Repository**
    - Low-level storage abstraction for raw data
    - Implementations: storage-fs, storage-r2, storage-s3, storage-webdav, storage-drizzle,
      storage-jsonapi-proxy, storage-web (client-side, read+write, backed by the Web `Storage` API),
      storage-web-fs (client-side, read+write, any File System API directory handle — origin-private
-     or user-picked — with per-operation permission and liveness checks)
+     or user-picked — with per-operation permission and liveness checks), and service adapters for
+     databases (MongoDB, DynamoDB, CouchDB, Firestore, …), headless CMSes (Contentful, Sanity, …),
+     file hosts (Dropbox, Google Drive, OneDrive, …) and more; [Adapters](../adapters/) lists them
+     all
 
 ### Routing Repository Pattern
 

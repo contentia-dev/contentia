@@ -1,0 +1,100 @@
+# Dropbox
+
+`contentia/storage/dropbox` is a `StorageRepository` on a Dropbox account, using the
+[Dropbox HTTP API v2](https://www.dropbox.com/developers/documentation/http/documentation) over
+`fetch`. It runs on Node, Bun, Deno, Cloudflare Workers and in the browser.
+
+```bash
+pnpm add contentia
+```
+
+## Usage
+
+```ts
+import { markdownSerializer } from 'contentia/serializers/markdown';
+import { DropboxStorageRepository } from 'contentia/storage/dropbox';
+
+const repo = new DropboxStorageRepository({
+  auth: {
+    // Either a static token...
+    accessToken: process.env.DROPBOX_ACCESS_TOKEN!,
+    // ...or an async provider, called before every request, so refreshed tokens are picked up:
+    // tokenProvider: () => fetchFreshAccessToken(),
+  },
+  rootPath: '/contentia-content', // optional
+  serializerRegistry: { md: markdownSerializer },
+  defaultFileExtension: 'md',
+});
+```
+
+### Options
+
+| Option                 | Required | Default                            | Description                                                                                      |
+| ---------------------- | -------- | ---------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `auth`                 | yes      | —                                  | `{ accessToken }` or `{ tokenProvider }`, plus optional extra `headers` sent with every request. |
+| `serializerRegistry`   | yes      | —                                  | Maps file extension → `StorageSerializer`, same as every other `StorageRepository`.              |
+| `defaultFileExtension` | yes      | —                                  | Extension used for new files when no other extension is determined.                              |
+| `rootPath`             | no       | the app's root                     | Dropbox folder that holds the store, so one account can host several stores.                     |
+| `determineExtension`   | no       | `defaultDetermineExtension`        | Overrides how the extension of a new file is chosen.                                             |
+| `apiUrl`               | no       | `https://api.dropboxapi.com/2`     | Metadata API base URL.                                                                           |
+| `contentUrl`           | no       | `https://content.dropboxapi.com/2` | Content (upload/download) API base URL.                                                          |
+| `fetch`                | no       | `globalThis.fetch`                 | Custom `fetch`, for tests and non-standard runtimes.                                             |
+
+### OAuth2 setup
+
+The repository takes an access token; the OAuth2 flow is yours.
+
+1. Create an app in the [Dropbox developer console](https://www.dropbox.com/developers/apps).
+2. Pick the **App folder** permission type so the app only sees its own folder, or **Full Dropbox**
+   if it needs more.
+3. Request the `files.content.read` and `files.content.write` scopes.
+4. Store the refresh token, mint access tokens from it, and return them from `tokenProvider`.
+
+### Optimistic concurrency
+
+`getObject` returns the file's Dropbox `rev` as `metadata.revisionId`. Pass it back on
+`updateObject` and the upload only succeeds if the file is still at that revision; otherwise Dropbox
+answers with a conflict, which surfaces as a `ConflictError`. Without a `revisionId`, `updateObject`
+overwrites.
+
+```ts
+const obj = await repo.getObject('hello');
+await repo.updateObject({
+  key: 'hello',
+  content: { body: 'edited' },
+  metadata: { revisionId: obj.metadata?.revisionId },
+});
+```
+
+## Behaviour notes
+
+- **Paths, not ids.** Dropbox addresses files by path and keeps names unique per folder
+  (case-insensitively). Unlike [`contentia/storage/google-drive`](../storage-google-drive), there is
+  no path-to-id walk and no duplicate names to choose between.
+- **Real folders.** Empty folders exist natively, so there are no `.keep` placeholders. Creating an
+  object creates any missing parent folders first, one `create_folder_v2` call per path segment.
+- **Extensions.** Files are stored as `<key>.<extension>`, and the public API never shows the
+  extension. A read checks each registered extension with `get_metadata` until one exists, then
+  downloads it. Files whose extension has no registered serializer are left out of listings.
+- **Timestamps.** `createdAt` is the file's `client_modified`, `updatedAt` its `server_modified`.
+- **Deletes.** `removeAtoms` calls `/files/delete_v2`, which moves the file to Dropbox's deleted
+  files, where it can be restored for as long as the account's plan keeps them. Non-empty folders
+  are refused with a recoverable `ForbiddenError`, missing keys are skipped with a recoverable
+  `NotFoundError`.
+- **Missing folders.** Listing a folder that doesn't exist returns `total: 0` with a recoverable
+  `NotFoundError`.
+- **Two hostnames.** Metadata calls go to `api.dropboxapi.com`; uploads and downloads go to
+  `content.dropboxapi.com` with their arguments in the `Dropbox-API-Arg` header.
+- **Errors.** A 409 whose body says `not_found` → `NotFoundError`, any other 409 → `ConflictError`,
+  401 → `AuthenticationError`, 403 → `ForbiddenError`, 429 → `TooManyRequestsError`, 5xx or an
+  unreachable API → `ServiceUnavailableError`, anything else → `InternalError`.
+- **Capabilities.** `/files/list_folder` is paged through `list_folder/continue` until `has_more` is
+  false, then offset/page slicing is applied in memory. Cursor pagination and `subscribeChanges` are
+  not supported.
+
+## What this does not do
+
+- No chunked or resumable uploads. Each write is a single `/files/upload` of the serialized body,
+  which suits content, not large binary assets.
+- No share links and no team-folder handling.
+- No Dropbox Paper or other non-file content.
