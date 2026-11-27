@@ -120,5 +120,11 @@ new EtcdDataSource({
 - **Keys and values are UTF-8 strings.** etcd allows arbitrary bytes; the data source does not.
 - **Capabilities.** Pagination is in-memory offset/page slicing. Cursor pagination and
   `subscribeChanges` are not supported; etcd watches are not used.
+- **Folders.** A folder exists if it has a `/d/` marker or anything below it, so creating `a/b/leaf`
+  makes `a` and `a/b` show up in listings and in `getFolder`. `removeAtoms` deletes a folder only
+  when it is empty and skips a non-empty one with a recoverable `ForbiddenError`.
 - **Errors.** HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, 404 → `NotFoundError`, 429 →
-  `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, anything else → `InternalError`.
+  `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, anything else (including a response body
+  that isn't JSON or base64) → `InternalError`. A key that doesn't exist fails `getObject`,
+  `getFolder` and `getAtom` with `NotFoundError`; a failed lookup fails them with its own error, and
+  `createObject` does not write after one.

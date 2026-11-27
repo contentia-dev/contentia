@@ -118,6 +118,15 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
+/** Parse a JSON response body; a body that isn't JSON comes back as an `InternalError`. */
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed(await response.json() as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`etcd returned a response that is not JSON for ${context}`, { cause }));
+  }
+};
+
 const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
   let detail = '';
   try {
@@ -228,8 +237,9 @@ export class EtcdDataSource {
       return Result.fail(new ServiceUnavailableError('etcd unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), key);
-    const body = await response.json() as { deleted?: string };
-    return Result.succeed(Number(body.deleted ?? 0));
+    const body = await readJson<{ deleted?: string }>(response, key);
+    if (Result.isFailure(body)) return Result.fail(body.failure);
+    return Result.succeed(Number(body.success.deleted ?? 0));
   }
 
   /**
@@ -294,10 +304,14 @@ export class EtcdDataSource {
       return Result.fail(new ServiceUnavailableError('etcd unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), 'txn');
-    const parsed = await response.json() as { succeeded?: boolean, responses?: Array<Record<string, unknown>> };
+    const parsed = await readJson<{ succeeded?: boolean, responses?: Array<Record<string, unknown>> }>(
+      response,
+      'txn',
+    );
+    if (Result.isFailure(parsed)) return Result.fail(parsed.failure);
     return Result.succeed({
-      succeeded: parsed.succeeded ?? false,
-      responses: parsed.responses ?? [],
+      succeeded: parsed.success.succeeded ?? false,
+      responses: parsed.success.responses ?? [],
     });
   }
 
@@ -316,7 +330,7 @@ export class EtcdDataSource {
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), key);
 
-    const parsed = await response.json() as {
+    const parsed = await readJson<{
       kvs?: Array<{
         key: string,
         value: string,
@@ -326,18 +340,23 @@ export class EtcdDataSource {
         createRevision?: string,
         modRevision?: string,
       }>,
-    };
-    const out: EtcdKv[] = (parsed.kvs ?? []).map(kv => ({
-      key: b64decode(kv.key),
-      // empty value comes back as undefined from some etcd versions.
-      value: kv.value ? b64decode(kv.value) : '',
-      // The gateway emits both snake_case and camelCase depending on version;
-      // accept either.
-      createRevision: kv.create_revision ?? kv.createRevision ?? '0',
-      modRevision: kv.mod_revision ?? kv.modRevision ?? '0',
-      version: kv.version ?? '0',
-    }));
-    return Result.succeed(out);
+    }>(response, key);
+    if (Result.isFailure(parsed)) return Result.fail(parsed.failure);
+    try {
+      const out: EtcdKv[] = (parsed.success.kvs ?? []).map(kv => ({
+        key: b64decode(kv.key),
+        // empty value comes back as undefined from some etcd versions.
+        value: kv.value ? b64decode(kv.value) : '',
+        // The gateway emits both snake_case and camelCase depending on version;
+        // accept either.
+        createRevision: kv.create_revision ?? kv.createRevision ?? '0',
+        modRevision: kv.mod_revision ?? kv.modRevision ?? '0',
+        version: kv.version ?? '0',
+      }));
+      return Result.succeed(out);
+    } catch (cause) {
+      return Result.fail(new InternalError(`etcd returned a key or value that is not base64 for ${key}`, { cause }));
+    }
   }
 
   private async accessToken(): Promise<string | undefined> {

@@ -25,6 +25,7 @@ import { applyPagination, CompatibilityDate, StorageRepository, unsupportedChang
  *
  * Folders are tracked as a separate set of keys; non-empty folders are
  * also implied by the presence of any object whose key starts with `<folder>/`.
+ * Listings return both kinds, like a filesystem does.
  */
 export class InMemoryStorageRepository extends StorageRepository {
   private readonly objects = new Map<string, StorageObject>();
@@ -138,17 +139,37 @@ export class InMemoryStorageRepository extends StorageRepository {
     return ContentiaTask.fail(new NotFoundError(`Atom not found: ${key}`));
   }
 
+  /** Every folder: the created ones, plus each folder above an object or a created folder. */
+  private folderKeys(): Set<string> {
+    const keys = new Set(this.folders);
+    for (const key of [...this.folders, ...this.objects.keys()]) {
+      const segments = key.split('/');
+      for (let i = 1; i < segments.length; i++) keys.add(segments.slice(0, i).join('/'));
+    }
+    return keys;
+  }
+
+  /** Whether `key` sits under `folderKey`, at most `depth` levels down. */
+  private inListing(key: string, folderKey: string, depth: number): boolean {
+    const prefix = folderKey ? (folderKey.endsWith('/') ? folderKey : folderKey + '/') : '';
+    if (prefix && !key.startsWith(prefix)) return false;
+    const maxDepth = (folderKey ? folderKey.split('/').length : 0) + depth;
+    return key.split('/').length <= maxDepth;
+  }
+
   listAtoms(
     folderKey: string,
     options: ListAtomsOptions,
   ): ContentiaStream.ContentiaStream<Atom, ListAtomsDone> {
-    const prefix = folderKey ? (folderKey.endsWith('/') ? folderKey : folderKey + '/') : '';
-    const maxDepth = (folderKey ? folderKey.split('/').length : 0) + options.depth;
+    const now = new Date().toISOString();
     const all: Atom[] = [];
     for (const [k, v] of this.objects.entries()) {
-      if (prefix && !k.startsWith(prefix)) continue;
-      if (k.split('/').length > maxDepth) continue;
-      all.push(v as Atom);
+      if (this.inListing(k, folderKey, options.depth)) all.push(v as Atom);
+    }
+    for (const k of this.folderKeys()) {
+      if (this.inListing(k, folderKey, options.depth)) {
+        all.push({ type: 'folder', key: k, createdAt: now, updatedAt: now } as Atom);
+      }
     }
     all.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     const total = all.length;
@@ -162,18 +183,21 @@ export class InMemoryStorageRepository extends StorageRepository {
     folderKey: string,
     options: ListAtomsOptions,
   ): ContentiaStream.ContentiaStream<AtomSummary, ListAtomsDone> {
-    const prefix = folderKey ? (folderKey.endsWith('/') ? folderKey : folderKey + '/') : '';
-    const maxDepth = (folderKey ? folderKey.split('/').length : 0) + options.depth;
+    const now = new Date().toISOString();
     const all: AtomSummary[] = [];
     for (const [k, v] of this.objects.entries()) {
-      if (prefix && !k.startsWith(prefix)) continue;
-      if (k.split('/').length > maxDepth) continue;
+      if (!this.inListing(k, folderKey, options.depth)) continue;
       all.push({
         type: 'object-summary',
         key: v.key,
         createdAt: v.createdAt,
         updatedAt: v.updatedAt,
       } as AtomSummary);
+    }
+    for (const k of this.folderKeys()) {
+      if (this.inListing(k, folderKey, options.depth)) {
+        all.push({ type: 'folder-summary', key: k, createdAt: now, updatedAt: now } as AtomSummary);
+      }
     }
     all.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     const total = all.length;

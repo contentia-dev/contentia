@@ -1,10 +1,27 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import {
+  BadRequestError,
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  ServiceUnavailableError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import * as Result from 'effect/Result';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { InfluxDbDataSource } from './influxdb-datasource.js';
 import { InfluxDbStorageRepository } from './influxdb-storage-repository.js';
-import { influxDbContractCase } from './testing/index.js';
+import {
+  createMockInflux,
+  INFLUX_TEST_BUCKET,
+  INFLUX_TEST_ORG,
+  INFLUX_TEST_TOKEN,
+  INFLUX_TEST_URL,
+  influxDbContractCase,
+  type MockInflux,
+} from './testing/index.js';
 import {
   parseAnnotatedCsv,
   parseLineProtocolPoint,
@@ -15,180 +32,7 @@ import {
 runStorageRepositoryContract(influxDbContractCase);
 
 // ---------------------------------------------------------------------------
-// In-memory InfluxDB v2 HTTP mock.
-//
-// Three endpoints with three different content types:
-//
-//   POST /api/v2/write   (text/plain body — line protocol)
-//   POST /api/v2/query   (application/vnd.flux body — Flux source)
-//   POST /api/v2/delete  (application/json body — predicate object)
-//
-// The Flux dispatcher matches the specific pipeline shapes the
-// repository emits and returns serialized annotated CSV.
-// ---------------------------------------------------------------------------
-
-const API = 'https://influx.test:8086';
-const ORG = 'cms-org';
-const BUCKET = 'cms';
-const TOKEN = 'influx_test_token';
-
-interface Row {
-  time: string; // ISO timestamp
-  measurement: string;
-  kind: 'file' | 'folder';
-  parent: string;
-  name: string;
-  extension: string;
-  path: string;
-  content: string;
-}
-
-let rows: Row[]; // every write appends; reads filter by `|> last()`
-let writeCount = 0;
-let queryCount = 0;
-let deleteCount: number;
-let lastFlux: string | null = null;
-
-const finalRows = (): Row[] => {
-  // Apply `|> last()` semantics — keep only the latest row per
-  // (measurement, kind, parent, name, extension, path) tag-set.
-  const groups = new Map<string, Row>();
-  for (const r of rows) {
-    const key = `${r.measurement}|${r.kind}|${r.parent}|${r.name}|${r.extension}|${r.path}`;
-    const existing = groups.get(key);
-    if (!existing || r.time > existing.time) groups.set(key, r);
-  }
-  return [...groups.values()];
-};
-
-// ---- Auth header check ---------------------------------------------------
-
-const expectedAuth = `Token ${TOKEN}`;
-
-// ---- Flux dispatcher -----------------------------------------------------
-
-const evalFlux = (flux: string): Row[] => {
-  // Extract every `r.<key> == "<value>"` clause.
-  const predicates: Record<string, string> = {};
-  for (const match of flux.matchAll(/r\.(\w+)\s*==\s*"([^"]+)"/g)) {
-    const [, k, v] = match;
-    predicates[k!] = v!;
-  }
-  return finalRows().filter(r => {
-    if (predicates['_measurement'] !== undefined && r.measurement !== predicates['_measurement']) return false;
-    if (predicates['kind'] !== undefined && r.kind !== predicates['kind']) return false;
-    if (predicates['parent'] !== undefined && r.parent !== predicates['parent']) return false;
-    if (predicates['name'] !== undefined && r.name !== predicates['name']) return false;
-    if (predicates['path'] !== undefined && r.path !== predicates['path']) return false;
-    if (predicates['extension'] !== undefined && r.extension !== predicates['extension']) return false;
-    return true;
-  });
-};
-
-// ---- Mock fetch ----------------------------------------------------------
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const url = typeof input === 'string' ? input : (input as URL).toString();
-  if (!url.startsWith(API)) return new Response('not found', { status: 404 });
-  const method = (init?.method ?? 'GET').toUpperCase();
-  if (method !== 'POST') return new Response('method not allowed', { status: 405 });
-  const u = new URL(url);
-
-  const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
-  if (auth !== expectedAuth) return new Response('Unauthorized', { status: 401 });
-
-  const body = (init?.body as string) ?? '';
-
-  // ---- WRITE -------------------------------------------------------------
-  if (u.pathname === '/api/v2/write') {
-    writeCount += 1;
-    if (u.searchParams.get('org') !== ORG) return new Response('wrong org', { status: 400 });
-    if (u.searchParams.get('bucket') !== BUCKET) return new Response('wrong bucket', { status: 400 });
-    for (const line of body.split('\n').filter(l => l.length > 0)) {
-      const point = parseLineProtocolPoint(line);
-      const ns = BigInt(point.timestampNs);
-      const ms = Number(ns / BigInt(1_000_000));
-      rows.push({
-        time: new Date(ms).toISOString(),
-        measurement: point.measurement,
-        kind: (point.tags['kind'] as 'file' | 'folder') ?? 'file',
-        parent: point.tags['parent'] ?? '',
-        name: point.tags['name'] ?? '',
-        extension: point.tags['extension'] ?? '',
-        path: point.tags['path'] ?? '',
-        content: String(point.fields['content'] ?? ''),
-      });
-    }
-    // Note: undici's Response constructor rejects 204; using 200 with empty
-    // body — the data source only checks `response.ok` (200-299).
-    return new Response('', { status: 200 });
-  }
-
-  // ---- QUERY -------------------------------------------------------------
-  if (u.pathname === '/api/v2/query') {
-    queryCount += 1;
-    if (u.searchParams.get('org') !== ORG) return new Response('wrong org', { status: 400 });
-    lastFlux = body;
-    const matched = evalFlux(body);
-    // After `|> last()` and `|> pivot(...)`, the response has one row per
-    // record with column = `_time`, `kind`, `parent`, `name`, `extension`,
-    // `path`, `content`. Synthesize that CSV.
-    const columns = [
-      { name: '_time', datatype: 'dateTime:RFC3339' },
-      { name: 'kind', datatype: 'string' },
-      { name: 'parent', datatype: 'string' },
-      { name: 'name', datatype: 'string' },
-      { name: 'extension', datatype: 'string' },
-      { name: 'path', datatype: 'string' },
-      { name: 'content', datatype: 'string' },
-    ];
-    const csvRows = matched.map(r => ({
-      _time: r.time,
-      kind: r.kind,
-      parent: r.parent,
-      name: r.name,
-      extension: r.extension,
-      path: r.path,
-      content: r.content,
-    }));
-    return new Response(serializeAnnotatedCsv(columns, csvRows), {
-      status: 200,
-      headers: { 'content-type': 'application/csv' },
-    });
-  }
-
-  // ---- DELETE ------------------------------------------------------------
-  if (u.pathname === '/api/v2/delete') {
-    deleteCount += 1;
-    if (u.searchParams.get('org') !== ORG) return new Response('wrong org', { status: 400 });
-    if (u.searchParams.get('bucket') !== BUCKET) return new Response('wrong bucket', { status: 400 });
-    const parsed = JSON.parse(body) as { predicate: string };
-    // Parse `_measurement="X" AND tag="Y"` predicates.
-    const equalities: Record<string, string> = {};
-    for (const match of parsed.predicate.matchAll(/(\w+)\s*=\s*"([^"]+)"/g)) {
-      const [, k, v] = match;
-      equalities[k!] = v!;
-    }
-    // Remove every row matching ALL equalities.
-    rows = rows.filter(r => {
-      for (const [k, v] of Object.entries(equalities)) {
-        const rowVal = k === '_measurement'
-          ? r.measurement
-          : (r as unknown as Record<string, string>)[k];
-        if (rowVal !== v) return true;
-      }
-      return false;
-    });
-    // Note: undici's Response constructor rejects 204; using 200 with empty
-    // body — the data source only checks `response.ok` (200-299).
-    return new Response('', { status: 200 });
-  }
-
-  return new Response('not found', { status: 404 });
-};
-
-// ---------------------------------------------------------------------------
-// Serializer registry
+// Fixtures
 // ---------------------------------------------------------------------------
 
 const serializerRegistry = {
@@ -206,32 +50,40 @@ const serializerRegistry = {
 
 const PAGE = { offset: 0, limit: 100 };
 
-const makeRepo = (fetchImpl: typeof fetch = mockFetch): InfluxDbStorageRepository => {
-  const ds = new InfluxDbDataSource({
-    url: API,
-    org: ORG,
-    bucket: BUCKET,
-    auth: { token: TOKEN },
-    fetch: fetchImpl,
-  });
-  return new InfluxDbStorageRepository({
-    dataSource: ds,
-    serializerRegistry: serializerRegistry as never,
-    defaultFileExtension: 'md',
-  });
-};
+let mock: MockInflux;
 
 beforeEach(() => {
-  rows = [];
-  writeCount = 0;
-  queryCount = 0;
-  deleteCount = 0;
-  lastFlux = null;
+  mock = createMockInflux();
 });
 
 afterEach(() => {
-  rows.length = 0;
+  vi.restoreAllMocks();
 });
+
+const makeDataSource = (fetchImpl: typeof fetch = mock.fetch) =>
+  new InfluxDbDataSource({
+    url: INFLUX_TEST_URL,
+    org: INFLUX_TEST_ORG,
+    bucket: INFLUX_TEST_BUCKET,
+    auth: { token: INFLUX_TEST_TOKEN },
+    fetch: fetchImpl,
+  });
+
+const makeRepo = (fetchImpl: typeof fetch = mock.fetch): InfluxDbStorageRepository =>
+  new InfluxDbStorageRepository({
+    dataSource: makeDataSource(fetchImpl),
+    serializerRegistry: serializerRegistry as never,
+    defaultFileExtension: 'md',
+  });
+
+/** Wrap the mock so requests to `path` are answered by `respond` instead. */
+const intercept = (path: string, respond: () => Response): typeof fetch => async (input, init) => {
+  const url = typeof input === 'string' ? input : (input as URL).toString();
+  if (new URL(url).pathname === path) return respond();
+  return mock.fetch(input, init);
+};
+
+const fileSeries = () => mock.latest().filter(p => p.tags['kind'] === 'file');
 
 // ---------------------------------------------------------------------------
 // Wire-format unit tests
@@ -267,6 +119,15 @@ describe('line protocol', () => {
     expect(parsed.fields).toEqual({ content: 'hi' });
     expect(parsed.timestampNs).toBe('1700000000000000000');
   });
+
+  it('the data source refuses a point line protocol cannot carry', async () => {
+    const ds = makeDataSource();
+    const emptyTag = await ds.write([{ measurement: 'm', tags: { parent: '' }, fields: { v: 'x' } }]);
+    expect(Result.isFailure(emptyTag) && emptyTag.failure).toBeInstanceOf(BadRequestError);
+    const newline = await ds.write([{ measurement: 'm', tags: { parent: 'p' }, fields: { v: 'a\nb' } }]);
+    expect(Result.isFailure(newline) && newline.failure).toBeInstanceOf(BadRequestError);
+    expect(mock.calls.write).toBe(0);
+  });
 });
 
 describe('annotated CSV', () => {
@@ -293,6 +154,39 @@ describe('annotated CSV', () => {
     expect(parsed[0]).toEqual({ name: 'foo' });
     expect(parsed[1]).toEqual({ name: 'bar' });
   });
+
+  it('reads a new header for every table, with or without annotations', () => {
+    const csv = [
+      ',result,table,kind,name',
+      ',_result,0,file,a',
+      '',
+      ',result,table,kind,path,extension',
+      ',_result,1,file,b.md,md',
+      '',
+      '#datatype,string,long,string',
+      '#group,false,false,true',
+      '#default,_result,,',
+      ',result,table,name',
+      ',_result,2,c',
+      '',
+    ].join('\r\n');
+    expect(parseAnnotatedCsv(csv)).toEqual([
+      { kind: 'file', name: 'a' },
+      { kind: 'file', path: 'b.md', extension: 'md' },
+      { name: 'c' },
+    ]);
+  });
+
+  it('keeps line breaks, commas and quotes inside a quoted cell', () => {
+    const csv = ',result,table,content\r\n,_result,0,"line one\r\nline, two ""quoted"""\r\n';
+    expect(parseAnnotatedCsv(csv)).toEqual([{ content: 'line one\r\nline, two "quoted"' }]);
+  });
+
+  it('throws on an error table', () => {
+    const csv =
+      '#datatype,string,long\r\n#group,true,true\r\n#default,,\r\n,error,reference\r\n,Failed to parse,897\r\n';
+    expect(() => parseAnnotatedCsv(csv)).toThrow(/Failed to parse/);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -307,22 +201,16 @@ describe('InfluxDbStorageRepository', () => {
     );
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
-    // `_time` IS the revisionId — nanosecond-precision timestamp.
-    expect(created.metadata?.revisionId).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(created.metadata?.revisionId).toEqual(expect.any(String));
 
-    // The point was written with the right tag/field shape.
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
+    // The file point, plus a folder point for `notes`.
+    expect(mock.points).toHaveLength(2);
+    expect(fileSeries()[0]).toMatchObject({
       measurement: 'contentia_storage',
-      kind: 'file',
-      parent: 'notes',
-      name: 'hello',
-      extension: 'md',
-      path: 'notes/hello.md',
-      content: 'hi',
+      tags: { kind: 'file', parent: 'notes', name: 'hello', extension: 'md', path: 'notes/hello.md' },
+      fields: { content: JSON.stringify('hi'), revision: created.metadata?.revisionId },
     });
 
-    // Round-trip.
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
     expect(fetched.content).toEqual({ body: 'hi' });
   });
@@ -331,14 +219,14 @@ describe('InfluxDbStorageRepository', () => {
     let lastAuth: string | null = null;
     const sniff: typeof fetch = async (input, init) => {
       lastAuth = (init?.headers as Record<string, string> | undefined)?.['Authorization'] ?? null;
-      return mockFetch(input, init);
+      return mock.fetch(input, init);
     };
     const repo = makeRepo(sniff);
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
     // *The* distinctive auth-header quirk.
-    expect(lastAuth).toBe(`Token ${TOKEN}`);
+    expect(lastAuth).toBe(`Token ${INFLUX_TEST_TOKEN}`);
     expect(lastAuth).not.toContain('Bearer');
   });
 
@@ -347,17 +235,17 @@ describe('InfluxDbStorageRepository', () => {
     const sniff: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : (input as URL).toString();
       if (url.includes('/api/v2/write')) lastWriteBody = init?.body as string;
-      return mockFetch(input, init);
+      return mock.fetch(input, init);
     };
     const repo = makeRepo(sniff);
     await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+      repo.createObject({ type: 'object', key: 'x', content: { body: 'a' } }),
     );
     expect(lastWriteBody).toBeTruthy();
     // Line protocol shape: `measurement,tag=v,tag=v field=v timestamp`.
     expect(lastWriteBody).toMatch(/^contentia_storage,/);
     expect(lastWriteBody).toContain('kind=file');
-    expect(lastWriteBody).toContain('content="a"');
+    expect(lastWriteBody).toContain('content="\\"a\\""');
     // Nanosecond timestamp suffix (19 digits).
     expect(lastWriteBody).toMatch(/ \d{19}$/);
   });
@@ -367,29 +255,41 @@ describe('InfluxDbStorageRepository', () => {
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/hello', content: { body: 'hi' } }),
     );
-    lastFlux = null;
     await ContentiaTask.runPromise(repo.getObject('notes/hello'));
-    expect(lastFlux).toContain('from(bucket: "cms")');
-    expect(lastFlux).toContain('|> range(start: 0)');
-    expect(lastFlux).toContain('|> filter(fn: (r) =>');
-    expect(lastFlux).toContain('|> last()');
-    expect(lastFlux).toContain('|> pivot(rowKey:');
+    const flux = mock.lastFlux();
+    expect(flux).toContain('from(bucket: "cms")');
+    expect(flux).toContain('|> range(start: 0)');
+    expect(flux).toContain('|> filter(fn: (r) =>');
+    expect(flux).toContain('|> last()');
+    expect(flux).toContain('|> pivot(rowKey: ["_time"]');
   });
 
   it('updateObject re-writes the point — `|> last()` reads return the new value', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+      repo.createObject({ type: 'object', key: 'x', content: { body: 'a' } }),
     );
     await new Promise(r => setTimeout(r, 2)); // ensure timestamp advances
     await ContentiaTask.runPromise(
-      repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
+      repo.updateObject({ key: 'x', content: { body: 'b' } }),
     );
-    // Two physical rows in storage now.
-    expect(rows).toHaveLength(2);
+    // Two physical points in storage now.
+    expect(mock.points).toHaveLength(2);
     // Reads see only the latest via |> last().
-    const fetched = await ContentiaTask.runPromise(repo.getObject('notes/x'));
+    const fetched = await ContentiaTask.runPromise(repo.getObject('x'));
     expect(fetched.content).toEqual({ body: 'b' });
+  });
+
+  it('revisionId changes even when the update lands in the same millisecond', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'x', content: { body: 'a' } }),
+    );
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'x', content: { body: 'b' } }));
+    expect(updated.content).toEqual({ body: 'b' });
+    expect(updated.metadata?.revisionId).toBeDefined();
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
   });
 
   it('createObject rejects duplicates via application-level probe', async () => {
@@ -404,6 +304,21 @@ describe('InfluxDbStorageRepository', () => {
     ).rejects.toThrow(/already exists/i);
   });
 
+  it('round-trips content with line breaks, quotes and backslashes', async () => {
+    const repo = makeRepo();
+    const body = '# Title\n\nA "quoted" line,\r\nwith a \\ backslash.\n';
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/multi', content: { body } }));
+    const fetched = await ContentiaTask.runPromise(repo.getObject('notes/multi'));
+    expect(fetched.content).toEqual({ body });
+  });
+
+  it('round-trips a key holding `${`, which Flux would otherwise interpolate', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/${x}', content: { body: 'a' } }));
+    const fetched = await ContentiaTask.runPromise(repo.getObject('notes/${x}'));
+    expect(fetched.content).toEqual({ body: 'a' });
+  });
+
   it('removeAtoms does N parallel /api/v2/delete calls', async () => {
     const repo = makeRepo();
     for (const k of ['a', 'b', 'c']) {
@@ -411,20 +326,19 @@ describe('InfluxDbStorageRepository', () => {
         repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
       );
     }
-    deleteCount = 0;
+    mock.calls.delete = 0;
     const removed = await ContentiaStream.runPromiseCollect(
       repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
     );
     expect(removed.done).toEqual({ removed: 3, skipped: 0 });
     expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
-    // Honest: 3 separate DELETE calls — Influx v2 has no bulk-OR
-    // predicate that works reliably.
-    expect(deleteCount).toBe(3);
-    // After delete, no `kind=file` rows remain.
-    expect(finalRows().filter(r => r.kind === 'file')).toHaveLength(0);
+    // Honest: 3 separate DELETE calls — Influx v2 has no OR predicate.
+    expect(mock.calls.delete).toBe(3);
+    // After delete, no `kind=file` series remain.
+    expect(fileSeries()).toHaveLength(0);
   });
 
-  it('delete body is `_measurement="X" AND path="Y"` predicate JSON', async () => {
+  it('delete body is a `_measurement="X" AND kind="file" AND path="Y"` predicate', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
@@ -433,24 +347,12 @@ describe('InfluxDbStorageRepository', () => {
     const sniff: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : (input as URL).toString();
       if (url.includes('/api/v2/delete')) lastDeleteBody = init?.body as string;
-      return mockFetch(input, init);
+      return mock.fetch(input, init);
     };
-    const sniffRepo = new InfluxDbStorageRepository({
-      dataSource: new InfluxDbDataSource({
-        url: API,
-        org: ORG,
-        bucket: BUCKET,
-        auth: { token: TOKEN },
-        fetch: sniff,
-      }),
-      serializerRegistry: serializerRegistry as never,
-      defaultFileExtension: 'md',
-    });
-    await ContentiaStream.runPromiseCollect(sniffRepo.removeAtoms(['notes/x']));
+    await ContentiaStream.runPromiseCollect(makeRepo(sniff).removeAtoms(['notes/x']));
     expect(lastDeleteBody).toBeTruthy();
     const body = JSON.parse(lastDeleteBody!);
-    expect(body.predicate).toContain('_measurement="contentia_storage"');
-    expect(body.predicate).toContain('path="notes/x.md"');
+    expect(body.predicate).toBe('_measurement="contentia_storage" AND kind="file" AND path="notes/x.md"');
     // Time bounds are full-range by default.
     expect(body.start).toBeTruthy();
     expect(body.stop).toBeTruthy();
@@ -466,6 +368,19 @@ describe('InfluxDbStorageRepository', () => {
     );
     expect(removed.done).toEqual({ removed: 1, skipped: 1 });
     expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+  });
+
+  it('removeAtoms deletes an empty folder and refuses a non-empty one', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'full/doc', content: { body: 'x' } }));
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty', 'full']));
+    expect(removed.data).toEqual(['empty']);
+    expect(removed.done).toEqual({ removed: 1, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    await expect(ContentiaTask.runPromise(repo.getFolder('empty'))).rejects.toThrow(/not found/i);
+    expect((await ContentiaTask.runPromise(repo.getFolder('full'))).key).toBe('full');
   });
 
   it('listAtomSummaries dispatches a Flux query with filter(r.parent == "X")', async () => {
@@ -486,13 +401,25 @@ describe('InfluxDbStorageRepository', () => {
       'notes/b': 'object-summary',
       'notes/sub': 'folder-summary',
     });
+    expect(mock.lastFlux()).toContain('r.parent == "notes"');
   });
 
-  it('createFolder writes a kind=folder point', async () => {
+  it('lists entries at the root (InfluxDB rejects an empty parent tag)', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'top', content: { body: 'x' } }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    const collected = await ContentiaStream.runPromiseCollect(
+      repo.listAtomSummaries('', { depth: 1, pagination: PAGE }),
+    );
+    expect(collected.data.map(s => s.key).sort()).toEqual(['notes', 'top']);
+  });
+
+  it('createFolder writes a kind=folder point, once', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ kind: 'folder', name: 'empty', path: 'empty' });
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
+    expect(mock.points).toHaveLength(1);
+    expect(mock.points[0]).toMatchObject({ tags: { kind: 'folder', parent: '/', name: 'empty', path: 'empty' } });
   });
 
   it('getFolder fails for a missing folder path', async () => {
@@ -501,16 +428,9 @@ describe('InfluxDbStorageRepository', () => {
   });
 
   it('measurement-name validation rejects injection patterns', async () => {
-    const ds = new InfluxDbDataSource({
-      url: API,
-      org: ORG,
-      bucket: BUCKET,
-      auth: { token: TOKEN },
-      fetch: mockFetch,
-    });
     expect(() =>
       new InfluxDbStorageRepository({
-        dataSource: ds,
+        dataSource: makeDataSource(),
         measurement: 'evil; DROP measurement contentia_storage',
         serializerRegistry: serializerRegistry as never,
         defaultFileExtension: 'md',
@@ -519,6 +439,41 @@ describe('InfluxDbStorageRepository', () => {
   });
 });
 
-// Reference unused symbols.
-void writeCount;
-void queryCount;
+describe('InfluxDbStorageRepository lookup failures', () => {
+  const unavailable = intercept('/api/v2/query', () => new Response('{"message":"busy"}', { status: 503 }));
+
+  it('getObject surfaces a failed query as the mapped error, not NotFoundError', async () => {
+    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    const error = await ContentiaTask.runPromise(makeRepo(unavailable).getObject('notes/a')).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('getAtom surfaces a failed query as the mapped error, not NotFoundError', async () => {
+    const error = await ContentiaTask.runPromise(makeRepo(unavailable).getAtom('notes/a')).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('createObject does not write when the existence probe fails', async () => {
+    const error = await ContentiaTask.runPromise(
+      makeRepo(unavailable).createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
+    ).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+    expect(mock.points).toHaveLength(0);
+  });
+
+  it('removeAtoms reports a failed lookup as that error, not as a missing key', async () => {
+    const removed = await ContentiaStream.runPromiseCollect(makeRepo(unavailable).removeAtoms(['notes/a']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('an error table in a 200 response fails the read instead of being read as data', async () => {
+    const failsMidStream = intercept(
+      '/api/v2/query',
+      () => new Response(',result,table,error,reference\r\n,,0,panic: out of memory,\r\n', { status: 200 }),
+    );
+    const error = await ContentiaTask.runPromise(makeRepo(failsMidStream).getAtom('notes/a')).catch(e => e);
+    expect(error).toBeInstanceOf(InternalError);
+    expect((error as Error).message).toMatch(/out of memory/);
+  });
+});

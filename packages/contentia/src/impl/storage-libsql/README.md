@@ -59,13 +59,16 @@ CREATE TABLE contentia_storage (
   Type      TEXT NOT NULL CHECK (Type IN ('file', 'folder')),
   Extension TEXT,
   Content   TEXT,
+  Revision  TEXT,
   UNIQUE (Type, Parent, Name)
 );
 CREATE INDEX contentia_storage_parent_idx ON contentia_storage (Parent);
 ```
 
 `Path` includes the extension (`notes/hello.md`); `Parent` and `Name` don't. The
-`(Type, Parent, Name)` constraint makes extension-free lookups an index lookup.
+`(Type, Parent, Name)` constraint makes extension-free lookups an index lookup, and makes a second
+object with the same key fail even when it has another extension. `Revision` is a random value the
+repository writes with every change to an object.
 
 ## Behaviour notes
 
@@ -73,20 +76,33 @@ CREATE INDEX contentia_storage_parent_idx ON contentia_storage (Parent);
   (`{ type: 'text', value }`, `{ type: 'integer', value: '42' }` and so on). `bind`, `unbind` and
   `rowToObject` are exported for your own statements. Integers come back as strings so they keep
   their precision past 2^53.
-- **Writes.** `createObject` is an `INSERT`, `updateObject` an `UPDATE` of `Content`, and
-  `createOrUpdateObject` an `INSERT … ON CONFLICT(Path) DO UPDATE`. Each write reads the row back
-  through `getObject`.
-- **Folders.** A folder exists if it has a folder row or any row has it as `Parent`. Creating an
-  object doesn't add rows for its ancestors, so a folder only appears in its parent's listing after
-  `createFolder`. Listing a folder that doesn't exist completes empty, with no warning.
-- **Deletes.** `removeAtoms` looks each key up, then sends one hrana `batch` with a `DELETE` step
-  per key; each step runs only if the previous one succeeded. The batch isn't wrapped in
-  `BEGIN`/`COMMIT`, so if a step fails, the deletes before it stay applied and the whole call fails
-  with that step's error. Missing keys are skipped with a recoverable `NotFoundError`.
-- **Timestamps and revisions.** The table has no timestamp columns: `createdAt` and `updatedAt` are
-  the time of the read. `metadata.revisionId` is the row's `Path`, which doesn't change on update.
+- **Transactions.** A write of more than one statement is one hrana `batch`: `BEGIN`, the statements
+  (each runs only if the previous one succeeded), `COMMIT`, and a `ROLLBACK` that runs if the
+  `COMMIT` didn't. It is applied completely or not at all. `LibSqlDataSource.batch` does the same
+  for your own statements.
+- **Writes.** `createObject` inserts the object and a folder row for each missing ancestor in one
+  transaction; a concurrent create of the same key fails on the unique constraint with
+  `EntryAlreadyExistsError`. `updateObject` is an `UPDATE` of `Content` and `Revision`, and
+  `createOrUpdateObject` an `INSERT … ON CONFLICT(Path) DO UPDATE` with the ancestor folder rows.
+  Each write reads the row back through `getObject`.
+- **Revisions.** `metadata.revisionId` is the row's `Revision`, which changes on every write. Pass
+  it to `updateObject` in `metadata.revisionId` and the `UPDATE` only applies to that revision; a
+  stale one fails with `VersionMismatchError`.
+- **Folders.** `createObject`, `createOrUpdateObject` and `createFolder` write a folder row for the
+  folder and every folder above it (`ON CONFLICT DO NOTHING`, so existing rows stay). A folder also
+  exists if some row has it as `Parent`, which covers rows written by other tools. Listing a folder
+  that doesn't exist completes empty, with no warning.
+- **Deletes.** `removeAtoms` looks each key up, then deletes every resolved row in one transaction:
+  either all of the deletes are applied or none is, and if the transaction fails the call fails with
+  that error. A folder is deleted only if nothing is left inside it, checked in the same transaction
+  after the other deletes of the call, so a folder can be removed together with its contents. The
+  storage root, missing keys and non-empty folders are skipped with a recoverable `ForbiddenError`
+  or `NotFoundError`; a key whose lookup fails is skipped with that error.
+- **Timestamps.** The table has no timestamp columns: `createdAt` and `updatedAt` are the time of
+  the read.
 - **Transport.** Only the HTTP pipeline is used. Embedded replicas (which need `@libsql/client`) and
-  hrana over WebSocket are not supported.
+  hrana over WebSocket are not supported. Listings don't fetch `Content`; `sqld` rejects a response
+  over its `--max-response-size` (10 MB by default) with an error rather than truncating it.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the `SELECT` results. Cursor
   pagination and `subscribeChanges` are not supported.
 
@@ -97,13 +113,12 @@ CREATE INDEX contentia_storage_parent_idx ON contentia_storage (Parent);
 | network failure                           | `ServiceUnavailableError` |
 | 401                                       | `AuthenticationError`     |
 | 403                                       | `ForbiddenError`          |
-| 404                                       | `NotFoundError`           |
+| 404 (no such endpoint or database)        | `InternalError`           |
 | 429                                       | `TooManyRequestsError`    |
 | 5xx                                       | `ServiceUnavailableError` |
-| other non-2xx                             | `InternalError`           |
+| other non-2xx, unreadable response body   | `InternalError`           |
 | statement error, unique constraint failed | `EntryAlreadyExistsError` |
 | any other statement error                 | `InternalError`           |
 
-The object lookup behind `getObject`, `updateObject` and `removeAtoms` treats a failed query as a
-missing row, so a query error there surfaces as `NotFoundError`. `getAtom` on a key that is neither
-an object nor a folder fails with `BadRequestError`.
+A key that doesn't exist fails with `NotFoundError`; every lookup passes any other failure on as the
+error above. Stored content its serializer can't parse fails with `InvalidData`.

@@ -5,7 +5,6 @@ import {
   AuthenticationError,
   ForbiddenError,
   InternalError,
-  NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
 } from 'contentia/core';
@@ -80,7 +79,13 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
     case 403:
       return Result.fail(new ForbiddenError(`ClickHouse access denied for ${context}${detail}`));
     case 404:
-      return Result.fail(new NotFoundError(`ClickHouse endpoint not found: ${context}`));
+      // Keys never travel in the URL. ClickHouse answers 404 for an unknown
+      // endpoint, table, database or setting, none of which is a missing key.
+      return Result.fail(
+        new InternalError(
+          `ClickHouse returned HTTP 404 for ${context}; check the URL, database and table name${detail}`,
+        ),
+      );
     case 429:
       return Result.fail(new TooManyRequestsError(`ClickHouse rate-limited request for ${context}`));
     default:
@@ -117,6 +122,23 @@ export const parseNdjson = <T = unknown>(text: string): T[] => {
 /** Serialize an array of objects to newline-delimited JSON. */
 export const serializeNdjson = (rows: ReadonlyArray<Record<string, unknown>>): string =>
   rows.map(r => JSON.stringify(r)).join('\n');
+
+const PARAM_ESCAPES: Record<string, string> = {
+  '\\': '\\\\',
+  '\t': '\\t',
+  '\n': '\\n',
+  '\r': '\\r',
+  '\0': '\\0',
+};
+
+/**
+ * Write a value in ClickHouse's escaped text format, the format the server
+ * parses `param_<name>` values from. `null` and `undefined` become `\N`.
+ */
+export const formatQueryParam = (value: unknown): string => {
+  if (value === null || value === undefined) return '\\N';
+  return String(value).replace(/[\\\t\n\r\0]/g, c => PARAM_ESCAPES[c]!);
+};
 
 // ---------------------------------------------------------------------------
 // Data source
@@ -160,9 +182,9 @@ export class ClickHouseDataSource {
    *
    * Pass `params` to use ClickHouse's parameterised-query syntax
    * (`{paramName:Type}` placeholders). Each parameter is passed as a
-   * `param_<name>=<value>` URL query parameter — the value is
-   * URL-encoded but otherwise left raw. ClickHouse coerces based on
-   * the `Type` annotation in the SQL.
+   * `param_<name>=<value>` URL query parameter, written in the escaped
+   * text format with {@link formatQueryParam}. ClickHouse coerces based
+   * on the `Type` annotation in the SQL.
    */
   async query<T = Record<string, unknown>>(
     sql: string,
@@ -236,10 +258,7 @@ export class ClickHouseDataSource {
     // expect `param_<name>=<value>` URL params. The Type annotation lives
     // in the SQL itself, not the parameter binding.
     for (const [name, value] of Object.entries(params)) {
-      url.searchParams.set(
-        `param_${name}`,
-        value === null || value === undefined ? '\\N' : String(value),
-      );
+      url.searchParams.set(`param_${name}`, formatQueryParam(value));
     }
     return url.toString();
   }

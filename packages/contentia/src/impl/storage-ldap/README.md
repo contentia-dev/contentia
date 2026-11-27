@@ -39,6 +39,7 @@ await repo.createObject({ type: 'object', key: 'notes/hello', content: { body: '
 | `contentAttribute`     | no       | `'contentiaContent'`                                                                             | Attribute holding the serialized content.                                                     |
 | `parentAttribute`      | no       | `'contentiaParent'`                                                                              | Attribute holding the parent folder path.                                                     |
 | `extensionAttribute`   | no       | `'contentiaExtension'`                                                                           | Attribute holding the file extension.                                                         |
+| `revisionAttribute`    | no       | `'entryCSN'`                                                                                     | Operational attribute reported as `metadata.revisionId`. See [Revisions](#revisions).         |
 | `ignoreList`           | no       | `['**/.keep', '**/.DS_Store', '**/Thumbs.db', '**/desktop.ini', '**/.catalog', '**/.contentia']` | [Glob patterns](../../domain/storage/README.md#ignore-lists) excluded from listings.          |
 | `determineExtension`   | no       | `defaultDetermineExtension`                                                                      | Overrides how the extension of a new object is chosen.                                        |
 
@@ -46,6 +47,8 @@ await repo.createObject({ type: 'object', key: 'notes/hello', content: { body: '
 
 - `search` returns `[]` when nothing matches, including when the base DN doesn't exist. It never
   throws "no such object".
+- `search` passes `attributes` to the server. The repository asks for `*` plus the revision
+  attribute, because operational attributes only come back when named.
 - `del` and `modify` on a missing DN throw an error with `name: 'LdapNoSuchObject'`.
 - `add` on an existing DN throws an error with `name: 'LdapEntryAlreadyExists'`.
 - Connection failures throw an error with `name: 'LdapConnectionFailed'`.
@@ -75,8 +78,10 @@ objectClass: top
 objectClass: organizationalUnit
 objectClass: contentiaFolder
 ou: notes
-contentiaParent:
 ```
+
+Entries directly under the base DN have no `contentiaParent`: an empty value is invalid for the
+directory-string syntax, so the attribute is left out.
 
 The repository doesn't extend your schema. Add the attribute types and object classes once (use your
 own OID prefix; `1.3.6.1.4.1.99999` is a placeholder):
@@ -105,8 +110,8 @@ attributetype ( 1.3.6.1.4.1.99999.1.3
 
 objectclass ( 1.3.6.1.4.1.99999.2.1
   NAME 'contentiaFile' SUP top STRUCTURAL
-  MUST ( cn $ contentiaParent $ contentiaExtension )
-  MAY ( contentiaContent ) )
+  MUST ( cn $ contentiaExtension )
+  MAY ( contentiaParent $ contentiaContent ) )
 
 objectclass ( 1.3.6.1.4.1.99999.2.2
   NAME 'contentiaFolder' SUP top AUXILIARY
@@ -126,17 +131,29 @@ If you rename the object classes or attributes through the options, rename them 
 - **Folders.** LDAP needs a parent entry before a child can be added, so `createObject` and
   `createFolder` add any missing ancestor OUs first.
 - **Updates.** `updateObject` is an LDAP `modify` that replaces the content attribute in place.
-- **Timestamps and revisions.** Entries carry no timestamps here: `createdAt` and `updatedAt` are
-  the Unix epoch. `metadata.revisionId` is the entry's DN, which doesn't change on update.
+- **Timestamps.** `createdAt` and `updatedAt` are the Unix epoch.
 - **Deletes.** `removeAtoms` resolves every key, then deletes all objects and empty folders in one
-  `bulkOps` call. A non-empty folder is skipped with a recoverable `ForbiddenError`, a missing key
-  or a failed operation with a recoverable `NotFoundError`.
+  `bulkOps` call. A non-empty folder is skipped with a recoverable `ForbiddenError` and a missing
+  key with a recoverable `NotFoundError`. A failed operation in the batch is skipped with a
+  recoverable `InternalError`, since a per-operation result carries no LDAP result code.
 - **Escaping.** Filter values are escaped per RFC 4515 (`\`, `*`, `(`, `)`, NUL) and RDN values per
   RFC 4514, so a key like `a*b` matches literally. `escapeFilterValue`, `eqFilter`, `andFilter`,
   `orFilter`, `buildDn` and `parseDn` are exported for your own queries.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the search results; the paged
   results control (RFC 2696) isn't used, so a large folder comes back in one search. Cursor
   pagination and `subscribeChanges` are not supported.
+
+## Revisions
+
+`metadata.revisionId` is the entry's `revisionAttribute`, an operational attribute the server
+changes on every modify. The default, `entryCSN`, is OpenLDAP's change sequence number. On 389
+Directory Server with the USN plugin use `entryUSN`; on Active Directory use `uSNChanged`. Avoid
+`modifyTimestamp`: it has one-second resolution, so two updates in the same second share a value.
+When an entry doesn't carry the attribute, objects report no `revisionId`.
+
+`updateObject` with a `metadata.revisionId` compares it with the entry's current revision and fails
+with `VersionMismatchError` when they differ. The comparison and the `modify` are two operations, so
+a write that lands between them is not detected.
 
 ## Errors
 
@@ -149,6 +166,7 @@ If you rename the object classes or attributes through the options, rename them 
 | `LdapConnectionFailed`   | `ServiceUnavailableError` |
 | anything else            | `InternalError`           |
 
-The object lookup behind `getObject`, `updateObject` and `createObject` treats a failed search as a
-missing object, so a search error there surfaces as `NotFoundError` (or lets `createObject` go
-ahead). `getAtom` on a key that is neither an object nor a folder fails with `BadRequestError`.
+Only a search that matches nothing counts as missing. A failed search surfaces as its mapped error
+from every lookup, so `createObject` never adds an entry after one, and `removeAtoms` fails before
+deleting anything. `getAtom` on a key that is neither an object nor a folder fails with
+`NotFoundError`.

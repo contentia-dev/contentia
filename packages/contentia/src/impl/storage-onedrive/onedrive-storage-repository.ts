@@ -9,7 +9,9 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
+  InternalError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -33,12 +35,11 @@ import {
   defaultDetermineExtension,
   type DetermineExtension,
   naturalCompare,
-  pathCombine,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
 
-import { encodeDrivePath, type OneDriveDataSource, type OneDriveItem } from './onedrive-datasource.js';
+import { errorForBatchResponse, type OneDriveDataSource, type OneDriveItem } from './onedrive-datasource.js';
 
 export interface OneDriveStorageRepositoryOptions {
   readonly dataSource: OneDriveDataSource;
@@ -97,7 +98,8 @@ const splitPath = (key: string): { parent: string, name: string } => {
  *    no auth header, saving a second authenticated round-trip.
  *
  * Empty folders are first-class — Microsoft Graph supports them natively
- * (unlike S3/R2/Vercel Blob), so no `.keep` placeholders are needed.
+ * (unlike S3/R2/Vercel Blob), so no `.keep` placeholders are needed. Writes
+ * create the folders above a key before uploading to it.
  */
 export class OneDriveStorageRepository extends StorageRepository {
   private readonly dataSource: OneDriveDataSource;
@@ -183,32 +185,63 @@ export class OneDriveStorageRepository extends StorageRepository {
    * Resolve an extension-free key to its (item, extension) pair by
    * probing each known serializer extension in parallel. Single
    * `$batch` round-trip with one GET per extension — better than N
-   * sequential GETs.
+   * sequential GETs. Only a 404 counts as a miss; any other failure,
+   * of the batch or of one probe, is returned.
    */
-  private async resolveFile(key: string): Promise<{ item: OneDriveItem, extension: string } | null> {
+  private async resolveFile(key: string): Promise<ContentiaResult<{ item: OneDriveItem, extension: string } | null>> {
     const base = this.stripExtension(stripSlashes(key));
     const requests = this.availableExtensions.slice(0, 20).map((ext, i) => ({
       id: String(i),
       method: 'GET' as const,
-      url: `${this.driveRootPathUrl(`${base}.${ext}`)}`,
+      url: this.driveRootPathUrl(`${base}.${ext}`),
     }));
     const batchResult = await this.dataSource.batch(requests);
-    if (Result.isFailure(batchResult)) return null;
+    if (Result.isFailure(batchResult)) return Result.fail(batchResult.failure);
     const responses = batchResult.success;
+    for (const r of responses) {
+      if (r.status === 404 || (r.status >= 200 && r.status < 300)) continue;
+      return Result.fail(errorForBatchResponse(r, `${base}.${this.availableExtensions[Number(r.id)] ?? '?'}`));
+    }
     for (const r of responses) {
       if (r.status >= 200 && r.status < 300) {
         const ext = this.availableExtensions[Number(r.id)];
-        if (ext) return { item: r.body as OneDriveItem, extension: ext };
+        if (ext) return Result.succeed({ item: r.body as OneDriveItem, extension: ext });
       }
     }
-    return null;
+    return Result.succeed(null);
   }
 
-  /** Path fragment used inside a `$batch` sub-request URL. */
+  /** Path-addressed URL used inside a `$batch` sub-request, in the data source's drive. */
   private driveRootPathUrl(relativePath: string): string {
-    const absolute = this.absolutePath(relativePath);
-    const encoded = encodeDrivePath(absolute);
-    return encoded === '' ? `/me/drive/root` : `/me/drive/root:/${encoded}:`;
+    return this.dataSource.itemUrl(this.absolutePath(relativePath));
+  }
+
+  /**
+   * Make sure the folder at the absolute drive path exists, creating any
+   * missing folder above it first. Costs one GET when it already exists.
+   */
+  private ensureFolder(absolute: string): Effect.Effect<void, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      if (absolute === '') return;
+      const item = yield* liftResult(this.dataSource.getItem(absolute));
+      if (item) {
+        if (!item.folder) {
+          return yield* Effect.fail(new BadRequestError(`OneDrive item is a file, not a folder: ${absolute}`));
+        }
+        return;
+      }
+      const { parent, name } = splitPath(absolute);
+      yield* this.ensureFolder(parent);
+      const created = yield* Effect.result(liftResult(this.dataSource.createFolder(parent, name)));
+      // Another writer creating it first is fine: folder creation is idempotent here.
+      if (Result.isFailure(created) && !(created.failure instanceof EntryAlreadyExistsError)) {
+        return yield* Effect.fail(created.failure);
+      }
+    });
+  }
+
+  private ensureParentFolder(key: string): Effect.Effect<void, ContentiaError> {
+    return this.ensureFolder(splitPath(this.absolutePath(this.stripExtension(key))).parent);
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -216,13 +249,13 @@ export class OneDriveStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const resolved = yield* Effect.promise(() => this.resolveFile(key));
+        const resolved = yield* liftResult(this.resolveFile(key));
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`OneDrive item not found: ${key}`));
         }
         const downloadUrl = resolved.item['@microsoft.graph.downloadUrl'];
         if (!downloadUrl) {
-          return yield* Effect.fail(new NotFoundError(`OneDrive item is missing @microsoft.graph.downloadUrl: ${key}`));
+          return yield* Effect.fail(new InternalError(`OneDrive item is missing @microsoft.graph.downloadUrl: ${key}`));
         }
         const text = yield* liftResult(this.dataSource.getContent(downloadUrl));
         const content = yield* Effect.promise(() => this.deserialize(resolved.extension, text));
@@ -232,7 +265,7 @@ export class OneDriveStorageRepository extends StorageRepository {
           createdAt: resolved.item.createdDateTime ?? new Date(0).toISOString(),
           updatedAt: resolved.item.lastModifiedDateTime ?? new Date(0).toISOString(),
           content,
-          metadata: { extension: resolved.extension, revisionId: resolved.item.eTag ?? resolved.item.id },
+          metadata: { extension: resolved.extension, revisionId: resolved.item.eTag },
         } satisfies StorageObject;
       })
     );
@@ -259,11 +292,9 @@ export class OneDriveStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.resolveFile(key));
+        const file = yield* liftResult(this.resolveFile(key));
         if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -274,7 +305,7 @@ export class OneDriveStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* liftResult(this.resolveFile(create.key));
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -285,6 +316,7 @@ export class OneDriveStorageRepository extends StorageRepository {
         const extension = this.resolveExtension(create.key, create.metadata);
         const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
         const fullKey = `${this.stripExtension(create.key)}.${extension}`;
+        yield* this.ensureParentFolder(create.key);
         yield* liftResult(this.dataSource.putContent(
           this.absolutePath(fullKey),
           serialized,
@@ -298,9 +330,15 @@ export class OneDriveStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(update.key));
+        const existing = yield* liftResult(this.resolveFile(update.key));
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`OneDrive item not found: ${update.key}`));
+        }
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && expected !== existing.item.eTag) {
+          return yield* Effect.fail(
+            new VersionMismatchError(`OneDrive item ${update.key} is at ${existing.item.eTag ?? '?'}, not ${expected}`),
+          );
         }
         if (update.content) {
           const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
@@ -319,12 +357,13 @@ export class OneDriveStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* liftResult(this.resolveFile(create.key));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
           ? yield* Effect.promise(() => this.serialize(extension, create.content!))
           : '';
         const fullKey = `${this.stripExtension(create.key)}.${extension}`;
+        if (!existing) yield* this.ensureParentFolder(create.key);
         yield* liftResult(this.dataSource.putContent(
           this.absolutePath(fullKey),
           serialized,
@@ -340,18 +379,8 @@ export class OneDriveStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(folderCreate.key);
         if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
-        const { parent, name } = splitPath(k);
-        const parentAbs = this.absolutePath(parent);
-        const result = yield* Effect.result(
-          liftResult(this.dataSource.createFolder(parentAbs, name)),
-        );
-        if (Result.isFailure(result)) {
-          // The 'already exists' error is fine — folder creation is idempotent
-          // from Contentia's perspective.
-          if (!(result.failure instanceof EntryAlreadyExistsError)) {
-            return yield* Effect.fail(result.failure);
-          }
-        }
+        // Creates any missing folder above `k` too; an existing one is fine.
+        yield* this.ensureFolder(this.absolutePath(k));
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
     );
@@ -370,35 +399,30 @@ export class OneDriveStorageRepository extends StorageRepository {
         }
 
         // ── Round-trip 1: resolve every key to its (item, extension), or probe
-        // for a folder facet when resolveFile returns null.
-        const resolved = yield* Effect.promise(async () => {
-          const out: Array<
-            | { key: string, kind: 'file', item: OneDriveItem, extension: string }
-            | { key: string, kind: 'folder', item: OneDriveItem }
-            | { key: string, kind: 'non-empty-folder' }
-            | { key: string, kind: 'missing' }
-          > = [];
-          for (const k of cleanKeys) {
-            const r = await this.resolveFile(k);
-            if (r) {
-              out.push({ key: k, kind: 'file', item: r.item, extension: r.extension });
-              continue;
-            }
-            // Probe for a folder item (no extension).
-            const itemResult = await this.dataSource.getItem(this.absolutePath(k));
-            if (Result.isSuccess(itemResult) && itemResult.success?.folder) {
-              const childCount = itemResult.success.folder.childCount ?? 0;
-              if (childCount > 0) {
-                out.push({ key: k, kind: 'non-empty-folder' });
-              } else {
-                out.push({ key: k, kind: 'folder', item: itemResult.success });
-              }
-            } else {
-              out.push({ key: k, kind: 'missing' });
-            }
+        // for a folder facet when resolveFile returns null. A failed probe
+        // fails the call rather than reading as "missing".
+        const resolved: Array<
+          | { key: string, kind: 'file', item: OneDriveItem, extension: string }
+          | { key: string, kind: 'folder', item: OneDriveItem }
+          | { key: string, kind: 'non-empty-folder' }
+          | { key: string, kind: 'missing' }
+        > = [];
+        for (const k of cleanKeys) {
+          const r = yield* liftResult(this.resolveFile(k));
+          if (r) {
+            resolved.push({ key: k, kind: 'file', item: r.item, extension: r.extension });
+            continue;
           }
-          return out;
-        });
+          // Probe for a folder item (no extension).
+          const item = yield* liftResult(this.dataSource.getItem(this.absolutePath(k)));
+          if (!item?.folder) {
+            resolved.push({ key: k, kind: 'missing' });
+          } else if ((item.folder.childCount ?? 0) > 0) {
+            resolved.push({ key: k, kind: 'non-empty-folder' });
+          } else {
+            resolved.push({ key: k, kind: 'folder', item });
+          }
+        }
 
         const fileFound = resolved.filter(r => r.kind === 'file') as Array<
           { key: string, kind: 'file', item: OneDriveItem, extension: string }
@@ -432,7 +456,9 @@ export class OneDriveStorageRepository extends StorageRepository {
                 removed += 1;
               } else {
                 yield* emit.recoverableError(
-                  new BadRequestError(`Graph $batch DELETE failed for ${f.key} (status ${sub?.status ?? '?'})`),
+                  sub
+                    ? errorForBatchResponse(sub, f.key)
+                    : new InternalError(`Graph $batch returned no response for DELETE ${f.key}`),
                 );
                 extraSkipped += 1;
               }
@@ -458,7 +484,9 @@ export class OneDriveStorageRepository extends StorageRepository {
                 removed += 1;
               } else {
                 yield* emit.recoverableError(
-                  new BadRequestError(`Graph $batch DELETE failed for folder ${f.key} (status ${sub?.status ?? '?'})`),
+                  sub
+                    ? errorForBatchResponse(sub, f.key)
+                    : new InternalError(`Graph $batch returned no response for DELETE ${f.key}`),
                 );
                 extraSkipped += 1;
               }
@@ -486,7 +514,8 @@ export class OneDriveStorageRepository extends StorageRepository {
   ): ContentiaStream.ContentiaStream<AtomSummary, ListAtomsDone> {
     return ContentiaStream.make<AtomSummary, ListAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const { summaries, aggregateTotal } = yield* this.collectFilteredSummaries(folderKey, options);
+        const { summaries, missingFolder, aggregateTotal } = yield* this.collectFilteredSummaries(folderKey, options);
+        if (missingFolder) yield* emit.recoverableError(missingFolder);
         if (summaries.length > 0) yield* emit.dataMany(summaries);
         return { total: aggregateTotal };
       })
@@ -496,7 +525,8 @@ export class OneDriveStorageRepository extends StorageRepository {
   listAtoms(folderKey: string, options: ListAtomsOptions): ContentiaStream.ContentiaStream<Atom, ListAtomsDone> {
     return ContentiaStream.make<Atom, ListAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const { summaries, aggregateTotal } = yield* this.collectFilteredSummaries(folderKey, options);
+        const { summaries, missingFolder, aggregateTotal } = yield* this.collectFilteredSummaries(folderKey, options);
+        if (missingFolder) yield* emit.recoverableError(missingFolder);
         for (const summary of summaries) {
           if (summary.type === 'object-summary') {
             const result = yield* Effect.result(ContentiaTask.runValueForwarding(this.getObject(summary.key), emit));
@@ -513,13 +543,32 @@ export class OneDriveStorageRepository extends StorageRepository {
     );
   }
 
-  /** Single `/children` GET — OneDrive's listing is server-side hierarchical. */
+  /**
+   * One `/children` listing per folder level — OneDrive's listing is
+   * server-side hierarchical. Graph answers 404 for a missing folder; that
+   * comes back as `missingFolder` with an empty listing.
+   */
   private collectFilteredSummaries(
     folderKey: string,
     options: ListAtomsOptions,
-  ): Effect.Effect<{ summaries: ReadonlyArray<AtomSummary>, aggregateTotal: number }, ContentiaError> {
+  ): Effect.Effect<
+    { summaries: ReadonlyArray<AtomSummary>, missingFolder?: NotFoundError, aggregateTotal: number },
+    ContentiaError
+  > {
     return Effect.gen({ self: this }, function*() {
-      const all = yield* collectAtomSummariesWithDepth(folderKey, key => this.listFolderLevel(key), options.depth);
+      const k = stripSlashes(folderKey);
+      const top = yield* Effect.result(this.listFolderLevel(k));
+      if (Result.isFailure(top)) {
+        if (top.failure instanceof NotFoundError) {
+          return { summaries: [], missingFolder: top.failure, aggregateTotal: 0 };
+        }
+        return yield* Effect.fail(top.failure);
+      }
+      const all = yield* collectAtomSummariesWithDepth(
+        k,
+        key => (key === k ? Effect.succeed([...top.success]) : this.listFolderLevel(key)),
+        options.depth,
+      );
       const sorted = [...all].sort((a, b) => naturalCompare(a.key, b.key));
       const aggregateTotal = sorted.length;
       return { summaries: applyPagination(sorted, options.pagination), aggregateTotal };
@@ -563,7 +612,7 @@ export class OneDriveStorageRepository extends StorageRepository {
       },
       pagination: {
         supported: true,
-        description: 'In-memory slicing over Graph /children responses; native cursor pagination not yet pushed down.',
+        description: 'In-memory slicing over Graph /children listings, read to the last @odata.nextLink.',
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
@@ -584,6 +633,3 @@ const contentTypeFor = (extension: string): string => {
   };
   return map[extension] ?? 'application/octet-stream';
 };
-
-// Reference unused imports so unused-symbol lints don't trip.
-void pathCombine;

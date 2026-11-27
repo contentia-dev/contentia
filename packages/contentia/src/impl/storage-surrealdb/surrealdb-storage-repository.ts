@@ -10,6 +10,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -37,7 +38,7 @@ import {
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
 
-import type { SurrealDbDataSource } from './surrealdb-datasource.js';
+import { errorForStatement, type SurrealDbDataSource } from './surrealdb-datasource.js';
 
 export interface SurrealDbStorageRepositoryOptions {
   readonly dataSource: SurrealDbDataSource;
@@ -75,6 +76,12 @@ const splitPath = (key: string): { parent: string, name: string } => {
   return { parent: k.slice(0, last), name: k.slice(last + 1) };
 };
 
+/** `'a/b/c'` → `['a', 'a/b', 'a/b/c']`; `''` → `[]`. */
+const folderChain = (folder: string): string[] => {
+  const segments = stripSlashes(folder).split('/').filter(s => s !== '');
+  return segments.map((_, i) => segments.slice(0, i + 1).join('/'));
+};
+
 /** Stored record shape — what we write into the file/folder tables. */
 interface StoredRecord {
   id?: string; // SurrealDB returns this as `<table>:<id>`
@@ -84,9 +91,14 @@ interface StoredRecord {
   extension?: string;
   content?: string;
   type: 'file' | 'folder';
+  /** Files only: starts at 1, goes up by one on every content write. */
+  revision?: number;
   createdAt: string;
   updatedAt: string;
 }
+
+const revisionIdOf = (row: StoredRecord): string | undefined =>
+  row.revision === undefined ? undefined : String(row.revision);
 
 /** SQL-injection guard for table names. */
 const validateIdentifier = (name: string): void => {
@@ -97,26 +109,31 @@ const validateIdentifier = (name: string): void => {
 
 /**
  * A {@link StorageRepository} backed by a SurrealDB cluster, talking the
- * HTTP `/sql` endpoint over `fetch`. Every Contentia atom becomes a row in
+ * HTTP `/rpc` endpoint over `fetch`. Every Contentia atom becomes a row in
  * one of two tables — `contentia_file` or `contentia_folder` — with the path
  * used as the SurrealDB record id.
  *
- * Four traits shape the implementation:
+ * Five traits shape the implementation:
  *
- *  - **`type::thing("table", $path)`-shaped record references.** SurQL
+ *  - **`type::record($table, $path)`-shaped record references.** SurQL
  *    treats `<table>:<id>` as a first-class composite identifier; we
- *    construct them via the `type::thing()` function for safe binding
+ *    construct them via the `type::record()` function for safe binding
  *    of arbitrary paths (slashes, special characters — all fine).
  *
- *  - **NS / DB header isolation.** Namespace and database are scoped
- *    via the `NS:` and `DB:` HTTP headers. Multiple Contentia instances
- *    share a cluster by handing the data source distinct (namespace,
- *    database) pairs.
+ *  - **Namespace / database headers.** Namespace and database are scoped
+ *    via the `Surreal-NS` and `Surreal-DB` HTTP headers. Multiple Contentia
+ *    instances share a cluster by handing the data source distinct
+ *    (namespace, database) pairs.
  *
  *  - **BEGIN / COMMIT transactions over SurQL.** `removeAtoms(N)`
- *    ships as one `POST /sql` body containing
+ *    ships as one query containing
  *    `BEGIN TRANSACTION; DELETE ...; DELETE ...; ...; COMMIT TRANSACTION;`.
  *    Atomic, one HTTP round-trip.
+ *
+ *  - **Revision counter.** File records carry a `revision` that every
+ *    content write bumps with `UPDATE … WHERE revision = $revision`, so a
+ *    write that lost a race matches nothing; `metadata.revisionId` is that
+ *    counter.
  *
  *  - **Per-statement result envelopes.** Even a single-statement query
  *    returns an array; the data source's `one()` helper unwraps to
@@ -213,47 +230,72 @@ export class SurrealDbStorageRepository extends StorageRepository {
    *
    *     SELECT * FROM <fileTable> WHERE type = "file" AND parent = $parent
    *                                AND name = $name LIMIT 1
+   *
+   * A failed query fails; only an empty result means the key is free.
    */
-  private async findFileRecord(key: string): Promise<StoredRecord | null> {
+  private findFileRecord(key: string): Effect.Effect<StoredRecord | null, ContentiaError> {
     const { parent, name } = splitPath(this.stripExtension(key));
-    const r = await this.dataSource.one<StoredRecord[]>(
-      `SELECT * FROM ${this.fileTable} WHERE type = "file" AND parent = $parent AND name = $name LIMIT 1`,
-      { parent, name },
+    return Effect.map(
+      liftResult(this.dataSource.one<StoredRecord[]>(
+        `SELECT * FROM ${this.fileTable} WHERE type = "file" AND parent = $parent AND name = $name LIMIT 1`,
+        { parent, name },
+      )),
+      rows => rows[0] ?? null,
     );
-    if (Result.isFailure(r)) return null;
-    return r.success[0] ?? null;
   }
 
-  private async hasFolder(key: string): Promise<boolean> {
-    const k = stripSlashes(key);
-    if (k === '') {
-      const r = await this.dataSource.one<StoredRecord[]>(
-        `SELECT id FROM ${this.fileTable} LIMIT 1`,
-      );
-      if (Result.isFailure(r)) return false;
-      if (r.success.length > 0) return true;
-      const fr = await this.dataSource.one<StoredRecord[]>(
-        `SELECT id FROM ${this.folderTable} LIMIT 1`,
-      );
-      if (Result.isFailure(fr)) return false;
-      return fr.success.length > 0;
-    }
-    // Either an explicit folder record exists at this path, OR any descendant.
-    const probe = await this.dataSource.one<StoredRecord[]>(
-      `SELECT id FROM ${this.folderTable} WHERE path = $path LIMIT 1`,
-      { path: k },
+  /** Whether `table` has any row matching `where` (SurQL, may be empty). */
+  private anyRow(table: string, where: string, vars: Record<string, unknown>): Effect.Effect<boolean, ContentiaError> {
+    return Effect.map(
+      liftResult(this.dataSource.one<StoredRecord[]>(`SELECT id FROM ${table}${where} LIMIT 1`, vars)),
+      rows => rows.length > 0,
     );
-    if (Result.isSuccess(probe) && probe.success.length > 0) return true;
-    const childProbe = await this.dataSource.one<StoredRecord[]>(
-      `SELECT id FROM ${this.fileTable} WHERE parent = $parent LIMIT 1`,
-      { parent: k },
-    );
-    if (Result.isSuccess(childProbe) && childProbe.success.length > 0) return true;
-    const subFolderProbe = await this.dataSource.one<StoredRecord[]>(
-      `SELECT id FROM ${this.folderTable} WHERE parent = $parent LIMIT 1`,
-      { parent: k },
-    );
-    return Result.isSuccess(subFolderProbe) && subFolderProbe.success.length > 0;
+  }
+
+  /** Whether `key` has a direct child — a file or a folder record. */
+  private hasChildren(key: string): Effect.Effect<boolean, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      if (yield* this.anyRow(this.fileTable, ' WHERE parent = $parent', { parent: key })) return true;
+      return yield* this.anyRow(this.folderTable, ' WHERE parent = $parent', { parent: key });
+    });
+  }
+
+  /** Either an explicit folder record exists at `key`, OR it has a child. */
+  private hasFolder(key: string): Effect.Effect<boolean, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const k = stripSlashes(key);
+      if (k === '') {
+        if (yield* this.anyRow(this.fileTable, '', {})) return true;
+        return yield* this.anyRow(this.folderTable, '', {});
+      }
+      if (yield* this.anyRow(this.folderTable, ' WHERE path = $path', { path: k })) return true;
+      return yield* this.hasChildren(k);
+    });
+  }
+
+  /**
+   * Create a folder record for each key that has none, in one request with
+   * one `CREATE` per key. A record that already exists is fine; any other
+   * failed statement fails.
+   */
+  private ensureFolders(keys: readonly string[]): Effect.Effect<void, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      if (keys.length === 0) return;
+      const now = new Date().toISOString();
+      const results = yield* liftResult(this.dataSource.batch(keys.map(key => {
+        const { parent, name } = splitPath(key);
+        const record: StoredRecord = { path: key, parent, name, type: 'folder', createdAt: now, updatedAt: now };
+        return {
+          surql: `CREATE type::record($table, $path) CONTENT $value`,
+          vars: { table: this.folderTable, path: key, value: record },
+        };
+      })));
+      for (const [i, statement] of results.entries()) {
+        if (statement.status !== 'ERR') continue;
+        const error = errorForStatement(statement, `folder ${keys[i]}`);
+        if (!(error instanceof EntryAlreadyExistsError)) return yield* Effect.fail(error);
+      }
+    });
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -261,7 +303,7 @@ export class SurrealDbStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const row = yield* Effect.promise(() => this.findFileRecord(key));
+        const row = yield* this.findFileRecord(key);
         if (!row) {
           return yield* Effect.fail(new NotFoundError(`SurrealDB record not found: ${key}`));
         }
@@ -273,10 +315,7 @@ export class SurrealDbStorageRepository extends StorageRepository {
           createdAt: row.createdAt ?? new Date(0).toISOString(),
           updatedAt: row.updatedAt ?? new Date(0).toISOString(),
           content,
-          // The SurrealDB record id (`<table>:<id>`) is the canonical
-          // revisionId — it changes when path changes, but stays stable
-          // across content updates. Conceptually similar to a primary key.
-          metadata: { extension, revisionId: row.id ?? '' },
+          metadata: { extension, revisionId: revisionIdOf(row) },
         } satisfies StorageObject;
       })
     );
@@ -285,7 +324,7 @@ export class SurrealDbStorageRepository extends StorageRepository {
   getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(() =>
       Effect.gen({ self: this }, function*() {
-        const exists = yield* Effect.promise(() => this.hasFolder(key));
+        const exists = yield* this.hasFolder(key);
         if (!exists) {
           return yield* Effect.fail(new NotFoundError(`SurrealDB folder not found: ${key || '<root>'}`));
         }
@@ -298,11 +337,11 @@ export class SurrealDbStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const row = yield* Effect.promise(() => this.findFileRecord(key));
+        const row = yield* this.findFileRecord(key);
         if (row) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit).pipe(
+          Effect.mapError(e => e instanceof NotFoundError ? new NotFoundError(`SurrealDB path not found: ${key}`) : e),
+        );
       })
     );
   }
@@ -313,7 +352,7 @@ export class SurrealDbStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.findFileRecord(create.key));
+        const existing = yield* this.findFileRecord(create.key);
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -335,14 +374,16 @@ export class SurrealDbStorageRepository extends StorageRepository {
           extension,
           content: serialized,
           type: 'file',
+          revision: 1,
           createdAt: now,
           updatedAt: now,
         };
 
-        // `CREATE type::thing("contentia_file", $path)` — type::thing safely
+        yield* this.ensureFolders(folderChain(parent));
+        // `CREATE type::record("contentia_file", $path)` — type::record safely
         // constructs the table:id record reference from arbitrary input.
         yield* liftResult(this.dataSource.one(
-          `CREATE type::thing($table, $path) CONTENT $value`,
+          `CREATE type::record($table, $path) CONTENT $value`,
           { table: this.fileTable, path: fullPath, value: record },
         ));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
@@ -353,22 +394,42 @@ export class SurrealDbStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileRecord(update.key));
+        const existing = yield* this.findFileRecord(update.key);
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`SurrealDB record not found: ${update.key}`));
+        }
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && expected !== revisionIdOf(existing)) {
+          return yield* Effect.fail(
+            new VersionMismatchError(
+              `SurrealDB record ${update.key} is at revision ${revisionIdOf(existing)}, not ${expected}`,
+            ),
+          );
         }
         if (update.content) {
           const extension = existing.extension ?? this.defaultFileExtension;
           const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
-          // `UPDATE type::thing(...)` MERGE patches selected fields.
-          yield* liftResult(this.dataSource.one(
-            `UPDATE type::thing($table, $path) MERGE $merge`,
+          // `UPDATE … MERGE` patches selected fields; the WHERE makes it match
+          // nothing when another write bumped the revision since the read.
+          const condition = existing.revision === undefined ? 'revision = NONE' : 'revision = $revision';
+          const updated = yield* liftResult(this.dataSource.one<StoredRecord[]>(
+            `UPDATE type::record($table, $path) MERGE $merge WHERE ${condition}`,
             {
               table: this.fileTable,
               path: existing.path,
-              merge: { content: serialized, updatedAt: new Date().toISOString() },
+              merge: {
+                content: serialized,
+                revision: (existing.revision ?? 0) + 1,
+                updatedAt: new Date().toISOString(),
+              },
+              ...(existing.revision === undefined ? {} : { revision: existing.revision }),
             },
           ));
+          if (updated.length === 0) {
+            return yield* Effect.fail(
+              new VersionMismatchError(`SurrealDB record ${update.key} changed while it was being updated`),
+            );
+          }
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -378,31 +439,14 @@ export class SurrealDbStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileRecord(create.key));
-        const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
-        const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
-          : '';
-        const { parent, name } = splitPath(this.stripExtension(create.key));
-        const fullPath = this.filePath(create.key, extension);
-        const now = new Date().toISOString();
-        const record: StoredRecord = {
-          path: fullPath,
-          parent,
-          name,
-          extension,
-          content: serialized,
-          type: 'file',
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-        };
-        // SurQL's `UPSERT` is the natural fit — creates on missing, updates
-        // when present.
-        yield* liftResult(this.dataSource.one(
-          `UPSERT type::thing($table, $path) CONTENT $value`,
-          { table: this.fileTable, path: fullPath, value: record },
-        ));
-        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
+        const existing = yield* this.findFileRecord(create.key);
+        if (existing) {
+          return yield* ContentiaTask.runValueForwarding(
+            this.updateObject({ key: create.key, content: create.content, metadata: create.metadata }),
+            emit,
+          );
+        }
+        return yield* ContentiaTask.runValueForwarding(this.createObject(create), emit);
       })
     );
   }
@@ -412,21 +456,8 @@ export class SurrealDbStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(folderCreate.key);
         if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
-        const { parent, name } = splitPath(k);
-        const now = new Date().toISOString();
-        const record: StoredRecord = {
-          path: k,
-          parent,
-          name,
-          type: 'folder',
-          createdAt: now,
-          updatedAt: now,
-        };
-        // UPSERT for idempotency — repeated createFolder calls don't error.
-        yield* liftResult(this.dataSource.one(
-          `UPSERT type::thing($table, $path) CONTENT $value`,
-          { table: this.folderTable, path: k, value: record },
-        ));
+        // Idempotent: a folder record that already exists is left as it is.
+        yield* this.ensureFolders(folderChain(k));
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
     );
@@ -444,68 +475,38 @@ export class SurrealDbStorageRepository extends StorageRepository {
           return { removed: 0, skipped: skipped0 };
         }
 
-        // ── Round-trip 1: resolve every key to its full path, one SELECT per key.
-        const resolved = yield* Effect.promise(async () => {
-          const out: Array<{ key: string, resolved: StoredRecord | null }> = [];
-          for (const k of cleanKeys) {
-            const row = await this.findFileRecord(k);
-            out.push({ key: k, resolved: row });
-          }
-          return out;
-        });
+        // ── Round-trip 1: resolve every key to its file record, one SELECT per
+        //    key. A failed lookup fails the whole removal before anything is
+        //    deleted.
+        const resolved = yield* Effect.forEach(
+          cleanKeys,
+          key => Effect.map(this.findFileRecord(key), row => ({ key, row })),
+        );
+        const found = resolved.flatMap(r => r.row ? [{ key: r.key, row: r.row }] : []);
+        const fileMissing = resolved.filter(r => r.row === null).map(r => r.key);
 
-        const found = resolved.filter(r => r.resolved !== null) as Array<{ key: string, resolved: StoredRecord }>;
-        const fileMissing = resolved.filter(r => r.resolved === null);
+        // ── Round-trip 1b: for file-miss keys, probe for a folder record and
+        //    for children. A folder with children is non-empty whether or
+        //    not it has a record of its own.
+        const folderProbes = yield* Effect.forEach(fileMissing, key =>
+          Effect.gen({ self: this }, function*() {
+            const explicit = yield* this.anyRow(this.folderTable, ' WHERE path = $path', { path: key });
+            const hasChildren = yield* this.hasChildren(key);
+            return { key, explicit, hasChildren };
+          }));
 
-        // ── Round-trip 1b: for file-miss keys, probe contentia_folder.
-        interface FolderProbeResult {
-          key: string;
-          folderPath: string | null; // non-null ↔ explicit folder record exists
-          hasChildren: boolean;
-        }
-        const folderProbes = yield* Effect.promise(async (): Promise<FolderProbeResult[]> => {
-          const results: FolderProbeResult[] = [];
-          for (const m of fileMissing) {
-            const folderResult = await this.dataSource.one<StoredRecord[]>(
-              `SELECT id FROM ${this.folderTable} WHERE path = $path LIMIT 1`,
-              { path: m.key },
-            );
-            const folderPath = Result.isSuccess(folderResult) && folderResult.success.length > 0 ? m.key : null;
-            let hasChildren = false;
-            if (folderPath !== null) {
-              const fileChild = await this.dataSource.one<StoredRecord[]>(
-                `SELECT id FROM ${this.fileTable} WHERE parent = $parent LIMIT 1`,
-                { parent: m.key },
-              );
-              if (Result.isSuccess(fileChild) && fileChild.success.length > 0) {
-                hasChildren = true;
-              } else {
-                const folderChild = await this.dataSource.one<StoredRecord[]>(
-                  `SELECT id FROM ${this.folderTable} WHERE parent = $parent LIMIT 1`,
-                  { parent: m.key },
-                );
-                hasChildren = Result.isSuccess(folderChild) && folderChild.success.length > 0;
-              }
-            }
-            results.push({ key: m.key, folderPath, hasChildren });
-          }
-          return results;
-        });
-
-        const emptyFolders = folderProbes.filter(p => p.folderPath !== null && !p.hasChildren) as Array<
-          FolderProbeResult & { folderPath: string }
-        >;
-        const nonEmptyFolders = folderProbes.filter(p => p.folderPath !== null && p.hasChildren);
-        const trulyMissing = folderProbes.filter(p => p.folderPath === null);
+        const emptyFolders = folderProbes.filter(p => p.explicit && !p.hasChildren);
+        const nonEmptyFolders = folderProbes.filter(p => p.hasChildren);
+        const trulyMissing = folderProbes.filter(p => !p.explicit && !p.hasChildren);
 
         // ── Round-trip 2: ONE BEGIN/COMMIT transaction with N DELETE
         // statements. Atomic — partial failures roll back. The whole SurQL
-        // string is built and posted to `/sql` in a single HTTP request.
+        // string is built and sent in a single HTTP request.
         if (found.length > 0) {
           yield* liftResult(this.dataSource.transaction(
             found.map(f => ({
-              surql: `DELETE type::thing($table, $path)`,
-              vars: { table: this.fileTable, path: f.resolved.path },
+              surql: `DELETE type::record($table, $path)`,
+              vars: { table: this.fileTable, path: f.row.path },
             })),
           ));
         }
@@ -513,8 +514,8 @@ export class SurrealDbStorageRepository extends StorageRepository {
         // ── Round-trip 3: delete empty folder records one by one.
         for (const ef of emptyFolders) {
           yield* liftResult(this.dataSource.one(
-            `DELETE type::thing($table, $path)`,
-            { table: this.folderTable, path: ef.folderPath },
+            `DELETE type::record($table, $path)`,
+            { table: this.folderTable, path: ef.key },
           ));
         }
 

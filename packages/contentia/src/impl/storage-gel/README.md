@@ -4,7 +4,7 @@
 talking to its HTTP EdgeQL endpoint over `fetch`. It runs anywhere `fetch` does.
 
 Objects and folders are rows of two EdgeQL object types, `ContentiaFile` and `ContentiaFolder` by
-default.
+default. The endpoint runs one statement per request.
 
 ```bash
 pnpm add contentia
@@ -76,6 +76,8 @@ Gel is schema-first and the repository never runs DDL. Add the types to your sch
 with `gel migration create` / `gel migrate`:
 
 ```edgeql
+using extension edgeql_http;
+
 module default {
   type ContentiaFile {
     required path: str { constraint exclusive };
@@ -83,10 +85,12 @@ module default {
     required name: str;
     required extension: str;
     content: str;
+    required revision: int64;
     required createdAt: str;
     required updatedAt: str;
 
     index on ((.parent, .name));
+    index on (.parent);
   }
 
   type ContentiaFolder {
@@ -101,43 +105,56 @@ module default {
 }
 ```
 
+`revision` is the write counter behind `revisionId`; see [Behaviour notes](#behaviour-notes).
+
 `createObject` checks for an existing object before it inserts. The `constraint exclusive` on `path`
-covers the race between two concurrent creates: the second insert fails with
-`ConstraintViolationError`, which surfaces as `EntryAlreadyExistsError`.
+covers the race between two concurrent creates: the second insert fails with a
+`ConstraintViolationError` whose message says `path violates exclusivity constraint`, which surfaces
+as `EntryAlreadyExistsError`.
 
 ## Operation mapping
 
-| Contentia operation         | EdgeQL                                                                                           |
-| --------------------------- | ------------------------------------------------------------------------------------------------ |
-| `getObject(key)`            | `SELECT ContentiaFile { … } FILTER .parent = <str>$parent AND .name = <str>$name LIMIT 1`        |
-| `createObject(key, …)`      | 1 × probe + 1 × `INSERT ContentiaFile { path := <str>$path, … }` + readback                      |
-| `updateObject(key, …)`      | 1 × probe + 1 × `UPDATE ContentiaFile FILTER .path = <str>$path SET { content := … }` + readback |
-| `createOrUpdateObject`      | 1 × probe + 1 × `INSERT … UNLESS CONFLICT ON .path ELSE ( UPDATE … )` + readback                 |
-| `createFolder(key)`         | 1 × `INSERT ContentiaFolder { … } UNLESS CONFLICT ON .path` + readback                           |
-| `removeAtoms([k₁…kₙ])`      | n × probe + 1 × `FOR p IN array_unpack(<array<str>>$paths) UNION ( DELETE ContentiaFile … )`     |
-| `listAtomSummaries(folder)` | 2 × `SELECT … FILTER .parent = <str>$parent` per folder level, one per type                      |
-| `getCapabilities()`         | no I/O                                                                                           |
+| Contentia operation         | EdgeQL                                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `getObject(key)`            | `SELECT ContentiaFile { … } FILTER .parent = <str>$parent AND .name = <str>$name LIMIT 1`                          |
+| `getAtom(key)`              | the `getObject` lookup, then `getFolder` if it is not an object                                                    |
+| `createObject(key, …)`      | 1 × lookup + 1 × `INSERT ContentiaFolder … UNLESS CONFLICT ON .path` per folder above it + 1 × `INSERT` + readback |
+| `updateObject(key, …)`      | 1 × lookup + 1 × `UPDATE ContentiaFile FILTER .path = <str>$path SET { …, revision := .revision + 1 }` + readback  |
+| `createOrUpdateObject`      | 1 × lookup + the folder inserts + 1 × `INSERT … UNLESS CONFLICT ON .path ELSE ( UPDATE … )` + readback             |
+| `createFolder(key)`         | 1 × `INSERT ContentiaFolder { … } UNLESS CONFLICT ON .path` for it and each folder above it + readback             |
+| `removeAtoms([k₁…kₙ])`      | a lookup per key, then 1 × `FOR p IN array_unpack(<array<str>>$paths) UNION ( DELETE ContentiaFile … )`            |
+| `listAtomSummaries(folder)` | 2 × `SELECT … FILTER .parent = <str>$parent` per folder level, one per type                                        |
+| `getCapabilities()`         | no I/O                                                                                                             |
 
 Every parameter carries its type in the query text (`<str>$path`, `<array<str>>$paths`), and writes
 assign with `:=` while filters compare with `=`.
 
 ## Behaviour notes
 
-- **Atomic deletes.** All objects passed to `removeAtoms` are deleted by one `FOR … UNION` query,
-  which runs as one transaction. Keys that match no object are looked up as folders, at up to three
-  extra queries each: an empty `ContentiaFolder` row is deleted with its own query, a folder with
-  children is skipped with a recoverable `ForbiddenError`, and anything else is skipped with a
-  recoverable `NotFoundError`.
-- **Folders.** Listings show folders that have a `ContentiaFolder` row. `createObject` does not
-  create one for its parent, so use `createFolder` for every folder that should appear in a listing.
-  `getFolder` also succeeds for a folder with no row as long as an object sits directly inside it.
-- **`revisionId`** is the row's Gel `id`. It does not change when the object is updated, and writes
-  are unconditional, so the last writer wins.
-- **Errors.** EdgeQL `ConstraintViolationError` / `ExclusivityViolationError` →
-  `EntryAlreadyExistsError`, `NoDataError` / `MissingRequiredError` → `NotFoundError`, any other
-  EdgeQL error → `InternalError`. Without an EdgeQL error in the body, HTTP 401 →
-  `AuthenticationError`, 403 → `ForbiddenError`, 404 → `NotFoundError`, 429 →
-  `TooManyRequestsError`, 5xx or an unreachable server → `ServiceUnavailableError`.
+- **Folders.** Writing an object inserts a `ContentiaFolder` for every folder above it, one
+  statement each, with `UNLESS CONFLICT ON .path` so existing folders are left alone:
+  `createObject('a/b/c')` makes `a` and `a/b` show up in listings. `createFolder` does the same for
+  the folder and the folders above it. `getFolder` also succeeds for a folder with no row while
+  something sits directly inside it.
+- **Deletes.** `removeAtoms` resolves every key before it deletes anything, and a failed lookup
+  fails the whole call. All objects are deleted by one `FOR … UNION` statement; only the objects it
+  returns count as removed. A key that is not an object is treated as a folder: one with an object
+  or folder in it is skipped with a recoverable `ForbiddenError`, an empty `ContentiaFolder` row is
+  deleted with its own statement, and anything else is skipped with a recoverable `NotFoundError`.
+- **`revisionId`** is the `revision` property as a string. Every insert sets it to 1 and every
+  update adds 1 in the same statement. Pass it back as `metadata.revisionId` to `updateObject` and
+  the update filters on `.revision = <int64>$revision`: if the object changed in the meantime, it
+  matches nothing and fails with `VersionMismatchError`. Without a `revisionId` the last writer
+  wins.
+- **Errors.** EdgeQL errors come back as HTTP 200 with an `error` body and map by their exact type
+  or code: a `ConstraintViolationError` for an exclusivity constraint → `EntryAlreadyExistsError`,
+  `TransactionConflictError` and its subtypes → `ConflictError`, `AuthenticationError` →
+  `AuthenticationError`, `AccessPolicyError` → `ForbiddenError`, anything else (other constraint
+  violations, `MissingRequiredError` included) → `InternalError`. A non-2xx response maps by status:
+  401 → `AuthenticationError`, 403 → `ForbiddenError`, 404 (a wrong URL or branch, or no
+  `edgeql_http` extension) → `InternalError`, 429 → `TooManyRequestsError`, 5xx or an unreachable
+  server → `ServiceUnavailableError`, anything else → `InternalError`. An unreadable response is
+  `InternalError`. A lookup that fails never reads as "not found".
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full listing. Cursor
   pagination and `subscribeChanges` are not supported.
 
@@ -147,3 +164,5 @@ assign with `:=` while filters compare with `=`.
   uses the HTTP EdgeQL endpoint.
 - No migrations. Provision the types yourself, as above.
 - No links between types. Folders are tied to their contents by a `parent` string property.
+- No multi-statement transactions. The HTTP endpoint runs one statement per request, so writing the
+  folders above an object and the object itself are separate statements.

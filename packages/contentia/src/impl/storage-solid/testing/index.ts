@@ -5,98 +5,115 @@ import { SolidDataSource } from '../solid-datasource.js';
 import { SolidStorageRepository } from '../solid-storage-repository.js';
 import { serializeTurtle, type TurtleTriple } from '../turtle.js';
 
-const POD_ROOT = 'https://alice.pod.test/contentia/';
-const TOKEN = 'solid_test_token';
+export const POD_ROOT = 'https://alice.pod.test/contentia/';
+export const TOKEN = 'solid_test_token';
 
-interface Resource {
+const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
+const LDP = 'http://www.w3.org/ns/ldp#';
+
+export interface MockSolidResource {
   url: string;
   content: string;
   contentType: string;
   etag: string;
 }
 
-const createMockSolid = () => {
-  const resources = new Map<string, Resource>();
-  const containers = new Set<string>();
-  containers.add(POD_ROOT);
+export interface MockSolid {
+  /** Files, by absolute URL. */
+  readonly resources: Map<string, MockSolidResource>;
+  /** Container URLs, each ending in `/`. Starts with the pod root. */
+  readonly containers: Set<string>;
+  readonly fetch: typeof fetch;
+}
+
+/**
+ * In-memory Solid Pod. It models the parts of the Solid Protocol the adapter relies on:
+ *
+ * - every request needs `Authorization: Bearer <TOKEN>`, otherwise 401;
+ * - `HEAD` and `GET` on a resource send its strong `ETag`; a `GET` on a container returns Turtle
+ *   with an `ldp:contains` triple per child;
+ * - `PUT` honours `If-None-Match: *` and `If-Match` (RFC 9110), answering 412 when they fail;
+ * - `DELETE` on a container that still contains resources is 409, which the protocol requires.
+ */
+export const createMockSolid = (): MockSolid => {
+  const resources = new Map<string, MockSolidResource>();
+  const containers = new Set<string>([POD_ROOT]);
 
   let etagCounter = 0;
   const nextEtag = (): string => `"${(++etagCounter).toString(16).padStart(8, '0')}"`;
 
+  const hasChildren = (containerUrl: string): boolean =>
+    [...resources.keys(), ...containers].some(url => url !== containerUrl && url.startsWith(containerUrl));
+
+  const listing = (url: string): string => {
+    const triples: TurtleTriple[] = [
+      { subject: url, predicate: RDF_TYPE, object: `${LDP}BasicContainer` },
+      { subject: url, predicate: RDF_TYPE, object: `${LDP}Container` },
+    ];
+    for (const r of resources.values()) {
+      const tail = r.url.slice(url.length);
+      if (!r.url.startsWith(url) || tail === '' || tail.includes('/')) continue;
+      triples.push({ subject: url, predicate: `${LDP}contains`, object: r.url });
+      triples.push({ subject: r.url, predicate: RDF_TYPE, object: `${LDP}Resource` });
+    }
+    for (const c of containers) {
+      const tail = c.slice(url.length);
+      if (c === url || !c.startsWith(url) || tail.slice(0, -1).includes('/')) continue;
+      triples.push({ subject: url, predicate: `${LDP}contains`, object: c });
+      triples.push({ subject: c, predicate: RDF_TYPE, object: `${LDP}BasicContainer` });
+    }
+    return serializeTurtle(triples, { baseIri: url });
+  };
+
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : (input as URL).toString();
     const method = (init?.method ?? 'GET').toUpperCase();
-    const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
-    if (auth !== `Bearer ${TOKEN}`) return new Response('Unauthorized', { status: 401 });
+    const headers = (init?.headers as Record<string, string> | undefined) ?? {};
+    if (headers['Authorization'] !== `Bearer ${TOKEN}`) return new Response('Unauthorized', { status: 401 });
 
     if (method === 'HEAD') {
-      if (containers.has(url) || resources.has(url)) return new Response(null, { status: 200 });
+      const resource = resources.get(url);
+      if (resource) return new Response(null, { status: 200, headers: { etag: resource.etag } });
+      if (containers.has(url)) return new Response(null, { status: 200 });
       return new Response(null, { status: 404 });
     }
 
     if (method === 'DELETE') {
       if (resources.delete(url)) return new Response(null, { status: 204 });
-      if (containers.delete(url)) return new Response(null, { status: 204 });
+      if (containers.has(url)) {
+        if (hasChildren(url)) return new Response('container is not empty', { status: 409 });
+        containers.delete(url);
+        return new Response(null, { status: 204 });
+      }
       return new Response('not found', { status: 404 });
     }
 
     if (method === 'PUT') {
-      const ct = (init?.headers as Record<string, string> | undefined)?.['Content-Type'] ?? '';
-      const ifNoneMatch = (init?.headers as Record<string, string> | undefined)?.['If-None-Match'];
+      const contentType = headers['Content-Type'] ?? '';
+      const ifNoneMatch = headers['If-None-Match'];
+      const ifMatch = headers['If-Match'];
       const body = init?.body as string ?? '';
 
-      if (url.endsWith('/') && ct.startsWith('text/turtle')) {
+      if (url.endsWith('/') && contentType.startsWith('text/turtle')) {
         if (containers.has(url) && ifNoneMatch === '*') return new Response('exists', { status: 412 });
         containers.add(url);
         return new Response(null, { status: 201 });
       }
-      if (resources.has(url) && ifNoneMatch === '*') return new Response('exists', { status: 412 });
-      resources.set(url, { url, content: body, contentType: ct, etag: nextEtag() });
-      return new Response(null, { status: 201, headers: { etag: nextEtag() } });
+      const existing = resources.get(url);
+      if (existing && ifNoneMatch === '*') return new Response('exists', { status: 412 });
+      if (ifMatch !== undefined) {
+        const matches = existing !== undefined
+          && (ifMatch.trim() === '*' || ifMatch.split(',').map(tag => tag.trim()).includes(existing.etag));
+        if (!matches) return new Response('precondition failed', { status: 412 });
+      }
+      const etag = nextEtag();
+      resources.set(url, { url, content: body, contentType, etag });
+      return new Response(null, { status: existing ? 204 : 201, headers: { etag } });
     }
 
     if (method === 'GET') {
       if (url.endsWith('/') && containers.has(url)) {
-        const childTriples: TurtleTriple[] = [];
-        const containerSubject = url;
-        childTriples.push({
-          subject: containerSubject,
-          predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-          object: 'http://www.w3.org/ns/ldp#BasicContainer',
-        });
-        childTriples.push({
-          subject: containerSubject,
-          predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-          object: 'http://www.w3.org/ns/ldp#Container',
-        });
-        for (const r of resources.values()) {
-          if (!r.url.startsWith(url)) continue;
-          const tail = r.url.slice(url.length);
-          if (tail === '' || tail.includes('/')) continue;
-          childTriples.push({
-            subject: containerSubject,
-            predicate: 'http://www.w3.org/ns/ldp#contains',
-            object: r.url,
-          });
-          childTriples.push({
-            subject: r.url,
-            predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-            object: 'http://www.w3.org/ns/ldp#Resource',
-          });
-        }
-        for (const c of containers) {
-          if (c === url || !c.startsWith(url)) continue;
-          const tail = c.slice(url.length);
-          if (tail === '' || tail.slice(0, -1).includes('/')) continue;
-          childTriples.push({ subject: containerSubject, predicate: 'http://www.w3.org/ns/ldp#contains', object: c });
-          childTriples.push({
-            subject: c,
-            predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-            object: 'http://www.w3.org/ns/ldp#BasicContainer',
-          });
-        }
-        const ttl = serializeTurtle(childTriples, { baseIri: url });
-        return new Response(ttl, { status: 200, headers: { 'content-type': 'text/turtle' } });
+        return new Response(listing(url), { status: 200, headers: { 'content-type': 'text/turtle' } });
       }
       const resource = resources.get(url);
       if (!resource) return new Response('not found', { status: 404 });
@@ -136,5 +153,4 @@ export const solidContractCase: StorageContractCase = {
       defaultFileExtension: 'json',
     });
   },
-  skip: ['createFolder'],
 };

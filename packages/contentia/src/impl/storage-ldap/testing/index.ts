@@ -12,14 +12,17 @@ import {
 } from '../ldap-datasource.js';
 import { LdapStorageRepository } from '../ldap-storage-repository.js';
 
-const BASE_DN = 'ou=cms,dc=example,dc=com';
+export const BASE_DN = 'ou=cms,dc=example,dc=com';
 
-interface StoredEntry {
+export interface FakeLdapEntry {
   dn: string;
+  /** User attributes. */
   attributes: Record<string, string[]>;
+  /** Server-maintained attributes, returned only when a search names them. */
+  operational: Record<string, string>;
 }
 
-const normaliseDn = (dn: string): string => dn.toLowerCase().replace(/\s*,\s*/g, ',').trim();
+export const normaliseDn = (dn: string): string => dn.toLowerCase().replace(/\s*,\s*/g, ',').trim();
 
 type Filter =
   | { kind: 'eq', attr: string, value: string, hasWildcard: boolean }
@@ -85,7 +88,7 @@ const parseFilter = (input: string): Filter => {
 
 const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-const evalFilter = (entry: StoredEntry, filter: Filter): boolean => {
+const evalFilter = (entry: FakeLdapEntry, filter: Filter): boolean => {
   switch (filter.kind) {
     case 'and':
       return filter.filters.every(f => evalFilter(entry, f));
@@ -94,7 +97,6 @@ const evalFilter = (entry: StoredEntry, filter: Filter): boolean => {
     case 'not':
       return !evalFilter(entry, filter.filter);
     case 'present':
-      if (filter.attr === 'objectClass') return entry.attributes['objectClass'] !== undefined;
       return entry.attributes[filter.attr] !== undefined;
     case 'eq': {
       const values = entry.attributes[filter.attr] ?? [];
@@ -112,14 +114,73 @@ const parentDnOf = (dn: string): string => {
   return idx === -1 ? '' : dn.slice(idx + 1);
 };
 
-const createMockLdapOps = (): { ops: LdapOps, entries: Map<string, StoredEntry> } => {
-  const entries = new Map<string, StoredEntry>();
+const ldapError = (name: string, message: string): Error => {
+  const err = new Error(message);
+  err.name = name;
+  return err;
+};
+
+/** Attributes the server maintains (`NO-USER-MODIFICATION`), as OpenLDAP does. */
+const OPERATIONAL_ATTRIBUTES = ['entryCSN', 'createTimestamp', 'modifyTimestamp'];
+
+/** `20261127101112Z`: GeneralizedTime at one-second resolution, as `modifyTimestamp`. */
+const generalizedTime = (date: Date): string => date.toISOString().replace(/[-:T]/g, '').replace(/\.\d{3}Z$/, 'Z');
+
+/**
+ * Projects an entry onto a search's requested attributes (RFC 4511 §4.5.1.8):
+ * no list or `*` means all user attributes, `+` all operational ones (RFC
+ * 3673), and an operational attribute otherwise only comes back by name.
+ */
+const project = (entry: FakeLdapEntry, requested: ReadonlyArray<string> | undefined): LdapEntry => {
+  const wanted = requested ?? [];
+  const allUser = wanted.length === 0 || wanted.includes('*');
+  const allOperational = wanted.includes('+');
+  const attributes: Record<string, string[]> = {};
+  for (const [name, values] of Object.entries(entry.attributes)) {
+    if (allUser || wanted.includes(name)) attributes[name] = [...values];
+  }
+  for (const [name, value] of Object.entries(entry.operational)) {
+    if (allOperational || wanted.includes(name)) attributes[name] = [value];
+  }
+  return { dn: entry.dn, attributes };
+};
+
+/**
+ * Rejects what a real server rejects: an empty value (the directory-string
+ * syntax needs at least one character, RFC 4517 §3.3.6) and a write to a
+ * server-maintained attribute.
+ */
+const checkValues = (dn: string, name: string, values: ReadonlyArray<string>): void => {
+  if (OPERATIONAL_ATTRIBUTES.includes(name)) {
+    throw ldapError('LdapConstraintViolation', `${name} is not user-modifiable (${dn})`);
+  }
+  if (values.some(v => v === '')) {
+    throw ldapError('LdapInvalidAttributeSyntax', `${name}: value #0 invalid per syntax (${dn})`);
+  }
+};
+
+/**
+ * An in-memory {@link LdapOps} that evaluates the repository's real filter
+ * strings and maintains `entryCSN` / `createTimestamp` / `modifyTimestamp`
+ * the way OpenLDAP does.
+ */
+export const createFakeLdapOps = (): { ops: LdapOps, entries: Map<string, FakeLdapEntry> } => {
+  const entries = new Map<string, FakeLdapEntry>();
+  let changeCount = 0;
+
+  /** `YYYYmmddHHMMSS.uuuuuuZ#count#sid#mod`, unique per change. */
+  const nextCsn = (now: Date): string => {
+    changeCount += 1;
+    const micros = `${String(now.getUTCMilliseconds()).padStart(3, '0')}000`;
+    const time = generalizedTime(now).replace(/Z$/, `.${micros}Z`);
+    return `${time}#${changeCount.toString(16).padStart(6, '0')}#000#000000`;
+  };
 
   const ops: LdapOps = {
     async search(options: LdapSearchOptions): Promise<LdapEntry[]> {
       const filter = parseFilter(options.filter);
       const baseNormal = normaliseDn(options.base);
-      const matches: StoredEntry[] = [];
+      const matches: FakeLdapEntry[] = [];
       if (options.scope === 'base') {
         const entry = entries.get(baseNormal);
         if (entry && evalFilter(entry, filter)) matches.push(entry);
@@ -138,52 +199,63 @@ const createMockLdapOps = (): { ops: LdapOps, entries: Map<string, StoredEntry> 
         }
       }
       const limit = options.sizeLimit ?? Infinity;
-      return matches.slice(0, limit).map(e => ({ dn: e.dn, attributes: { ...e.attributes } }));
+      return matches.slice(0, limit).map(e => project(e, options.attributes));
     },
 
     async add(dn: string, attributes: Record<string, string | string[]>): Promise<void> {
       const norm = normaliseDn(dn);
-      if (entries.has(norm)) {
-        const err = new Error(`Entry already exists: ${dn}`);
-        err.name = 'LdapEntryAlreadyExists';
-        throw err;
-      }
+      if (entries.has(norm)) throw ldapError('LdapEntryAlreadyExists', `Entry already exists: ${dn}`);
       const normalised: Record<string, string[]> = {};
       for (const [k, v] of Object.entries(attributes)) {
-        normalised[k] = Array.isArray(v) ? [...v] : [v];
+        const values = Array.isArray(v) ? [...v] : [v];
+        checkValues(dn, k, values);
+        normalised[k] = values;
       }
-      entries.set(norm, { dn, attributes: normalised });
+      const now = new Date();
+      entries.set(norm, {
+        dn,
+        attributes: normalised,
+        operational: {
+          entryCSN: nextCsn(now),
+          createTimestamp: generalizedTime(now),
+          modifyTimestamp: generalizedTime(now),
+        },
+      });
     },
 
     async modify(dn: string, changes: ReadonlyArray<LdapModifyChange>): Promise<void> {
-      const norm = normaliseDn(dn);
-      const entry = entries.get(norm);
-      if (!entry) {
-        const err = new Error(`No such object: ${dn}`);
-        err.name = 'LdapNoSuchObject';
-        throw err;
-      }
+      const entry = entries.get(normaliseDn(dn));
+      if (!entry) throw ldapError('LdapNoSuchObject', `No such object: ${dn}`);
+      // A modify is atomic (RFC 4511 §4.6): apply to a copy, commit at the end.
+      const next: Record<string, string[]> = { ...entry.attributes };
       for (const c of changes) {
         const { type, values } = c.modification;
+        checkValues(dn, type, values);
         if (c.operation === 'replace') {
-          entry.attributes[type] = [...values];
+          if (values.length > 0) next[type] = [...values];
+          else delete next[type];
         } else if (c.operation === 'add') {
-          entry.attributes[type] = [...(entry.attributes[type] ?? []), ...values];
-        } else if (c.operation === 'delete') {
-          const remaining = (entry.attributes[type] ?? []).filter(v => !values.includes(v));
-          if (remaining.length > 0) entry.attributes[type] = remaining;
-          else delete entry.attributes[type];
+          next[type] = [...(next[type] ?? []), ...values];
+        } else {
+          const present = next[type] ?? [];
+          if (present.length === 0 || values.some(v => !present.includes(v))) {
+            throw ldapError('LdapNoSuchAttribute', `${type}: no such value (${dn})`);
+          }
+          const remaining = values.length === 0 ? [] : present.filter(v => !values.includes(v));
+          if (remaining.length > 0) next[type] = remaining;
+          else delete next[type];
         }
       }
+      const now = new Date();
+      entry.attributes = next;
+      entry.operational = { ...entry.operational, entryCSN: nextCsn(now), modifyTimestamp: generalizedTime(now) };
     },
 
     async del(dn: string): Promise<void> {
       const norm = normaliseDn(dn);
-      if (!entries.has(norm)) {
-        const err = new Error(`No such object: ${dn}`);
-        err.name = 'LdapNoSuchObject';
-        throw err;
-      }
+      if (!entries.has(norm)) throw ldapError('LdapNoSuchObject', `No such object: ${dn}`);
+      const hasChildren = [...entries.values()].some(e => normaliseDn(parentDnOf(e.dn)) === norm);
+      if (hasChildren) throw ldapError('LdapNotAllowedOnNonLeaf', `Entry has children: ${dn}`);
       entries.delete(norm);
     },
 
@@ -206,6 +278,10 @@ const createMockLdapOps = (): { ops: LdapOps, entries: Map<string, StoredEntry> 
   return { ops, entries };
 };
 
+/** Adds the base entry; real LDAP requires the base DN to exist. */
+export const provisionBaseDn = (ops: LdapOps): Promise<void> =>
+  ops.add(BASE_DN, { objectClass: ['top', 'organizationalUnit'], ou: 'cms' });
+
 const makeSerializerRegistry = () => ({
   json: {
     format: { mediaType: 'application/json' } as never,
@@ -218,13 +294,10 @@ export const ldapContractCase: StorageContractCase = {
   name: 'LdapStorageRepository',
   missingFolderBehavior: 'silent',
   async makeRepo() {
-    const { ops, entries } = createMockLdapOps();
-    // Provision the base DN entry — real LDAP requires the base to exist.
-    await ops.add(BASE_DN, { objectClass: ['top', 'organizationalUnit'], ou: 'cms' });
-    void entries;
-    const ds = new LdapDataSource({ ops });
+    const { ops } = createFakeLdapOps();
+    await provisionBaseDn(ops);
     return new LdapStorageRepository({
-      dataSource: ds,
+      dataSource: new LdapDataSource({ ops }),
       baseDn: BASE_DN,
       serializerRegistry: makeSerializerRegistry(),
       defaultFileExtension: 'json',

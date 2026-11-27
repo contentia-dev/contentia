@@ -26,6 +26,7 @@ export type FilterValue =
   | string
   | number
   | boolean
+  | null
   | { $eq?: unknown, $in?: unknown[], $ne?: unknown };
 
 export type Filter = Record<string, FilterValue | Record<string, unknown>>;
@@ -90,6 +91,11 @@ export interface StorageDoc {
   name: string;
   extension?: string;
   content?: string;
+  /**
+   * Files only: starts at 1 and goes up by one on every content write. Writes
+   * replace the document only while it still holds the revision they read.
+   */
+  revision?: number;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -143,9 +149,10 @@ export interface MongoDataSourceOptions {
  *  - `findFileDoc(parent, name)` — single `findOne` on `(type, parent, name)`.
  *  - `findById(id)` — direct primary-key lookup.
  *  - `insertOne(doc)` — create-only; surfaces 11000 as `EntryAlreadyExistsError`.
- *  - `upsert(doc)` — `replaceOne` with `{upsert: true}`.
+ *  - `replaceAtRevision(doc, revision)` — `replaceOne({_id, revision}, doc)`;
+ *    reports whether a document still at that revision was replaced.
  *  - `hasDescendants(parent)` — `countDocuments({parent})` to check whether a
- *    folder has children; used by `getFolder`/`getAtom`.
+ *    folder has children; used by `getFolder`/`getAtom`/`removeAtoms`.
  *  - `aggregateChildren(parent)` — **aggregation pipeline** for listings;
  *    `[{$match: {parent}}, {$sort: {name: 1}}, {$project: {content: 0}}]`.
  *    The repository never materialises the content field for list views.
@@ -187,11 +194,16 @@ export class MongoDataSource {
     }
   }
 
-  /** Upsert by `_id`. */
-  async upsert(doc: StorageDoc): Promise<ContentiaResult<void>> {
+  /**
+   * Replace `doc` only while the stored document still has `revision`, in one
+   * atomic `replaceOne`. `undefined` matches a document with no `revision`
+   * field (Mongo's `{ field: null }` matches a missing field). Succeeds with
+   * `false` when nothing matched: the document moved on or is gone.
+   */
+  async replaceAtRevision(doc: StorageDoc, revision: number | undefined): Promise<ContentiaResult<boolean>> {
     try {
-      await this.collection.replaceOne({ _id: doc._id }, doc, { upsert: true });
-      return Result.succeed(undefined);
+      const result = await this.collection.replaceOne({ _id: doc._id, revision: revision ?? null }, doc);
+      return Result.succeed(result.matchedCount > 0);
     } catch (err) {
       return Result.fail(mapError(err, doc._id));
     }

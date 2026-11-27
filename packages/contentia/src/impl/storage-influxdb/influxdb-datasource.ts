@@ -3,6 +3,7 @@ import * as Result from 'effect/Result';
 import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
+  BadRequestError,
   ForbiddenError,
   InternalError,
   NotFoundError,
@@ -101,6 +102,26 @@ export interface InfluxPoint {
 }
 
 /**
+ * Why line protocol can't carry `point`, or `null` if it can. Tag values
+ * can't be empty (InfluxDB rejects `tag=`), and no tag or field value may
+ * hold a newline, which separates points.
+ */
+const lineProtocolProblem = (point: InfluxPoint): string | null => {
+  for (const [key, value] of Object.entries(point.tags)) {
+    if (value === '') return `tag "${key}" is empty`;
+    if (/[\r\n]/.test(key) || /[\r\n]/.test(value)) return `tag "${key}" contains a line break`;
+  }
+  const fields = Object.entries(point.fields);
+  if (fields.length === 0) return 'a point needs at least one field';
+  for (const [key, value] of fields) {
+    if (/[\r\n]/.test(key) || (typeof value === 'string' && /[\r\n]/.test(value))) {
+      return `field "${key}" contains a line break`;
+    }
+  }
+  return null;
+};
+
+/**
  * Predicate clause for {@link InfluxDbDataSource.delete}. Influx v2's
  * delete language supports only `=` equality between AND'd clauses. OR
  * is NOT reliably supported across versions.
@@ -155,6 +176,10 @@ export class InfluxDbDataSource {
    */
   async write(points: ReadonlyArray<InfluxPoint>): Promise<ContentiaResult<void>> {
     if (points.length === 0) return Result.succeed(undefined);
+    for (const point of points) {
+      const problem = lineProtocolProblem(point);
+      if (problem) return Result.fail(new BadRequestError(`Cannot write InfluxDB point: ${problem}`));
+    }
     const nowNs = `${Date.now()}000000`; // millis → ns
     const body = points
       .map(p =>
@@ -192,7 +217,12 @@ export class InfluxDbDataSource {
       return Result.fail(new ServiceUnavailableError('InfluxDB unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), flux.slice(0, 60));
-    const csv = await response.text();
+    let csv: string;
+    try {
+      csv = await response.text();
+    } catch (cause) {
+      return Result.fail(new ServiceUnavailableError('InfluxDB query response was cut off', { cause }));
+    }
     try {
       return Result.succeed(parseAnnotatedCsv(csv));
     } catch (cause) {

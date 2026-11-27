@@ -35,7 +35,12 @@ import {
 } from 'contentia/storage';
 
 import { unsupportedChanges } from 'contentia/storage';
-import { type NotionBlock, NotionDataSource, type NotionDataSourceOptions } from './notion-datasource.js';
+import {
+  type NotionBlock,
+  NotionDataSource,
+  type NotionDataSourceOptions,
+  paragraphsForBody,
+} from './notion-datasource.js';
 
 export interface NotionStorageRepositoryOptions extends NotionDataSourceOptions {
   /**
@@ -88,7 +93,8 @@ const hasChildPages = (blocks: ReadonlyArray<NotionBlock>): boolean =>
  * **Pages with child pages are folders; leaf pages are objects.** The object
  * body is the rendered text of the page's paragraph blocks (everything
  * non-`child_page`), joined by `\n`. On write, the page's body paragraphs
- * are replaced by a single fresh paragraph holding `content.body`.
+ * are replaced by fresh paragraphs holding `content.body`, laid out within
+ * Notion's request limits (one paragraph unless the body is very long).
  *
  * Trade-offs (made explicit in the README):
  *
@@ -98,8 +104,9 @@ const hasChildPages = (blocks: ReadonlyArray<NotionBlock>): boolean =>
  *   surfaces `x` as an `object-summary` until you put something in it.
  * - **Plain-text body only.** Rich-text formatting, headings, lists, embeds
  *   are lossy. Use a Notion-aware adapter on top if you need fidelity.
- * - **No native version counter.** Notion's `last_edited_time` is a
- *   timestamp, not a monotonic version — OCC isn't exposed.
+ * - **No revisions.** Notion pages have no version, and `last_edited_time`
+ *   is rounded down to the minute, so it can't tell two edits apart. No
+ *   `metadata.revisionId` is reported and updates are last-writer-wins.
  *
  * Runtime-agnostic — only depends on `fetch`. Caller owns OAuth refresh via
  * `auth.tokenProvider`.
@@ -168,10 +175,6 @@ export class NotionStorageRepository extends StorageRepository {
           createdAt: page.createdTime,
           updatedAt: page.lastEditedTime,
           content: { body: blocksToBody(blocks) },
-          // `revisionId` carries the page id — Notion has no monotonic version
-          // counter, but the page id is stable across reads so callers can use
-          // it to disambiguate identical-title leaf pages.
-          metadata: { revisionId: resolved },
         } satisfies StorageObject;
       })
     );
@@ -241,6 +244,9 @@ export class NotionStorageRepository extends StorageRepository {
         if (name === '') {
           return yield* Effect.fail(new BadRequestError(`Notion object keys cannot be empty`));
         }
+        const body = String((create.content as { body?: unknown }).body ?? '');
+        // Fail a body Notion can't hold before writing any folder page.
+        yield* Effect.fromResult(paragraphsForBody(body));
         const parentId = yield* liftResult(this.ensureFolderChain(parent));
 
         const existing = yield* liftResult(this.dataSource.findChildByTitle(parentId, name));
@@ -249,7 +255,6 @@ export class NotionStorageRepository extends StorageRepository {
             new EntryAlreadyExistsError(`An object with key "${create.key}" already exists`),
           );
         }
-        const body = String((create.content as { body?: unknown }).body ?? '');
         const created = yield* liftResult(this.dataSource.createChildPage(parentId, name, body));
         this.pathCache.set(trimSlashes(create.key), created.id);
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);

@@ -6,7 +6,6 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
-  NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
 } from 'contentia/core';
@@ -35,7 +34,8 @@ import {
 //   2. **Multi-statement pipelines.** A single HTTP request can carry N
 //      statements; the server executes them in order over one connection,
 //      returning N results in the same response array. The repository
-//      uses a `batch` request with one step per key for `removeAtoms`.
+//      sends every multi-statement write as one `batch` request wrapped in
+//      `BEGIN` / `COMMIT`, so it applies completely or not at all.
 
 const safeText = async (response: Response): Promise<string> => {
   try {
@@ -179,7 +179,9 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
     case 403:
       return Result.fail(new ForbiddenError(`libSQL access denied for ${context}${detail}`));
     case 404:
-      return Result.fail(new NotFoundError(`libSQL not found: ${context}`));
+      // Keys never travel in the URL, so a 404 means the pipeline endpoint or
+      // database doesn't exist, not that a row is missing.
+      return Result.fail(new InternalError(`libSQL endpoint not found for ${context}; check the database URL`));
     case 429:
       return Result.fail(new TooManyRequestsError(`libSQL rate-limited request for ${context}`));
     default:
@@ -195,13 +197,36 @@ const errorForStatement = (
   context: string,
 ): InternalError | EntryAlreadyExistsError => {
   const message = err.message ?? '';
-  // SQLite reports unique-constraint violations as
-  // `SQLITE_CONSTRAINT_PRIMARYKEY` or `SQLITE_CONSTRAINT_UNIQUE`.
-  if (/UNIQUE constraint failed|SQLITE_CONSTRAINT/i.test(message) || err.code?.startsWith('SQLITE_CONSTRAINT')) {
+  // SQLite reports a duplicate key as `UNIQUE constraint failed: …`, with the
+  // extended code `SQLITE_CONSTRAINT_PRIMARYKEY` or `SQLITE_CONSTRAINT_UNIQUE`.
+  // Other constraint failures (CHECK, NOT NULL) are not duplicates.
+  if (
+    /UNIQUE constraint failed/i.test(message)
+    || err.code === 'SQLITE_CONSTRAINT_PRIMARYKEY'
+    || err.code === 'SQLITE_CONSTRAINT_UNIQUE'
+  ) {
     return new EntryAlreadyExistsError(`libSQL unique constraint failed for ${context}: ${message}`);
   }
   return new InternalError(`libSQL statement failed for ${context}: ${message}`);
 };
+
+type LibSqlStreamRequest =
+  | { type: 'execute', stmt: LibSqlStatement }
+  | { type: 'batch', batch: { steps: LibSqlBatchStep[] } }
+  | { type: 'close' };
+
+type LibSqlStreamResult =
+  | {
+    type: 'ok',
+    response: { type: 'execute', result: LibSqlExecuteResult } | {
+      type: 'batch',
+      result: {
+        step_results: Array<LibSqlExecuteResult | null>,
+        step_errors: Array<{ message?: string, code?: string } | null>,
+      },
+    },
+  }
+  | { type: 'error', error: { message?: string, code?: string } };
 
 // ---------------------------------------------------------------------------
 // Data source
@@ -214,9 +239,8 @@ const errorForStatement = (
  *
  *  - {@link execute} — fire one statement. Internally wraps it in a
  *    one-request pipeline and unwraps the single result.
- *  - {@link batch}   — fire N statements as one conditional batch.
- *    Each step after the first runs only if the previous step
- *    succeeded.
+ *  - {@link batch}   — fire N statements as one transaction in a
+ *    single `batch` request. Either all of them are applied or none.
  *
  * Both go through `POST /v2/pipeline`. The wire format with typed
  * argument objects (`{type: "text", value: "..."}` etc) is unique to
@@ -258,22 +282,26 @@ export class LibSqlDataSource {
   }
 
   /**
-   * Fire N statements as one `batch` in a single HTTP round-trip. Each
-   * step after the first is conditioned on the previous step succeeding,
-   * so a failure stops the remaining steps. No `BEGIN`/`COMMIT` steps are
-   * added, so steps that ran before the failure are not rolled back.
-   * Returns per-step results in order.
+   * Fire N statements as one transaction in a single HTTP round-trip. The
+   * `batch` request is `BEGIN`, the statements (each runs only if the
+   * previous step succeeded), `COMMIT` (only if the last statement
+   * succeeded), and `ROLLBACK` (only if the `COMMIT` did not succeed). So
+   * either every statement is applied or none is. Returns one result per
+   * statement, in order, or the error of the first step that failed.
    */
   async batch(
     statements: ReadonlyArray<{ sql: string, args?: readonly unknown[] }>,
   ): Promise<ContentiaResult<LibSqlExecuteResult[]>> {
     if (statements.length === 0) return Result.succeed([]);
-    const steps: LibSqlBatchStep[] = statements.map((s, i) => {
-      const stmt: LibSqlStatement = { sql: s.sql, args: (s.args ?? []).map(bind) };
-      return i === 0
-        ? { stmt }
-        : { stmt, condition: { type: 'ok', step: i - 1 } };
+    const n = statements.length;
+    const steps: LibSqlBatchStep[] = [{ stmt: { sql: 'BEGIN' } }];
+    statements.forEach((s, i) => {
+      steps.push({ stmt: { sql: s.sql, args: (s.args ?? []).map(bind) }, condition: { type: 'ok', step: i } });
     });
+    const commitStep = n + 1;
+    steps.push({ stmt: { sql: 'COMMIT' }, condition: { type: 'ok', step: n } });
+    steps.push({ stmt: { sql: 'ROLLBACK' }, condition: { type: 'not', cond: { type: 'ok', step: commitStep } } });
+
     const result = await this.pipelineRequest([{ type: 'batch', batch: { steps } }], 'batch');
     if (Result.isFailure(result)) return Result.fail(result.failure);
     const resp = result.success.results[0];
@@ -285,41 +313,30 @@ export class LibSqlDataSource {
       return Result.fail(new InternalError('libSQL batch returned non-batch response'));
     }
     // Batch response shape: `{step_results: [LibSqlExecuteResult | null], step_errors: [error | null]}`
-    const stepResults = resp.response.result.step_results;
-    const stepErrors = resp.response.result.step_errors;
-    for (let i = 0; i < stepErrors.length; i += 1) {
+    const { step_results: stepResults, step_errors: stepErrors } = resp.response.result;
+    // The failing statement is the meaningful error; `BEGIN` or `COMMIT` failing comes after.
+    for (let i = 1; i <= n; i += 1) {
       const e = stepErrors[i];
-      if (e) return Result.fail(errorForStatement(e, `batch step ${i}`));
+      if (e) return Result.fail(errorForStatement(e, `batch statement ${i - 1}`));
     }
-    return Result.succeed(stepResults.filter((r): r is LibSqlExecuteResult => r !== null));
+    const beginError = stepErrors[0];
+    if (beginError) return Result.fail(errorForStatement(beginError, 'batch BEGIN'));
+    const commitError = stepErrors[commitStep];
+    if (commitError) return Result.fail(errorForStatement(commitError, 'batch COMMIT'));
+    const committed = stepResults[commitStep];
+    const results = stepResults.slice(1, n + 1);
+    if (!committed || results.some(r => r === null)) {
+      return Result.fail(new InternalError('libSQL batch was not committed'));
+    }
+    return Result.succeed(results as LibSqlExecuteResult[]);
   }
 
   // ───────────────────────── plumbing ─────────────────────────
 
   private async pipelineRequest(
-    requests: Array<
-      | { type: 'execute', stmt: LibSqlStatement }
-      | { type: 'batch', batch: { steps: LibSqlBatchStep[] } }
-      | { type: 'close' }
-    >,
+    requests: LibSqlStreamRequest[],
     context: string,
-  ): Promise<
-    ContentiaResult<{
-      results: Array<
-        | {
-          type: 'ok',
-          response: { type: 'execute', result: LibSqlExecuteResult } | {
-            type: 'batch',
-            result: {
-              step_results: Array<LibSqlExecuteResult | null>,
-              step_errors: Array<{ message?: string } | null>,
-            },
-          },
-        }
-        | { type: 'error', error: { message?: string, code?: string } }
-      >,
-    }>
-  > {
+  ): Promise<ContentiaResult<{ results: LibSqlStreamResult[] }>> {
     const token = await this.accessToken();
     let response: Response;
     try {
@@ -335,22 +352,16 @@ export class LibSqlDataSource {
       return Result.fail(new ServiceUnavailableError('libSQL unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
-    const parsed = await response.json() as {
-      results: Array<
-        | {
-          type: 'ok',
-          response: { type: 'execute', result: LibSqlExecuteResult } | {
-            type: 'batch',
-            result: {
-              step_results: Array<LibSqlExecuteResult | null>,
-              step_errors: Array<{ message?: string } | null>,
-            },
-          },
-        }
-        | { type: 'error', error: { message?: string, code?: string } }
-      >,
-    };
-    return Result.succeed(parsed);
+    let parsed: { results?: unknown };
+    try {
+      parsed = await response.json() as { results?: unknown };
+    } catch (cause) {
+      return Result.fail(new InternalError(`libSQL returned an unreadable response for ${context}`, { cause }));
+    }
+    if (!Array.isArray(parsed?.results)) {
+      return Result.fail(new InternalError(`libSQL returned a response without results for ${context}`));
+    }
+    return Result.succeed({ results: parsed.results as LibSqlStreamResult[] });
   }
 
   private async accessToken(): Promise<string | undefined> {

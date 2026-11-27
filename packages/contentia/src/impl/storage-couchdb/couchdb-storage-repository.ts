@@ -9,7 +9,6 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
-  InternalError,
   InvalidData,
   NotFoundError,
 } from 'contentia/core';
@@ -39,7 +38,7 @@ import {
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
 
-import { CouchDbDataSource, type StorageDoc } from './couchdb-datasource.js';
+import { CouchDbDataSource, errorForBulkEntry, type StorageDoc } from './couchdb-datasource.js';
 
 export interface CouchDbStorageRepositoryOptions {
   readonly dataSource: CouchDbDataSource;
@@ -73,6 +72,12 @@ const splitPath = (key: string): { parent: string, name: string } => {
   return { parent: k.slice(0, last), name: k.slice(last + 1) };
 };
 
+/** `'a/b/c'` → `['a', 'a/b', 'a/b/c']`; `''` → `[]`. */
+const folderChain = (folder: string): string[] => {
+  const segments = stripSlashes(folder).split('/').filter(s => s !== '');
+  return segments.map((_, i) => segments.slice(0, i + 1).join('/'));
+};
+
 /**
  * A {@link StorageRepository} backed by [Apache CouchDB](https://docs.couchdb.org/)
  * (also speaks to IBM Cloudant and any CouchDB-protocol-compatible store).
@@ -88,8 +93,13 @@ const splitPath = (key: string): { parent: string, name: string } => {
  *
  *  - **First-class revisions.** Every document carries `_rev`. Updates must
  *    pass the current `_rev`; CouchDB returns **409 Conflict** when stale.
- *    The repository surfaces 409 as `EntryAlreadyExistsError` on create and
- *    as a recoverable conflict in `removeAtoms`.
+ *    The repository surfaces 409 as `EntryAlreadyExistsError` on create, as
+ *    `VersionMismatchError` on update, and as a recoverable
+ *    `VersionMismatchError` in `removeAtoms`.
+ *
+ *  - **Folder documents for every ancestor.** Creating an object or folder
+ *    writes the missing folder documents above it in one `_bulk_docs`; a
+ *    conflict there means the folder already exists.
  *
  *  - **`POST /_bulk_docs` for multi-key writes.** `removeAtoms(N)` probes
  *    keys first as file docs (one `POST /_find`), then probes any remaining
@@ -172,16 +182,14 @@ export class CouchDbStorageRepository extends StorageRepository {
   /**
    * Find the live file doc for an extension-free key. Single Mango query —
    * CouchDB returns the full doc (with `_rev` and `content`) inline, so a
-   * second `GET` is never needed.
+   * second `GET` is never needed. A failed query fails; only an empty
+   * result means the key is free.
    */
-  private async findFileDoc(key: string): Promise<StorageDoc | null> {
-    const { parent, name } = splitPath(this.stripExtension(stripSlashes(key)));
-    const result = await this.dataSource.find<StorageDoc>({
-      selector: { type: TYPE_FILE, parent, name },
-      limit: 1,
-    });
-    if (Result.isFailure(result)) return null;
-    return result.success[0] ?? null;
+  private findFileDoc(key: string): Effect.Effect<StorageDoc | null, ContentiaError> {
+    return Effect.map(
+      liftResult(this.dataSource.find<StorageDoc>({ selector: this.fileSelector(key), limit: 1 })),
+      docs => docs[0] ?? null,
+    );
   }
 
   /** Mango selector for a single file doc by extension-free key. */
@@ -191,21 +199,31 @@ export class CouchDbStorageRepository extends StorageRepository {
   }
 
   /** Existence probe for a folder — either an explicit doc, or any descendant. */
-  private async hasFolder(key: string): Promise<boolean> {
+  private hasFolder(key: string): Effect.Effect<boolean, ContentiaError> {
     const k = stripSlashes(key);
-    if (k === '') {
-      // Root folder always exists if anything exists.
-      const r = await this.dataSource.find<StorageDoc>({ selector: {}, limit: 1 });
-      if (Result.isFailure(r)) return false;
-      return r.success.length > 0;
-    }
-    // Either a folder doc, or any descendant.
-    const r = await this.dataSource.find<StorageDoc>({
-      selector: { $or: [{ _id: k, type: TYPE_FOLDER }, { parent: k }] },
-      limit: 1,
+    // The root exists if anything exists; any other folder if it has a
+    // folder doc or a child.
+    const selector = k === '' ? {} : { $or: [{ _id: k, type: TYPE_FOLDER }, { parent: k }] };
+    return Effect.map(
+      liftResult(this.dataSource.find<StorageDoc>({ selector, limit: 1 })),
+      docs => docs.length > 0,
+    );
+  }
+
+  /**
+   * Write a folder doc for each key that has none, in one `_bulk_docs`. A
+   * `conflict` entry means the doc already exists; any other error fails.
+   */
+  private ensureFolders(keys: readonly string[]): Effect.Effect<void, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      if (keys.length === 0) return;
+      const results = yield* liftResult(this.dataSource.bulkDocs(keys.map(key => {
+        const { parent, name } = splitPath(key);
+        return { _id: key, type: TYPE_FOLDER, parent, name };
+      })));
+      const failed = results.find(entry => entry.error !== undefined && entry.error !== 'conflict');
+      if (failed) return yield* Effect.fail(errorForBulkEntry(failed));
     });
-    if (Result.isFailure(r)) return false;
-    return r.success.length > 0;
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -213,7 +231,7 @@ export class CouchDbStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const doc = yield* Effect.promise(() => this.findFileDoc(key));
+        const doc = yield* this.findFileDoc(key);
         if (!doc) {
           return yield* Effect.fail(new NotFoundError(`CouchDB document not found: ${key}`));
         }
@@ -236,7 +254,7 @@ export class CouchDbStorageRepository extends StorageRepository {
   getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(() =>
       Effect.gen({ self: this }, function*() {
-        const exists = yield* Effect.promise(() => this.hasFolder(key));
+        const exists = yield* this.hasFolder(key);
         if (!exists) {
           return yield* Effect.fail(new NotFoundError(`CouchDB folder not found: ${key || '<root>'}`));
         }
@@ -249,11 +267,11 @@ export class CouchDbStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const doc = yield* Effect.promise(() => this.findFileDoc(key));
+        const doc = yield* this.findFileDoc(key);
         if (doc) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const isDir = yield* Effect.promise(() => this.hasFolder(key));
+        const isDir = yield* this.hasFolder(key);
         if (isDir) return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        return yield* Effect.fail(new NotFoundError(`CouchDB path not found: ${key}`));
       })
     );
   }
@@ -264,7 +282,7 @@ export class CouchDbStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.findFileDoc(create.key));
+        const existing = yield* this.findFileDoc(create.key);
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -278,18 +296,16 @@ export class CouchDbStorageRepository extends StorageRepository {
         const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const id = parent === '' ? `${name}.${extension}` : `${parent}/${name}.${extension}`;
-        const doc: StorageDoc = {
+        yield* this.ensureFolders(folderChain(parent));
+        // PUT without _rev creates the doc; 409 means another writer got there first.
+        yield* liftResult(this.dataSource.put({
           _id: id,
-          _rev: '',
           type: TYPE_FILE,
           parent,
           name,
           extension,
           content: serialized,
-        };
-        // PUT without _rev on a non-existent doc creates it; with _rev mismatch returns 409.
-        const putResult = yield* liftResult(this.dataSource.put({ ...doc, _rev: undefined as unknown as string }));
-        void putResult;
+        }));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -298,7 +314,7 @@ export class CouchDbStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileDoc(update.key));
+        const existing = yield* this.findFileDoc(update.key);
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`CouchDB document not found: ${update.key}`));
         }
@@ -306,11 +322,13 @@ export class CouchDbStorageRepository extends StorageRepository {
           const serialized = yield* Effect.promise(() =>
             this.serialize(existing.extension ?? this.defaultFileExtension, update.content!)
           );
-          const updated: StorageDoc = {
+          // The caller's revision when it passed one, else the one just read:
+          // CouchDB answers 409 (VersionMismatchError) if the doc moved on.
+          yield* liftResult(this.dataSource.put({
             ...existing,
+            _rev: update.metadata?.revisionId ?? existing._rev,
             content: serialized,
-          };
-          yield* liftResult(this.dataSource.put(updated));
+          }));
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -320,27 +338,14 @@ export class CouchDbStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileDoc(create.key));
-        const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
-        const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
-          : '';
+        const existing = yield* this.findFileDoc(create.key);
         if (existing) {
-          yield* liftResult(this.dataSource.put({ ...existing, content: serialized }));
-        } else {
-          const { parent, name } = splitPath(this.stripExtension(create.key));
-          const id = parent === '' ? `${name}.${extension}` : `${parent}/${name}.${extension}`;
-          yield* liftResult(this.dataSource.put({
-            _id: id,
-            _rev: undefined as unknown as string,
-            type: TYPE_FILE,
-            parent,
-            name,
-            extension,
-            content: serialized,
-          }));
+          return yield* ContentiaTask.runValueForwarding(
+            this.updateObject({ key: create.key, content: create.content, metadata: create.metadata }),
+            emit,
+          );
         }
-        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
+        return yield* ContentiaTask.runValueForwarding(this.createObject(create), emit);
       })
     );
   }
@@ -353,19 +358,7 @@ export class CouchDbStorageRepository extends StorageRepository {
           // Root has no doc; consider it always present.
           return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
         }
-        const { parent, name } = splitPath(k);
-        // Check for an existing folder doc first.
-        const head = yield* liftResult(this.dataSource.head(k));
-        if (head !== null) {
-          return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
-        }
-        yield* liftResult(this.dataSource.put({
-          _id: k,
-          _rev: undefined as unknown as string,
-          type: TYPE_FOLDER,
-          parent,
-          name,
-        }));
+        yield* this.ensureFolders(folderChain(k));
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
     );
@@ -428,9 +421,7 @@ export class CouchDbStorageRepository extends StorageRepository {
           // CouchDB returns per-doc results — conflicts are reported here, not via HTTP status.
           for (const entry of bulkResult) {
             if (entry.error) {
-              yield* emit.recoverableError(
-                new InternalError(`CouchDB bulk-delete conflict for ${entry.id}: ${entry.reason ?? entry.error}`),
-              );
+              yield* emit.recoverableError(errorForBulkEntry(entry));
             } else {
               successfullyDeletedIds.add(entry.id);
             }

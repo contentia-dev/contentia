@@ -1,284 +1,26 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import {
+  AuthenticationError,
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
-import { arangoContractCase } from './testing/index.js';
+import { arangoContractCase, arangoErrorResponse, createFakeArango, type FakeArango } from './testing/index.js';
 
-import { type ArangoCursorResponse, ArangoDataSource, type ArangoDocMeta } from './arango-datasource.js';
+import { ArangoDataSource } from './arango-datasource.js';
 import { ArangoStorageRepository, keyToPath, pathToKey } from './arango-storage-repository.js';
-
-// ---------------------------------------------------------------------------
-// In-memory ArangoDB HTTP mock.
-//
-// Endpoints honoured:
-//
-//   POST /_db/{db}/_api/cursor                                  → AQL query
-//   POST /_db/{db}/_api/document/{collection}?overwriteMode=…   → upsert
-//   GET  /_db/{db}/_api/document/{collection}/{key}             → fetch by _key
-//
-// The AQL dispatcher fingerprints each query against the exact shapes
-// the repository emits.
-// ---------------------------------------------------------------------------
 
 const API = 'https://arangodb.test:8529';
 const DATABASE = 'cms';
 const USER = 'root';
 const PASS = 'password';
-
-const expectedAuth = `Basic ${btoa(`${USER}:${PASS}`)}`;
-
-interface StoredDoc {
-  _key: string;
-  _id: string;
-  _rev: string;
-  type: 'file' | 'folder';
-  path: string;
-  parent: string;
-  name: string;
-  extension?: string;
-  content?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-let collections: Map<string, Map<string, StoredDoc>>;
-let revCounter: number;
-let aqlCallCount = 0;
-let lastAql: string | null = null;
-let lastAqlBindVars: Record<string, unknown> | null = null;
-let allAql: string[] = [];
-let removeAqlCount: number;
-let removeAqlPaths: string[] | null = null;
-
-const nextRev = (): string => `_${(++revCounter).toString(36)}`;
-
-const ensureCollection = (name: string): Map<string, StoredDoc> => {
-  let coll = collections.get(name);
-  if (!coll) {
-    coll = new Map();
-    collections.set(name, coll);
-  }
-  return coll;
-};
-
-const norm = (s: string): string => s.replace(/\s+/g, ' ').trim();
-
-// ---- AQL dispatcher ------------------------------------------------------
-
-const evalAql = (query: string, bindVars: Record<string, unknown>): unknown[] => {
-  const q = norm(query);
-  aqlCallCount += 1;
-  lastAql = q;
-  lastAqlBindVars = bindVars;
-  allAql.push(q);
-
-  // ---- findFileRecord: SELECT-LIMIT-RETURN
-  let m = q.match(
-    /^FOR doc IN (\w+) FILTER doc\.type == @type AND doc\.parent == @parent AND doc\.name == @name LIMIT 1 RETURN doc$/,
-  );
-  if (m) {
-    const coll = collections.get(m[1]!);
-    if (!coll) return [];
-    const found = [...coll.values()].find(
-      d =>
-        d.type === bindVars['type']
-        && d.parent === bindVars['parent']
-        && d.name === bindVars['name'],
-    );
-    return found ? [found] : [];
-  }
-
-  // ---- Probe: any doc
-  m = q.match(/^FOR doc IN (\w+) LIMIT 1 RETURN doc$/);
-  if (m) {
-    const coll = collections.get(m[1]!);
-    return coll && coll.size > 0 ? [{ probe: true }] : [];
-  }
-
-  // ---- Probe: any descendant
-  m = q.match(/^FOR doc IN (\w+) FILTER doc\.parent == @parent LIMIT 1 RETURN doc$/);
-  if (m) {
-    const coll = collections.get(m[1]!);
-    if (!coll) return [];
-    const found = [...coll.values()].find(d => d.parent === bindVars['parent']);
-    return found ? [found] : [];
-  }
-
-  // ---- INSERT @doc INTO collection RETURN NEW
-  m = q.match(/^INSERT @doc INTO (\w+) RETURN NEW$/);
-  if (m) {
-    const collName = m[1]!;
-    const doc = bindVars['doc'] as StoredDoc;
-    const coll = ensureCollection(collName);
-    if (coll.has(doc._key)) {
-      // Simulate ArangoDB's ERROR_ARANGO_UNIQUE_CONSTRAINT_VIOLATED (1210).
-      throw Object.assign(new Error(`unique constraint violated for ${doc._key}`), {
-        status: 409,
-        errorNum: 1210,
-      });
-    }
-    const stored: StoredDoc = {
-      ...doc,
-      _id: `${collName}/${doc._key}`,
-      _rev: nextRev(),
-    };
-    coll.set(doc._key, stored);
-    return [stored];
-  }
-
-  // ---- UPDATE @key WITH @changes IN collection RETURN NEW
-  m = q.match(/^UPDATE @key WITH @changes IN (\w+) RETURN NEW$/);
-  if (m) {
-    const coll = collections.get(m[1]!);
-    if (!coll) return [];
-    const key = String(bindVars['key']);
-    const existing = coll.get(key);
-    if (!existing) return [];
-    const updated: StoredDoc = {
-      ...existing,
-      ...(bindVars['changes'] as Partial<StoredDoc>),
-      _rev: nextRev(),
-    };
-    coll.set(key, updated);
-    return [updated];
-  }
-
-  // ---- Bulk delete (the load-bearing one):
-  //   FOR doc IN <coll>
-  //     FILTER doc.path IN @paths
-  //     REMOVE doc IN <coll>
-  //     RETURN OLD._key
-  m = q.match(/^FOR doc IN (\w+) FILTER doc\.path IN @paths REMOVE doc IN \w+ RETURN OLD\._key$/);
-  if (m) {
-    removeAqlCount += 1;
-    const coll = collections.get(m[1]!);
-    if (!coll) return [];
-    const paths = (bindVars['paths'] as string[]) ?? [];
-    removeAqlPaths = paths;
-    const deletedKeys: string[] = [];
-    for (const [key, doc] of coll) {
-      if (paths.includes(doc.path)) {
-        coll.delete(key);
-        deletedKeys.push(key);
-      }
-    }
-    return deletedKeys;
-  }
-
-  // ---- List children: FOR doc IN <coll> FILTER doc.parent == @parent RETURN doc
-  m = q.match(/^FOR doc IN (\w+) FILTER doc\.parent == @parent RETURN doc$/);
-  if (m) {
-    const coll = collections.get(m[1]!);
-    if (!coll) return [];
-    return [...coll.values()].filter(d => d.parent === bindVars['parent']);
-  }
-
-  // ---- Single-key folder delete: REMOVE @key IN <coll> RETURN OLD._key
-  m = q.match(/^REMOVE @key IN (\w+) RETURN OLD\._key$/);
-  if (m) {
-    const coll = collections.get(m[1]!);
-    if (!coll) return [];
-    const key = String(bindVars['key']);
-    const existing = coll.get(key);
-    if (!existing) return [];
-    coll.delete(key);
-    return [key];
-  }
-
-  throw new Error(`mock: unrecognised AQL: ${q.slice(0, 200)}`);
-};
-
-// ---- Mock fetch ----------------------------------------------------------
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const url = typeof input === 'string' ? input : (input as URL).toString();
-  if (!url.startsWith(API)) return new Response('not found', { status: 404 });
-  const method = (init?.method ?? 'GET').toUpperCase();
-  const headers = (init?.headers as Record<string, string> | undefined) ?? {};
-  if (headers['Authorization'] !== expectedAuth) {
-    return new Response(JSON.stringify({ errorMessage: 'unauthorized' }), { status: 401 });
-  }
-  const u = new URL(url);
-  const path = u.pathname;
-
-  // ---- POST /_db/{db}/_api/cursor ----
-  if (method === 'POST' && path === `/_db/${DATABASE}/_api/cursor`) {
-    const body = JSON.parse(init?.body as string) as { query: string, bindVars?: Record<string, unknown> };
-    try {
-      const result = evalAql(body.query, body.bindVars ?? {});
-      const envelope: ArangoCursorResponse<unknown> = {
-        result,
-        hasMore: false,
-        error: false,
-        code: 200,
-      };
-      return new Response(JSON.stringify(envelope), { status: 201 });
-    } catch (err) {
-      const e = err as Error & { status?: number, errorNum?: number };
-      return new Response(
-        JSON.stringify({
-          errorMessage: e.message,
-          errorNum: e.errorNum ?? 1,
-          error: true,
-          code: e.status ?? 500,
-        }),
-        { status: e.status ?? 500 },
-      );
-    }
-  }
-
-  // ---- GET /_db/{db}/_api/document/{coll}/{key} ----
-  let m = path.match(/^\/_db\/[^/]+\/_api\/document\/([^/]+)\/([^/]+)$/);
-  if (m && method === 'GET') {
-    const coll = collections.get(decodeURIComponent(m[1]!));
-    if (!coll) return new Response(JSON.stringify({ errorMessage: 'not found' }), { status: 404 });
-    const doc = coll.get(decodeURIComponent(m[2]!));
-    if (!doc) return new Response(JSON.stringify({ errorMessage: 'not found' }), { status: 404 });
-    return new Response(JSON.stringify(doc), { status: 200 });
-  }
-
-  // ---- POST /_db/{db}/_api/document/{coll}?overwriteMode=… ----
-  m = path.match(/^\/_db\/[^/]+\/_api\/document\/([^/]+)$/);
-  if (m && method === 'POST') {
-    const collName = decodeURIComponent(m[1]!);
-    const overwrite = u.searchParams.get('overwriteMode') ?? 'conflict';
-    const body = JSON.parse(init?.body as string) as StoredDoc;
-    const coll = ensureCollection(collName);
-    const existing = coll.get(body._key);
-    if (existing && overwrite === 'conflict') {
-      return new Response(
-        JSON.stringify({
-          errorMessage: 'unique constraint violated',
-          errorNum: 1210,
-          error: true,
-        }),
-        { status: 409 },
-      );
-    }
-    if (existing && overwrite === 'ignore') {
-      return new Response(
-        JSON.stringify({
-          ...existing,
-          new: existing,
-        }),
-        { status: 200 },
-      );
-    }
-    const stored: StoredDoc = {
-      ...body,
-      _id: `${collName}/${body._key}`,
-      _rev: nextRev(),
-    };
-    coll.set(body._key, stored);
-    return new Response(JSON.stringify({ ...stored, new: stored }), { status: 201 });
-  }
-
-  return new Response('not found', { status: 404 });
-};
-
-// ---------------------------------------------------------------------------
-// Serializer registry
-// ---------------------------------------------------------------------------
 
 const serializerRegistry = {
   md: {
@@ -295,54 +37,85 @@ const serializerRegistry = {
 
 const PAGE = { offset: 0, limit: 100 };
 
-const makeRepo = (): ArangoStorageRepository => {
-  const ds = new ArangoDataSource({
-    url: API,
-    database: DATABASE,
-    auth: { basic: { username: USER, password: PASS } },
-    fetch: mockFetch,
-  });
-  return new ArangoStorageRepository({
-    dataSource: ds,
+let fake: FakeArango;
+
+const makeRepo = (fetchImpl: typeof fetch = fake.fetch): ArangoStorageRepository =>
+  new ArangoStorageRepository({
+    dataSource: new ArangoDataSource({
+      url: API,
+      database: DATABASE,
+      auth: { basic: { username: USER, password: PASS } },
+      fetch: fetchImpl,
+    }),
     serializerRegistry: serializerRegistry as never,
     defaultFileExtension: 'md',
   });
+
+const files = () => fake.collections.get('contentia_files')!;
+const folders = () => fake.collections.get('contentia_folders')!;
+
+/** The error a promise rejects with; fails the test when it resolves. */
+const failureOf = async (promise: PromiseLike<unknown>): Promise<unknown> => {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected a failure');
 };
 
-beforeEach(() => {
-  collections = new Map();
-  revCounter = 0;
-  aqlCallCount = 0;
-  lastAql = null;
-  lastAqlBindVars = null;
-  allAql = [];
-  removeAqlCount = 0;
-  removeAqlPaths = null;
-});
+/** Answer every request whose AQL matches `pattern` with an ArangoDB error. */
+const failAql = (pattern: RegExp, status: number, errorNum = 0): void => {
+  fake.intercept(request =>
+    request.query !== undefined && pattern.test(request.query)
+      ? arangoErrorResponse(status, errorNum, 'injected failure')
+      : undefined
+  );
+};
 
-afterEach(() => {
-  collections.clear();
+const FILE_LOOKUP = /FILTER doc\.type == @type/;
+
+beforeEach(() => {
+  fake = createFakeArango({
+    url: API,
+    database: DATABASE,
+    authorization: `Basic ${btoa(`${USER}:${PASS}`)}`,
+  });
 });
 
 // ---------------------------------------------------------------------------
-// Key-encoding helper unit tests
+// Key encoding
 // ---------------------------------------------------------------------------
 
 describe('pathToKey / keyToPath', () => {
-  it('encodes slashes as `--` (Arango _key reserved-char workaround)', () => {
-    expect(pathToKey('notes/hello.md')).toBe('notes--hello.md');
-    expect(pathToKey('a/b/c/deep.md')).toBe('a--b--c--deep.md');
-    expect(pathToKey('/leading/slash/')).toBe('leading--slash');
+  it('percent-encodes `/` and `%`, keeping the other allowed key characters', () => {
+    expect(pathToKey('notes/hello.md')).toBe('notes%2Fhello.md');
+    expect(pathToKey('a/b/c/deep.md')).toBe('a%2Fb%2Fc%2Fdeep.md');
+    expect(pathToKey('/leading/slash/')).toBe('leading%2Fslash');
+    expect(pathToKey('100%')).toBe('100%25');
+    expect(pathToKey("a-b_c.d@(e)+f,g=h;i$j!k*l'm")).toBe("a-b_c.d@(e)+f,g=h;i$j!k*l'm");
+  });
+
+  it('encodes characters ArangoDB does not allow in a key, `:` included', () => {
+    const key = pathToKey('my notes/ünïcode~:x');
+    expect(key).toMatch(/^[A-Za-z0-9_\-.@()+,=;$!*'%]+$/);
+    expect(key).not.toContain(':');
+  });
+
+  it('gives `a--b` and `a/b` different keys', () => {
+    expect(pathToKey('a--b')).not.toBe(pathToKey('a/b'));
+    expect(pathToKey('a%2Fb')).not.toBe(pathToKey('a/b'));
   });
 
   it('round-trips through keyToPath', () => {
-    expect(keyToPath('notes--hello.md')).toBe('notes/hello.md');
-    expect(keyToPath('a--b--c--deep.md')).toBe('a/b/c/deep.md');
+    for (const path of ['notes/hello.md', 'a--b/c', '100%/x', 'my notes/ünïcode~:x']) {
+      expect(keyToPath(pathToKey(path))).toBe(path);
+    }
   });
 });
 
 // ---------------------------------------------------------------------------
-// Repository tests
+// Repository
 // ---------------------------------------------------------------------------
 
 describe('ArangoStorageRepository', () => {
@@ -356,11 +129,10 @@ describe('ArangoStorageRepository', () => {
     // `_rev` surfaces as revisionId — server-managed token.
     expect(created.metadata?.revisionId).toMatch(/^_/);
 
-    // Verify the on-wire document — including the `--`-encoded `_key`.
-    const stored = collections.get('contentia_files')?.get('notes--hello.md');
+    const stored = files().get('notes%2Fhello.md');
     expect(stored).toMatchObject({
-      _key: 'notes--hello.md',
-      _id: 'contentia_files/notes--hello.md',
+      _key: 'notes%2Fhello.md',
+      _id: 'contentia_files/notes%2Fhello.md',
       type: 'file',
       path: 'notes/hello.md',
       parent: 'notes',
@@ -368,173 +140,252 @@ describe('ArangoStorageRepository', () => {
       extension: 'md',
       content: 'hi',
     });
-    expect(stored?._rev).toMatch(/^_/);
 
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
     expect(fetched.content).toEqual({ body: 'hi' });
   });
 
-  it('reads use AQL FOR/FILTER/RETURN syntax', async () => {
+  it('keeps `a--b` and `a/b` apart', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    lastAql = null;
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'x/a--b', content: { body: 'dashes' } }));
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'x/a/b', content: { body: 'slash' } }));
+    expect((await ContentiaTask.runPromise(repo.getObject('x/a--b'))).content).toEqual({ body: 'dashes' });
+    expect((await ContentiaTask.runPromise(repo.getObject('x/a/b'))).content).toEqual({ body: 'slash' });
+
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'y/c--d' }));
+    expect(await failureOf(repo.getFolder('y/c/d'))).toBeInstanceOf(NotFoundError);
+  });
+
+  it('reads use AQL FOR/FILTER/RETURN with `@name` bind variables', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    fake.requests.length = 0;
     await ContentiaTask.runPromise(repo.getObject('notes/x'));
-    expect(lastAql).toContain('FOR doc IN contentia_files');
-    expect(lastAql).toContain('FILTER doc.type == @type AND doc.parent == @parent AND doc.name == @name');
-    expect(lastAql).toContain('RETURN doc');
+    const [read] = fake.requests;
+    expect(read!.query).toBe(
+      'FOR doc IN contentia_files FILTER doc.type == @type AND doc.parent == @parent AND doc.name == @name LIMIT 1 RETURN doc',
+    );
+    expect(read!.bindVars).toMatchObject({ type: 'file', parent: 'notes', name: 'x' });
+    expect(read!.path).toBe('/_db/cms/_api/cursor');
   });
 
-  it('bind variables use `@name` syntax (not `:`, `$`, or `?`)', async () => {
+  it('createObject rejects duplicates via the lookup', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    lastAql = null;
-    lastAqlBindVars = null;
-    await ContentiaTask.runPromise(repo.getObject('notes/x'));
-    expect(lastAql).toMatch(/@type/);
-    expect(lastAql).toMatch(/@parent/);
-    expect(lastAql).toMatch(/@name/);
-    // bindVars on the wire match the `@name` placeholders.
-    expect(lastAqlBindVars).toMatchObject({ type: 'file', parent: 'notes', name: 'x' });
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    expect(
+      await failureOf(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } })),
+    ).toBeInstanceOf(EntryAlreadyExistsError);
   });
 
-  it('database appears in the URL path on every request', async () => {
-    let lastUrl: string | null = null;
-    const sniff: typeof fetch = async (input, init) => {
-      lastUrl = typeof input === 'string' ? input : (input as URL).toString();
-      return mockFetch(input, init);
-    };
-    const ds = new ArangoDataSource({
-      url: API,
-      database: DATABASE,
-      auth: { basic: { username: USER, password: PASS } },
-      fetch: sniff,
-    });
-    const repo = new ArangoStorageRepository({
-      dataSource: ds,
-      serializerRegistry: serializerRegistry as never,
-      defaultFileExtension: 'md',
-    });
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    // *The* distinctive URL convention — database lives in the path.
-    expect(lastUrl).toMatch(/\/_db\/cms\/_api\//);
-  });
-
-  it('createObject rejects duplicates via the resolveFile probe', async () => {
+  it('createObject writes a folder document for every folder above the object', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    await expect(
-      ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
-      ),
-    ).rejects.toThrow(/already exists/i);
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/c', content: { body: 'x' } }));
+    expect([...folders().keys()].sort()).toEqual(['a', 'a%2Fb']);
+    expect(folders().get('a%2Fb')).toMatchObject({ type: 'folder', path: 'a/b', parent: 'a', name: 'b' });
+
+    // A second object under the same folders leaves them as they are.
+    const before = folders().get('a%2Fb')!._rev;
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/d', content: { body: 'y' } }));
+    expect(folders().get('a%2Fb')!._rev).toBe(before);
   });
 
-  it('updateObject uses AQL `UPDATE @key WITH @changes` shape', async () => {
+  // --- lookup failures are not "not found" -----------------------------
+
+  it('a failed lookup fails getObject and getAtom with the mapped error, not NotFoundError', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    allAql = [];
-    await ContentiaTask.runPromise(
-      repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
-    );
-    // updateObject re-reads via getObject afterwards, so the UPDATE is not the
-    // last query — assert it appears among the dispatched AQL statements.
-    expect(allAql.some(q => /UPDATE @key WITH @changes IN contentia_files/.test(q))).toBe(true);
-    expect(collections.get('contentia_files')?.get('notes--x.md')?.content).toBe('b');
+    failAql(FILE_LOOKUP, 503);
+    expect(await failureOf(repo.getObject('notes/x'))).toBeInstanceOf(ServiceUnavailableError);
+    expect(await failureOf(repo.getAtom('notes/x'))).toBeInstanceOf(ServiceUnavailableError);
   });
 
-  it('updateObject advances _rev (server-managed OCC token)', async () => {
+  it('a rejected credential fails getObject with AuthenticationError', async () => {
+    const repo = makeRepo(createFakeArango({ url: API, database: DATABASE, authorization: 'Basic other' }).fetch);
+    expect(await failureOf(repo.getObject('notes/x'))).toBeInstanceOf(AuthenticationError);
+  });
+
+  it('createObject writes nothing when the existence lookup fails', async () => {
+    const repo = makeRepo();
+    failAql(FILE_LOOKUP, 500);
+    expect(
+      await failureOf(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } })),
+    ).toBeInstanceOf(ServiceUnavailableError);
+    expect(fake.aql().some(q => q.startsWith('INSERT'))).toBe(false);
+    expect(files().size).toBe(0);
+  });
+
+  it('a missing collection is InternalError, not NotFoundError', async () => {
+    const unprovisioned = createFakeArango({ url: API, database: DATABASE, collections: [] });
+    const repo = makeRepo(unprovisioned.fetch);
+    expect(await failureOf(repo.getObject('notes/x'))).toBeInstanceOf(InternalError);
+    expect(await failureOf(repo.getFolder('notes'))).toBeInstanceOf(InternalError);
+  });
+
+  it('removeAtoms deletes nothing when a folder lookup fails', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'full/child', content: { body: 'x' } }));
+    failAql(/FILTER doc\.parent == @parent LIMIT 1/, 503);
+    expect(await failureOf(ContentiaStream.runPromiseCollect(repo.removeAtoms(['full'])))).toBeInstanceOf(
+      ServiceUnavailableError,
+    );
+    expect(folders().has('full')).toBe(true);
+  });
+
+  // --- updates and revisions -------------------------------------------
+
+  it('updateObject uses AQL `UPDATE @key WITH @changes` and advances _rev', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(fake.aql()).toContain('UPDATE @key WITH @changes IN contentia_files RETURN NEW');
+    expect(files().get('notes%2Fx.md')?.content).toBe('b');
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+  });
+
+  it('updateObject with the current revisionId succeeds and sends it as `_rev`', async () => {
     const repo = makeRepo();
     const created = await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
     const updated = await ContentiaTask.runPromise(
-      repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
+      repo.updateObject({
+        key: 'notes/x',
+        content: { body: 'b' },
+        metadata: { revisionId: created.metadata!.revisionId },
+      }),
     );
-    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+    expect(updated.content).toEqual({ body: 'b' });
+    const sent = fake.requests.find(r => r.query?.startsWith('UPDATE {'));
+    expect(sent?.query).toContain('OPTIONS { ignoreRevs: false }');
+    expect(sent?.bindVars?.['rev']).toBe(created.metadata!.revisionId);
   });
+
+  it('updateObject with a stale revisionId fails with VersionMismatchError and writes nothing', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(
+      await failureOf(
+        repo.updateObject({
+          key: 'notes/x',
+          content: { body: 'c' },
+          metadata: { revisionId: created.metadata!.revisionId },
+        }),
+      ),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(files().get('notes%2Fx.md')?.content).toBe('b');
+  });
+
+  it('a write that lands between the read and the update fails with VersionMismatchError', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    // Another writer bumps the document right before our UPDATE reaches the server.
+    fake.intercept(request => {
+      if (request.query?.startsWith('UPDATE {')) {
+        const doc = files().get('notes%2Fx.md')!;
+        files().set(doc._key, { ...doc, content: 'theirs', _rev: '_concurrent' });
+      }
+      return undefined;
+    });
+    expect(
+      await failureOf(
+        repo.updateObject({
+          key: 'notes/x',
+          content: { body: 'ours' },
+          metadata: { revisionId: created.metadata!.revisionId },
+        }),
+      ),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(files().get('notes%2Fx.md')?.content).toBe('theirs');
+  });
+
+  // --- removeAtoms ------------------------------------------------------
 
   it('removeAtoms ships as ONE AQL `FOR ... REMOVE` query with @paths bound', async () => {
     const repo = makeRepo();
     for (const k of ['a', 'b', 'c']) {
-      await ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
-      );
+      await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }));
     }
-    removeAqlCount = 0;
-    removeAqlPaths = null;
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
-    );
+    fake.requests.length = 0;
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']));
     expect(removed.done).toEqual({ removed: 3, skipped: 0 });
     expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
-    // *The* distinctive trait — exactly ONE AQL FOR/REMOVE query, with
-    // all three paths bound as a single `@paths` array.
-    expect(removeAqlCount).toBe(1);
-    expect(removeAqlPaths).toEqual(['notes/a.md', 'notes/b.md', 'notes/c.md']);
-    expect(collections.get('contentia_files')?.size ?? 0).toBe(0);
-  });
-
-  it('the bulk-delete AQL uses `FOR ... FILTER ... IN @paths REMOVE ... RETURN OLD._key`', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
+    const removes = fake.requests.filter(r => r.query?.includes('REMOVE doc IN'));
+    expect(removes).toHaveLength(1);
+    expect(removes[0]!.query).toBe(
+      'FOR doc IN contentia_files FILTER doc.path IN @paths REMOVE doc IN contentia_files RETURN OLD._key',
     );
-    lastAql = null;
-    await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a']));
-    expect(lastAql).toContain('FOR doc IN contentia_files');
-    expect(lastAql).toContain('FILTER doc.path IN @paths');
-    expect(lastAql).toContain('REMOVE doc IN contentia_files');
-    expect(lastAql).toContain('RETURN OLD._key');
+    expect(removes[0]!.bindVars?.['paths']).toEqual(['notes/a.md', 'notes/b.md', 'notes/c.md']);
+    expect(files().size).toBe(0);
   });
 
   it('removeAtoms reports missing keys as skipped', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
-    );
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/nope']),
-    );
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/nope']));
     expect(removed.done).toEqual({ removed: 1, skipped: 1 });
     expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
   });
 
-  it('removeAtoms removes an empty explicit folder key and emits it (LCMS-184)', async () => {
+  it('removeAtoms counts an object deleted between the lookup and the REMOVE as missing', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'my-folder' }));
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['my-folder']),
-    );
-    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
-    expect(removed.data).toEqual(['my-folder']);
-    expect(removed.recoverableErrors.length).toBe(0);
-    expect(collections.get('contentia_folders')?.has('my-folder')).toBe(false);
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    fake.intercept(request => {
+      if (request.query?.includes('REMOVE doc IN')) files().clear();
+      return undefined;
+    });
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.data).toEqual([]);
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
   });
 
-  it('removeAtoms emits ForbiddenError for a non-empty folder key (LCMS-184)', async () => {
-    const { ForbiddenError } = await import('contentia/core');
+  it('removeAtoms removes an empty folder document and emits its key', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'my-folder' }));
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['my-folder']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(removed.data).toEqual(['my-folder']);
+    expect(removed.recoverableErrors).toHaveLength(0);
+    expect(folders().has('my-folder')).toBe(false);
+  });
+
+  it('removeAtoms refuses a non-empty folder with ForbiddenError', async () => {
+    const repo = makeRepo();
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'my-folder/child', content: { body: 'x' } }),
     );
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['my-folder']),
-    );
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['my-folder']));
     expect(removed.done).toEqual({ removed: 0, skipped: 1 });
-    expect(removed.data.length).toBe(0);
+    expect(removed.data).toHaveLength(0);
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(folders().has('my-folder')).toBe(true);
+  });
+
+  it('removeAtoms refuses a folder that has children but no folder document', async () => {
+    const repo = makeRepo();
+    files().set('loose%2Fchild.md', {
+      _key: 'loose%2Fchild.md',
+      _id: 'contentia_files/loose%2Fchild.md',
+      _rev: '_x',
+      type: 'file',
+      path: 'loose/child.md',
+      parent: 'loose',
+      name: 'child',
+      extension: 'md',
+      content: 'x',
+    });
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['loose']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
     expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
   });
+
+  // --- folders and listings --------------------------------------------
 
   it('listAtomSummaries dispatches two AQL queries (files + folders)', async () => {
     const repo = makeRepo();
@@ -545,10 +396,7 @@ describe('ArangoStorageRepository', () => {
     const collected = await ContentiaStream.runPromiseCollect(
       repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
     );
-    const types = collected.data.reduce((acc, s) => {
-      acc[s.key] = s.type;
-      return acc;
-    }, {} as Record<string, string>);
+    const types = Object.fromEntries(collected.data.map(s => [s.key, s.type]));
     expect(types).toEqual({
       'notes/a': 'object-summary',
       'notes/b': 'object-summary',
@@ -556,36 +404,23 @@ describe('ArangoStorageRepository', () => {
     });
   });
 
-  it('createFolder creates a folder document via REST upsert (overwriteMode=ignore)', async () => {
+  it('createFolder writes the folder and the folders above it, idempotently', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    expect(collections.get('contentia_folders')?.has('empty')).toBe(true);
-    const folder = await ContentiaTask.runPromise(repo.getFolder('empty'));
-    expect(folder.type).toBe('folder');
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'p/q' }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'p/q' }));
+    expect([...folders().keys()].sort()).toEqual(['p', 'p%2Fq']);
+    expect((await ContentiaTask.runPromise(repo.getFolder('p/q'))).type).toBe('folder');
   });
 
-  it('createFolder is idempotent', async () => {
+  it('getFolder fails with NotFoundError for a missing path', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'twice' }));
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'twice' }));
-    expect(collections.get('contentia_folders')?.size).toBe(1);
+    expect(await failureOf(repo.getFolder('nowhere'))).toBeInstanceOf(NotFoundError);
   });
 
-  it('getFolder fails for a missing path', async () => {
-    const repo = makeRepo();
-    await expect(ContentiaTask.runPromise(repo.getFolder('nowhere'))).rejects.toThrow(/not found|empty/i);
-  });
-
-  it('collection-name validation rejects injection patterns', async () => {
-    const ds = new ArangoDataSource({
-      url: API,
-      database: DATABASE,
-      auth: { basic: { username: USER, password: PASS } },
-      fetch: mockFetch,
-    });
+  it('collection-name validation rejects injection patterns', () => {
     expect(() =>
       new ArangoStorageRepository({
-        dataSource: ds,
+        dataSource: new ArangoDataSource({ url: API, database: DATABASE, fetch: fake.fetch }),
         fileCollection: 'evil; DROP COLLECTION',
         serializerRegistry: serializerRegistry as never,
         defaultFileExtension: 'md',
@@ -593,8 +428,5 @@ describe('ArangoStorageRepository', () => {
     ).toThrow(/Invalid ArangoDB collection name/);
   });
 });
-
-// Reference unused symbols.
-void aqlCallCount;
 
 runStorageRepositoryContract(arangoContractCase);

@@ -3,9 +3,9 @@ import * as Result from 'effect/Result';
 import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
+  type ContentiaError,
   ForbiddenError,
   InternalError,
-  NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
 } from 'contentia/core';
@@ -62,27 +62,54 @@ export const splitKey = (key: string): { parent: string, name: string } => {
   return idx === -1 ? { parent: '', name: k } : { parent: k.slice(0, idx), name: k.slice(idx + 1) };
 };
 
-/** Recognise a "not found" error from DynamoDB. */
-const isNotFound = (error: unknown): boolean => {
-  if (typeof error !== 'object' || error === null) return false;
-  const e = error as { name?: string, $metadata?: { httpStatusCode?: number } };
-  return e.name === 'ResourceNotFoundException' || e.$metadata?.httpStatusCode === 404;
-};
+/** DynamoDB exceptions that mean the credentials or the request signature are bad. */
+const AUTHENTICATION_ERRORS = new Set([
+  'UnrecognizedClientException',
+  'MissingAuthenticationTokenException',
+  'IncompleteSignatureException',
+  'InvalidSignatureException',
+  'ExpiredTokenException',
+]);
 
-/** Map a DynamoDB SDK error onto a Contentia error. */
-const mapError = (error: unknown, context: string) => {
-  if (isNotFound(error)) return new NotFoundError(`DynamoDB resource not found: ${context}`, { cause: error });
-  if (typeof error === 'object' && error !== null) {
-    const e = error as { name?: string, $metadata?: { httpStatusCode?: number } };
-    if (e.name === 'ProvisionedThroughputExceededException' || e.name === 'ThrottlingException') {
-      return new TooManyRequestsError(`DynamoDB throttled: ${context}`, { cause: error });
-    }
-    const status = e.$metadata?.httpStatusCode;
-    if (status === 401) return new AuthenticationError(`DynamoDB authentication failed: ${context}`, { cause: error });
-    if (status === 403) return new ForbiddenError(`DynamoDB access denied: ${context}`, { cause: error });
-    if (status !== undefined && status >= 500) {
-      return new ServiceUnavailableError(`DynamoDB returned HTTP ${status}: ${context}`, { cause: error });
-    }
+/** DynamoDB exceptions that mean the request rate is over a limit. */
+const THROTTLING_ERRORS = new Set([
+  'ProvisionedThroughputExceededException',
+  'ThrottlingException',
+  'RequestLimitExceeded',
+]);
+
+/**
+ * Map a DynamoDB SDK error onto a Contentia error. None is a
+ * `NotFoundError`: DynamoDB reports a missing item as an empty result, never
+ * as an error. Its `ResourceNotFoundException` means the table doesn't exist
+ * (or is still being created), which is a configuration error.
+ */
+const mapError = (error: unknown, context: string, tableName: string): ContentiaError => {
+  const e = (typeof error === 'object' && error !== null ? error : {}) as {
+    name?: string,
+    $metadata?: { httpStatusCode?: number },
+  };
+  const name = e.name ?? '';
+  const status = e.$metadata?.httpStatusCode;
+  if (name === 'ResourceNotFoundException') {
+    return new InternalError(
+      `DynamoDB table "${tableName}" not found or not active; check the table name and region (${context})`,
+      { cause: error },
+    );
+  }
+  if (AUTHENTICATION_ERRORS.has(name) || status === 401) {
+    return new AuthenticationError(`DynamoDB authentication failed: ${context}`, { cause: error });
+  }
+  if (name === 'AccessDeniedException' || status === 403) {
+    return new ForbiddenError(`DynamoDB access denied: ${context}`, { cause: error });
+  }
+  if (THROTTLING_ERRORS.has(name)) {
+    return new TooManyRequestsError(`DynamoDB throttled: ${context}`, { cause: error });
+  }
+  if (name === 'InternalServerError' || name === 'ServiceUnavailable' || (status !== undefined && status >= 500)) {
+    return new ServiceUnavailableError(`DynamoDB unavailable${status ? ` (HTTP ${status})` : ''}: ${context}`, {
+      cause: error,
+    });
   }
   return new InternalError(`DynamoDB operation failed: ${context}`, { cause: error });
 };
@@ -106,9 +133,9 @@ const newEtag = (): string => {
 
 /**
  * Low-level DynamoDB I/O for the storage repository. Single-table design:
- * each row is one file or folder marker, keyed by `(PK = prefix + parentPath,
- * SK = basename)`. Listing a folder is a `Query` against its partition;
- * finding a file by extension-free key is a `Query` with
+ * each row is one file or folder marker, keyed by
+ * `(PK = prefix + parentPath, SK = basename)`. Listing a folder is a `Query`
+ * against its partition; finding a file by extension-free key is a `Query` with
  * `begins_with(SK, "<base>.")`, then a client-side filter to
  * `<base>.<registered extension>`. Both follow `LastEvaluatedKey` to the end.
  * Every read is strongly consistent (`ConsistentRead: true`), so the readback
@@ -176,7 +203,7 @@ export class DdbStorageDataSource {
       const item = this.rowToItem(out.Item);
       return Result.succeed(item);
     } catch (error) {
-      return Result.fail(mapError(error, `${parentKey}/${name}`));
+      return Result.fail(mapError(error, `${parentKey}/${name}`, this.tableName));
     }
   }
 
@@ -219,7 +246,7 @@ export class DdbStorageDataSource {
       } while (exclusiveStartKey);
       return Result.succeed(null);
     } catch (error) {
-      return Result.fail(mapError(error, `${parentKey}/${baseName}`));
+      return Result.fail(mapError(error, `${parentKey}/${baseName}`, this.tableName));
     }
   }
 
@@ -247,7 +274,7 @@ export class DdbStorageDataSource {
       } while (exclusiveStartKey);
       return Result.succeed(out);
     } catch (error) {
-      return Result.fail(mapError(error, parentKey || '<root>'));
+      return Result.fail(mapError(error, parentKey || '<root>', this.tableName));
     }
   }
 
@@ -263,9 +290,8 @@ export class DdbStorageDataSource {
 
     // Preserve an existing `createdAt` if we are overwriting.
     const existing = await this.getItem(parentKey, name);
-    const createdAt = Result.isSuccess(existing) && existing.success?.type === 'file'
-      ? existing.success.createdAt
-      : new Date().toISOString();
+    if (Result.isFailure(existing)) return Result.fail(existing.failure);
+    const createdAt = existing.success?.type === 'file' ? existing.success.createdAt : new Date().toISOString();
 
     const item: StorageItem = {
       type: 'file',
@@ -295,7 +321,7 @@ export class DdbStorageDataSource {
       );
       return Result.succeed(item);
     } catch (error) {
-      return Result.fail(mapError(error, `${parentKey}/${name}`));
+      return Result.fail(mapError(error, `${parentKey}/${name}`, this.tableName));
     }
   }
 
@@ -343,7 +369,7 @@ export class DdbStorageDataSource {
       ) {
         return Result.succeed(undefined);
       }
-      return Result.fail(mapError(error, `${parentKey}/${name}`));
+      return Result.fail(mapError(error, `${parentKey}/${name}`, this.tableName));
     }
   }
 
@@ -358,7 +384,7 @@ export class DdbStorageDataSource {
       );
       return Result.succeed(undefined);
     } catch (error) {
-      return Result.fail(mapError(error, `${parentKey}/${name}`));
+      return Result.fail(mapError(error, `${parentKey}/${name}`, this.tableName));
     }
   }
 

@@ -24,11 +24,14 @@ import {
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
+  InternalError,
   NotFoundError,
+  NotImplementedError,
 } from 'contentia/core';
 import { applyPagination, type Folder, type FolderCreate, naturalCompare } from 'contentia/storage';
 
 import {
+  CLOUDINARY_DELETE_LIMIT,
   CloudinaryDataSource,
   type CloudinaryDataSourceOptions,
   type CloudinaryResource,
@@ -72,12 +75,6 @@ const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, C
 
 const trimSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
-const splitKey = (key: string): { parent: string, name: string } => {
-  const k = trimSlashes(key);
-  const idx = k.lastIndexOf('/');
-  return idx === -1 ? { parent: '', name: k } : { parent: k.slice(0, idx), name: k.slice(idx + 1) };
-};
-
 /** Pull a single content field out of an `Asset.content` defensively. */
 const fieldOf = <T>(asset: Asset, key: string): T | undefined => {
   const value = (asset.content as Record<string, unknown>)[key];
@@ -93,9 +90,9 @@ const fieldOf = <T>(asset: Asset, key: string): T | undefined => {
  * onto the Contentia `AssetsRepository` shape:
  *
  * - Asset key → Cloudinary `public_id` (`/` segments are real folders).
- * - `content` carries `{ publicId, version, format, resourceType, bytes,
- *   width?, height? }` so downstream code has everything it needs without
- *   another round-trip.
+ * - `content` carries
+ *   `{ publicId, version, format, resourceType, bytes, width?, height? }`
+ *   so downstream code has everything it needs without another round-trip.
  * - `getUrls` and `getVariations` compute deterministic delivery URLs —
  *   no API call per call, every result is cache-friendly. The variation
  *   set is configurable; see {@link DEFAULT_VARIATIONS}.
@@ -230,19 +227,17 @@ export class CloudinaryAssetsRepository extends AssetsRepository {
     );
   }
 
+  /**
+   * Not supported. Cloudinary has no setting for an asset's MIME type or
+   * `Cache-Control`, and the Admin API doesn't document whether updating
+   * `context` replaces or merges, so nothing here maps onto an
+   * {@link AssetUpdate} without guessing. Delete the asset and create it again.
+   */
   updateAsset(update: AssetUpdate): ContentiaTask.ContentiaTask<Asset> {
-    return ContentiaTask.make<Asset>(() =>
-      Effect.gen({ self: this }, function*() {
-        // Cloudinary's "update" surface is the context API; for now we treat
-        // updateAsset as a confirm-exists + return-current call. Editing
-        // mimeType / customMetadata would route through `/resources/.../context`,
-        // which is straightforward to layer on top later.
-        const resource = yield* liftResult(this.dataSource.getResource(update.key, this.resourceType));
-        if (!resource) {
-          return yield* Effect.fail(new NotFoundError(`No asset found at key "${update.key}"`));
-        }
-        return this.toAsset(resource);
-      })
+    return ContentiaTask.fail(
+      new NotImplementedError(
+        `Cloudinary assets can't be updated in place ("${update.key}"); delete the asset and create it again`,
+      ),
     );
   }
 
@@ -252,32 +247,47 @@ export class CloudinaryAssetsRepository extends AssetsRepository {
         const deleted = yield* liftResult(this.dataSource.deleteResources([key], this.resourceType));
         const verdict = deleted[key];
         if (verdict !== 'deleted' && verdict !== 'not_found') {
-          return yield* Effect.fail(new NotFoundError(`Cloudinary did not confirm delete of "${key}"`));
+          return yield* Effect.fail(
+            new InternalError(`Cloudinary did not confirm delete of "${key}" (answered ${verdict ?? 'nothing'})`),
+          );
         }
       })
     );
   }
 
+  /**
+   * Deletes in requests of up to 100 public ids, Cloudinary's limit. A failed
+   * request skips its keys with one recoverable error; a key Cloudinary
+   * reports `not_found` is skipped with a `NotFoundError`, and any other
+   * verdict with an `InternalError`.
+   */
   deleteAssets(keys: readonly string[]): ContentiaStream.ContentiaStream<string, DeleteAssetsDone> {
     return ContentiaStream.make<string, DeleteAssetsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        if (keys.length === 0) return { removed: 0, skipped: 0 };
-        const deleted = yield* Effect.result(
-          liftResult(this.dataSource.deleteResources(keys, this.resourceType)),
-        );
-        if (Result.isFailure(deleted)) {
-          for (const key of keys) yield* emit.recoverableError(deleted.failure);
-          return { removed: 0, skipped: keys.length };
-        }
         let removed = 0;
         let skipped = 0;
-        for (const key of keys) {
-          const verdict = deleted.success[key];
-          if (verdict === 'deleted') {
-            yield* emit.data(key);
-            removed += 1;
-          } else {
-            yield* emit.recoverableError(new NotFoundError(`Cloudinary asset "${key}" was not found`));
+        for (let start = 0; start < keys.length; start += CLOUDINARY_DELETE_LIMIT) {
+          const batch = keys.slice(start, start + CLOUDINARY_DELETE_LIMIT);
+          const deleted = yield* Effect.result(
+            liftResult(this.dataSource.deleteResources(batch, this.resourceType)),
+          );
+          if (Result.isFailure(deleted)) {
+            yield* emit.recoverableError(deleted.failure);
+            skipped += batch.length;
+            continue;
+          }
+          for (const key of batch) {
+            const verdict = deleted.success[key];
+            if (verdict === 'deleted') {
+              yield* emit.data(key);
+              removed += 1;
+              continue;
+            }
+            yield* emit.recoverableError(
+              verdict === 'not_found'
+                ? new NotFoundError(`Cloudinary asset "${key}" was not found`)
+                : new InternalError(`Cloudinary did not confirm delete of "${key}" (answered ${verdict ?? 'nothing'})`),
+            );
             skipped += 1;
           }
         }
@@ -292,16 +302,13 @@ export class CloudinaryAssetsRepository extends AssetsRepository {
 
   getResource(
     key: string,
-    options?: GetResourceOptions,
+    _options?: GetResourceOptions,
   ): ContentiaTask.ContentiaTask<ReadonlyArray<Resource>> {
     return ContentiaTask.make<ReadonlyArray<Resource>>(emit =>
       Effect.gen({ self: this }, function*() {
-        // Try as an asset first.
-        const asset = yield* Effect.result(liftResult(this.dataSource.getResource(key, this.resourceType)));
-        if (Result.isSuccess(asset) && asset.success) {
-          return [this.toAsset(asset.success)] as ReadonlyArray<Resource>;
-        }
-        // Fall through — maybe it's a folder.
+        // Try as an asset first. A failed lookup propagates; only a missing asset falls through to folders.
+        const asset = yield* liftResult(this.dataSource.getResource(key, this.resourceType));
+        if (asset) return [this.toAsset(asset)] as ReadonlyArray<Resource>;
         const folder = yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
         return [folder] as ReadonlyArray<Resource>;
       })
@@ -327,19 +334,14 @@ export class CloudinaryAssetsRepository extends AssetsRepository {
           return yield* Effect.fail(folders.failure);
         }
 
-        const assets = yield* liftResult(this.dataSource.listResources(trimmed, this.resourceType));
-
-        // Filter assets to *direct* children — Cloudinary's prefix match is
-        // recursive by default, so we drop anything with another `/` after
-        // the configured folder.
-        const directAssets = assets.filter(resource => {
-          const relative = trimmed === ''
-            ? resource.public_id
-            : resource.public_id.startsWith(`${trimmed}/`)
-            ? resource.public_id.slice(trimmed.length + 1)
-            : resource.public_id;
-          return !relative.includes('/');
-        });
+        // Cloudinary's prefix is a plain string match, so list under `folder/`
+        // (not `folder`, which also matches `folder-2/…`) and keep only direct
+        // children: ids with no further `/`.
+        const prefix = trimmed === '' ? '' : `${trimmed}/`;
+        const assets = yield* liftResult(this.dataSource.listResources(prefix, this.resourceType));
+        const directAssets = assets.filter(resource =>
+          resource.public_id.startsWith(prefix) && !resource.public_id.slice(prefix.length).includes('/')
+        );
 
         const folderResources: Folder[] = folders.success.map(f => ({
           type: 'folder',

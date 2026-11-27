@@ -41,9 +41,8 @@ await repo.createObject({ type: 'object', key: 'notes/hello', content: { body: '
 | `apiUrl`             | no       | `'https://graph.microsoft.com/v1.0'` | Graph API base URL.                                                               |
 | `fetch`              | no       | `globalThis.fetch`                   | `fetch` implementation, for tests and runtimes without a global.                  |
 
-The constructor throws if neither `auth.accessToken` nor `auth.tokenProvider` is set. The
-repository's `$batch` sub-requests (key resolution and deletes) always address `/me/drive`, whatever
-`drivePath` is set to, so use a delegated token for the drive you want to read.
+The constructor throws if neither `auth.accessToken` nor `auth.tokenProvider` is set. Every request,
+including the repository's `$batch` sub-requests, addresses `drivePath`.
 
 ### `OneDriveStorageRepository` options
 
@@ -61,53 +60,60 @@ repository's `$batch` sub-requests (key resolution and deletes) always address `
 Graph addresses drive items by path (`{drive}/root:/notes/hello.md:`), so no key-to-id lookup is
 needed.
 
-| Operation                   | Microsoft Graph call(s)                                                          |
-| --------------------------- | -------------------------------------------------------------------------------- |
-| `getObject(key)`            | 1 × `$batch` (one GET per extension) + 1 × GET of `@microsoft.graph.downloadUrl` |
-| `createObject`              | 1 × resolve `$batch` + 1 × `PUT :/content?@…conflictBehavior=fail`               |
-| `updateObject`              | 1 × resolve `$batch` + 1 × `PUT :/content?@…conflictBehavior=replace`            |
-| `createOrUpdateObject`      | 1 × resolve `$batch` + 1 × `PUT :/content?@…conflictBehavior=replace`            |
-| `createFolder(key)`         | 1 × `POST :/children` with `{name, folder: {}}`                                  |
-| `removeAtoms([k₁…kₙ])`      | n × resolve `$batch`, then `$batch`es of up to 20 `DELETE` sub-requests          |
-| `listAtomSummaries(folder)` | 1 × `GET :/children` per folder level                                            |
+| Operation                   | Microsoft Graph call(s)                                                                         |
+| --------------------------- | ----------------------------------------------------------------------------------------------- |
+| `getObject(key)`            | 1 × `$batch` (one GET per extension) + 1 × GET of `@microsoft.graph.downloadUrl`                |
+| `createObject`              | 1 × resolve `$batch` + parent folders (see below) + 1 × `PUT :/content?@…conflictBehavior=fail` |
+| `updateObject`              | 1 × resolve `$batch` + 1 × `PUT :/content?@…conflictBehavior=replace`                           |
+| `createOrUpdateObject`      | 1 × resolve `$batch` + parent folders for a new key + 1 × `PUT …conflictBehavior=replace`       |
+| `createFolder(key)`         | The folder and any missing folder above it (see below)                                          |
+| `removeAtoms([k₁…kₙ])`      | n × resolve `$batch`, then `$batch`es of up to 20 `DELETE` sub-requests                         |
+| `listAtomSummaries(folder)` | `GET :/children` per folder level, following `@odata.nextLink` to the last page                 |
 
 ## Behaviour notes
 
 - **Reads.** Graph returns a short-lived pre-signed `@microsoft.graph.downloadUrl` with every file's
   metadata. `getObject` fetches the content from that URL without an `Authorization` header, so a
   read is one authenticated request plus one unauthenticated one. Don't cache the URL yourself.
+- **Parent folders.** Before uploading a new object, and in `createFolder`, the repository makes
+  sure every folder above the key exists: a GET of the parent, and on a 404 the same for its parent,
+  then `POST :/children` with `{name, folder: {}}` for each missing one. A folder another writer
+  created first counts as created. With `basePath`, the base folder is created the same way.
 - **Conflict behaviour.** `createObject` sends `conflictBehavior=fail`, so a race with another
-  writer surfaces as `EntryAlreadyExistsError`. Updates use `replace`. `createFolder` uses `fail`
-  and treats "already exists" as success.
+  writer surfaces as `EntryAlreadyExistsError`. Updates use `replace`.
+- **`revisionId`** is the item's `eTag`. `updateObject` compares a `metadata.revisionId` you pass
+  with the current `eTag` and fails with `VersionMismatchError` when they differ. The check and the
+  upload are separate requests, so a write that lands between them is not detected.
 - **Extensions.** Keys are extension-free; a file is `<key>.<ext>`. `createObject` fails with
   `EntryAlreadyExistsError` if the key exists under any registered extension. Resolving a key probes
   at most the first 20 registered extensions, one `$batch`.
 - **Folders.** Graph has native folders, so no `.keep` marker is needed. Graph answers 404 for the
-  children of a missing folder, so listing one fails with `NotFoundError`.
+  children of a missing folder, so listing one completes empty with `total: 0` and a recoverable
+  `NotFoundError`.
 - **Deletes.** `removeAtoms` batches its `DELETE`s, 20 sub-requests per `$batch`. A 404 counts as
-  removed. A failed sub-request is reported as skipped with a recoverable `BadRequestError`, a
+  removed. A failed sub-request is reported as skipped with its mapped error (see below), a
   non-empty folder with a recoverable `ForbiddenError`, and a missing key with a recoverable
   `NotFoundError`. `$batch` runs sub-requests independently, not as a transaction.
-- **`revisionId`** is the item's `eTag`. Updates don't send it back, so there is no optimistic
-  concurrency.
 - **Uploads.** Writes are a single `PUT …/content` request. Upload sessions are not supported, so
   this suits content files rather than large binaries.
-- **Capabilities.** Pagination is in-memory offset/page slicing over the `/children` responses.
+- **Capabilities.** Pagination is in-memory offset/page slicing over the full `/children` listings.
   Cursor pagination and `subscribeChanges` are not supported.
 
 ## Errors
 
-| Graph response  | Error                     |
-| --------------- | ------------------------- |
-| network failure | `ServiceUnavailableError` |
-| 401             | `AuthenticationError`     |
-| 403             | `ForbiddenError`          |
-| 404             | `NotFoundError`           |
-| 409             | `EntryAlreadyExistsError` |
-| 429             | `TooManyRequestsError`    |
-| 5xx             | `ServiceUnavailableError` |
-| other non-2xx   | `InternalError`           |
+| Graph response       | Error                     |
+| -------------------- | ------------------------- |
+| network failure      | `ServiceUnavailableError` |
+| 401                  | `AuthenticationError`     |
+| 403                  | `ForbiddenError`          |
+| 404                  | `NotFoundError`           |
+| 409                  | `EntryAlreadyExistsError` |
+| 412                  | `VersionMismatchError`    |
+| 429                  | `TooManyRequestsError`    |
+| 5xx                  | `ServiceUnavailableError` |
+| body that isn't JSON | `InternalError`           |
+| other non-2xx        | `InternalError`           |
 
-Key resolution (the extension-probing `$batch`) treats any failure as "not found", so `getObject`,
-`updateObject` and `removeAtoms` report `NotFoundError` rather than the error above when that
-request fails.
+`$batch` sub-responses are mapped the same way. Key resolution treats only a 404 as "not found": any
+other failure, of the batch or of one probe, fails `getObject`, `createObject`, `removeAtoms` and
+the rest with the error above.

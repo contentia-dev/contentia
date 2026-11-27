@@ -61,19 +61,32 @@ configured in the account, a variation here is any Cloudinary transformation str
 ## Behaviour notes
 
 - **Path-shaped public ids.** `createAsset({ key: 'photos/hero', … })` uploads with
-  `public_id=photos/hero`, and Cloudinary creates the `photos` folder.
+  `public_id=photos/hero`, and Cloudinary creates the `photos` folder. This is Cloudinary's fixed
+  folder mode, where a public id's path is its folder. Dynamic folder mode, where folders are set
+  apart from public ids, is not supported. Public ids and folder paths go in Admin API URLs with
+  literal `/` separators, as in Cloudinary's docs and SDKs.
 - **No overwrites.** `createAsset` uploads with `overwrite=false`, so an existing `public_id` fails
   with `EntryAlreadyExistsError`. To replace a binary, delete the asset and create it again, or call
   `CloudinaryDataSource.upload` with `overwrite: true`.
-- **`updateAsset` changes nothing.** It confirms the asset exists and returns its current state.
+- **No updates.** `updateAsset` fails with `NotImplementedError` and sends nothing. Cloudinary has
+  no setting for an asset's MIME type or `Cache-Control`, and the Admin API doesn't document whether
+  updating an asset's `context` replaces or merges it, so an update can't be mapped without
+  guessing. Delete the asset and create it again.
 - **Direct-children listing.** `listResources` reads the folder's subfolders from
-  `GET /folders/{path}`, then lists resources by prefix and keeps only direct children, since
-  Cloudinary's prefix match is recursive. A missing folder returns `total: 0` with a recoverable
+  `GET /folders/{path}`, then lists resources with the prefix `{path}/` and keeps only direct
+  children. Cloudinary's prefix is a plain string match, so the trailing `/` keeps `photos-hero` out
+  of a listing of `photos`. Both listings follow `next_cursor` to the end, 500 per page. Cloudinary
+  returns at most 2000 root folders. A missing folder returns `total: 0` with a recoverable
   `NotFoundError`.
+- **Lookups.** `getResource` reports a failed asset lookup as that error. Only a missing asset falls
+  back to looking for a folder.
 - **Permanent deletes.** `deleteAsset` and `deleteAssets` call `DELETE /resources/<type>/upload`;
-  there is no trash. `deleteAsset` treats a missing asset as deleted, while `deleteAssets` reports
-  it as skipped with a recoverable `NotFoundError`. `deleteFolder` passes through Cloudinary's
-  refusal to delete a non-empty folder.
+  there is no trash. `deleteAssets` sends up to 100 public ids per request, Cloudinary's limit. A
+  failed request skips its keys with one recoverable error. Cloudinary answers a verdict per id: a
+  missing asset (`not_found`) is skipped with a recoverable `NotFoundError`, and an id that isn't
+  confirmed as deleted is skipped with an `InternalError`. `deleteAsset` treats a missing asset as
+  deleted and fails with an `InternalError` when the delete isn't confirmed. `deleteFolder` passes
+  through Cloudinary's refusal to delete a non-empty folder.
 - **Timestamps.** `createdAt` and `updatedAt` are both the resource's `created_at`.
 - **No filters, version tokens or change feed.** `listResources` rejects any `filters` with
   `InvalidData`, and `getCapabilities()` reports `versionTracking` and `changes` as unsupported.

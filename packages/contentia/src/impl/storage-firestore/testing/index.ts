@@ -4,13 +4,18 @@ import { type FirestoreFields, toFirestoreFields } from '../firestore-datasource
 import { FirestoreStorageRepository } from '../firestore-storage-repository.js';
 
 // ---------------------------------------------------------------------------
-// Minimal in-memory Firestore mock. Handles the alternating
-// collection/document path scheme the repository emits.
+// In-memory Firestore REST API. Handles the alternating collection/document
+// path scheme the repository emits, and models the parts of Firestore the
+// repository relies on:
+//
+//   - `updateTime` "increases monotonically with each change to the
+//     document", at microsecond precision;
+//   - `PATCH` honours `currentDocument.exists` (ALREADY_EXISTS / NOT_FOUND)
+//     and `currentDocument.updateTime` (FAILED_PRECONDITION);
+//   - errors use Google's JSON error body, `{ error: { code, message, status } }`.
 // ---------------------------------------------------------------------------
 
-const PROJECT = 'contract-test-project';
 const DB = '(default)';
-const API_URL = 'https://mock.firestore.contract/v1';
 
 interface StoredDoc {
   fields: FirestoreFields;
@@ -18,65 +23,86 @@ interface StoredDoc {
   updateTime: string;
 }
 
-const createMockFirestore = () => {
-  const docs = new Map<string, StoredDoc>();
+export interface MockFirestoreOptions {
+  readonly projectId: string;
+  /** Must end in `/v1`. */
+  readonly apiUrl: string;
+}
 
-  const fullName = (path: string) => `projects/${PROJECT}/databases/${DB}/documents/${path}`;
+export interface MockFirestore {
+  /** Documents by wire path under `documents/`, e.g. `contentia/a/items/b.md`. */
+  readonly docs: Map<string, StoredDoc>;
+  readonly fetch: typeof fetch;
+}
+
+export const createMockFirestore = ({ projectId, apiUrl }: MockFirestoreOptions): MockFirestore => {
+  const docs = new Map<string, StoredDoc>();
+  const prefix = `${new URL(apiUrl).pathname}/projects/${projectId}/databases/${encodeURIComponent(DB)}/documents/`;
+
+  // Microseconds since the epoch of the last write, so every write gets a later time.
+  let lastMicros = 0;
+  const nextTimestamp = (): string => {
+    lastMicros = Math.max(Date.now() * 1000, lastMicros + 1);
+    const iso = new Date(Math.floor(lastMicros / 1000)).toISOString(); // …T12:00:00.123Z
+    return `${iso.slice(0, -1)}${String(lastMicros % 1000).padStart(3, '0')}Z`;
+  };
+
+  const fullName = (path: string) => `projects/${projectId}/databases/${DB}/documents/${path}`;
 
   const json = (body: unknown, init?: ResponseInit) =>
     new Response(JSON.stringify(body), { ...init, headers: { 'Content-Type': 'application/json' } });
 
-  const stripPrefix = (pathname: string): string | null => {
-    const prefix = `/v1/projects/${PROJECT}/databases/${encodeURIComponent(DB)}/documents/`;
-    if (!pathname.startsWith(prefix)) return null;
-    return pathname.slice(prefix.length);
-  };
+  const error = (code: number, status: string, message: string) =>
+    json({ error: { code, message, status } }, { status: code });
 
+  const asDocument = (path: string, doc: StoredDoc) => ({
+    name: fullName(path),
+    fields: doc.fields,
+    createTime: doc.createTime,
+    updateTime: doc.updateTime,
+  });
+
+  // Document paths have an odd number of segments; collection paths an even one.
   const isCollectionPath = (path: string): boolean => path.split('/').length % 2 === 1;
 
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
-    const path = stripPrefix(url.pathname);
-    if (path === null) return new Response('{"error":"bad route"}', { status: 404 });
+    if (!url.pathname.startsWith(prefix)) return error(404, 'NOT_FOUND', 'bad route');
+    const path = url.pathname.slice(prefix.length);
     const method = (init?.method ?? 'GET').toUpperCase();
 
     if (method === 'GET' && isCollectionPath(path)) {
-      const documents: Array<{ name: string, fields: FirestoreFields, createTime: string, updateTime: string }> = [];
+      const documents = [];
       for (const [docPath, doc] of docs) {
         if (!docPath.startsWith(`${path}/`)) continue;
-        const remainder = docPath.slice(path.length + 1);
-        if (remainder.split('/').length !== 1) continue;
-        documents.push({
-          name: fullName(docPath),
-          fields: doc.fields,
-          createTime: doc.createTime,
-          updateTime: doc.updateTime,
-        });
+        if (docPath.slice(path.length + 1).split('/').length !== 1) continue;
+        documents.push(asDocument(docPath, doc));
       }
       return json({ documents });
     }
 
     if (method === 'GET') {
       const doc = docs.get(path);
-      if (!doc) return json({ error: { message: 'NOT_FOUND' } }, { status: 404 });
-      return json({ name: fullName(path), fields: doc.fields, createTime: doc.createTime, updateTime: doc.updateTime });
+      if (!doc) return error(404, 'NOT_FOUND', `Document "${fullName(path)}" not found.`);
+      return json(asDocument(path, doc));
     }
 
     if (method === 'PATCH') {
-      const body = JSON.parse((init?.body as string) ?? '{}') as { fields?: FirestoreFields };
-      const now = new Date().toISOString();
       const existing = docs.get(path);
-      docs.set(path, {
-        fields: body.fields ?? {},
-        createTime: existing?.createTime ?? now,
-        updateTime: now,
-      });
-      return json({
-        name: fullName(path),
-        fields: body.fields ?? {},
-        createTime: existing?.createTime ?? now,
-        updateTime: now,
-      });
+      const exists = url.searchParams.get('currentDocument.exists');
+      const updateTime = url.searchParams.get('currentDocument.updateTime');
+      if (exists === 'false' && existing) {
+        return error(409, 'ALREADY_EXISTS', `Document already exists: ${fullName(path)}`);
+      }
+      if (exists === 'true' && !existing) return error(404, 'NOT_FOUND', `No document to update: ${fullName(path)}`);
+      if (updateTime !== null && existing?.updateTime !== updateTime) {
+        return error(400, 'FAILED_PRECONDITION', 'the stored version does not match the required base version');
+      }
+      const body = JSON.parse((init?.body as string) ?? '{}') as { fields?: FirestoreFields };
+      const now = nextTimestamp();
+      const doc = { fields: body.fields ?? {}, createTime: existing?.createTime ?? now, updateTime: now };
+      docs.set(path, doc);
+      return json(asDocument(path, doc));
     }
 
     if (method === 'DELETE') {
@@ -84,11 +110,14 @@ const createMockFirestore = () => {
       return json({});
     }
 
-    return new Response(`{"unhandled":"${method} ${url.pathname}"}`, { status: 501 });
+    return error(501, 'UNIMPLEMENTED', `${method} ${url.pathname}`);
   };
 
   return { docs, fetch: fetchImpl };
 };
+
+const PROJECT = 'contract-test-project';
+const API_URL = 'https://mock.firestore.contract/v1';
 
 const makeSerializerRegistry = () => ({
   json: {
@@ -98,16 +127,11 @@ const makeSerializerRegistry = () => ({
   },
 });
 
-// Firestore path segments must match /^[A-Za-z0-9._-]+$/ — contract test keys use
-// `contract-test/` prefix with slashes and alphanumeric segments, which is fine.
-// However the contract tests use keys like `contract-test/create-object-<timestamp>`.
-// The hyphens and digits are valid Firestore segment characters.
-
 export const firestoreContractCase: StorageContractCase = {
   name: 'FirestoreStorageRepository',
   missingFolderBehavior: 'warning',
   async makeRepo() {
-    const mock = createMockFirestore();
+    const mock = createMockFirestore({ projectId: PROJECT, apiUrl: API_URL });
     return new FirestoreStorageRepository({
       auth: { accessToken: 'ya29.fake' },
       projectId: PROJECT,

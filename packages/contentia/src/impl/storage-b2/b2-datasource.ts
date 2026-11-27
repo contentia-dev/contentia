@@ -73,17 +73,48 @@ export interface B2DataSourceOptions {
   readonly subtle?: SubtleCrypto;
 }
 
-/** Shape of an entry returned by `b2_list_file_names`. */
+/**
+ * Shape of an entry returned by `b2_list_file_names`, `b2_list_file_versions`
+ * and `b2_upload_file`. A listing with a `delimiter` also returns folder
+ * entries: their `action` is `'folder'`, their name ends with the delimiter,
+ * and `fileId`, `contentSha1` and `contentType` are `null`.
+ */
 export interface B2FileVersion {
-  readonly fileId: string;
+  readonly fileId: string | null;
   readonly fileName: string;
+  /** `'upload'`, `'hide'`, `'start'` (an unfinished large file) or `'folder'`. */
+  readonly action?: string;
   readonly contentLength: number;
-  readonly contentSha1: string;
-  readonly contentType: string;
+  readonly contentSha1: string | null;
+  readonly contentType: string | null;
   readonly uploadTimestamp: number;
   /** Custom file metadata; B2 supports arbitrary `X-Bz-Info-*` headers. */
   readonly fileInfo?: Record<string, string>;
 }
+
+/** One page of `b2_list_file_names`. `nextFileName` is `null` on the last page. */
+export interface B2FileNamesPage {
+  readonly files: B2FileVersion[];
+  readonly nextFileName: string | null;
+}
+
+/**
+ * One page of `b2_list_file_versions`. `nextFileName` and `nextFileId` are
+ * `null` on the last page.
+ */
+export interface B2FileVersionsPage {
+  readonly files: B2FileVersion[];
+  readonly nextFileName: string | null;
+  readonly nextFileId: string | null;
+}
+
+/**
+ * Percent-encode a B2 file name for a download URL or the `X-Bz-File-Name`
+ * header. B2 wants the UTF-8 bytes percent-encoded, and in a URL path `/`
+ * must stay a literal `/`: B2 does not accept `%2F` there. See
+ * https://www.backblaze.com/docs/cloud-storage-native-api-string-encoding.
+ */
+export const encodeB2FileName = (fileName: string): string => fileName.split('/').map(encodeURIComponent).join('/');
 
 const safeText = async (response: Response): Promise<string> => {
   try {
@@ -96,20 +127,30 @@ const safeText = async (response: Response): Promise<string> => {
 /**
  * Parse a B2 error body. Backblaze returns errors as
  * `{status, code, message}` JSON; we extract `message` for the detail.
+ *
+ * Only `file_not_present` (a file version that doesn't exist) is a
+ * `NotFoundError`. The JSON API answers a missing file with that code, not
+ * with a 404, so a 404 from it means a wrong API URL: an `InternalError`.
+ * Downloads, where a 404 does mean a missing file, handle it themselves.
  */
 const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
   let detail = '';
+  let code: string | undefined;
   try {
     const parsed = JSON.parse(body) as { code?: string, message?: string };
+    code = parsed.code;
     if (parsed.message) detail = `: ${parsed.code ?? ''} ${parsed.message}`.trim();
   } catch { /* not JSON */ }
+  if (code === 'file_not_present') {
+    return Result.fail(new NotFoundError(`Backblaze B2 file version not found: ${context}`));
+  }
   switch (status) {
     case 401:
       return Result.fail(new AuthenticationError(`Backblaze B2 authentication failed for ${context}${detail}`));
     case 403:
       return Result.fail(new ForbiddenError(`Backblaze B2 access denied for ${context}${detail}`));
     case 404:
-      return Result.fail(new NotFoundError(`Backblaze B2 not found: ${context}`));
+      return Result.fail(new InternalError(`Backblaze B2 endpoint not found for ${context}; check the API URL`));
     case 429:
       return Result.fail(new TooManyRequestsError(`Backblaze B2 rate-limited request for ${context}`));
     default:
@@ -152,7 +193,7 @@ export const computeSha1Hex = async (
 };
 
 /**
- * Talks the Backblaze B2 native API over `fetch`. Six endpoints carry
+ * Talks the Backblaze B2 native API over `fetch`. Seven endpoints carry
  * the work:
  *
  *  - `POST /b2api/v3/b2_authorize_account` — Basic auth with
@@ -162,7 +203,10 @@ export const computeSha1Hex = async (
  *    URL + token (the **two-phase upload primitive**).
  *  - `POST <uploadUrl>` — actual file upload with `X-Bz-File-Name`,
  *    `X-Bz-Content-Sha1`, `Content-Type` headers.
- *  - `POST <apiUrl>/b2api/v3/b2_list_file_names` — list with prefix.
+ *  - `POST <apiUrl>/b2api/v3/b2_list_file_names` — one page of the latest
+ *    version of each name, with prefix and delimiter.
+ *  - `POST <apiUrl>/b2api/v3/b2_list_file_versions` — one page of every
+ *    version, newest first within a name.
  *  - `POST <apiUrl>/b2api/v3/b2_delete_file_version` — delete by
  *    `(fileName, fileId)` tuple.
  *  - `GET <downloadUrl>/file/<bucketName>/<fileName>` — download
@@ -223,7 +267,7 @@ export class B2DataSource {
     const account = await this.ensureAccountAuth();
     if (Result.isFailure(account)) return Result.fail(account.failure);
     const url = `${account.success.downloadUrl}/file/${encodeURIComponent(this.bucketName)}/${
-      encodeURIComponent(fileName)
+      encodeB2FileName(fileName)
     }`;
     let response: Response;
     try {
@@ -239,94 +283,88 @@ export class B2DataSource {
     return Result.succeed(await response.text());
   }
 
-  /** List files by prefix. Returns the latest version per file name. */
+  /**
+   * One page of `b2_list_file_names`: the latest version of each file name,
+   * hidden files left out. Pass `nextFileName` back as `startFileName` until
+   * it is `null`; a page holds at most `maxFileCount` entries.
+   */
   async listFileNames(options: {
     prefix?: string,
     maxFileCount?: number,
     startFileName?: string,
     delimiter?: string,
-  } = {}): Promise<ContentiaResult<{ files: B2FileVersion[], nextFileName: string | null }>> {
-    const account = await this.ensureAccountAuth();
-    if (Result.isFailure(account)) return Result.fail(account.failure);
+  } = {}): Promise<ContentiaResult<B2FileNamesPage>> {
     const body: Record<string, unknown> = { bucketId: this.bucketId };
     if (options.prefix !== undefined) body['prefix'] = options.prefix;
     if (options.maxFileCount !== undefined) body['maxFileCount'] = options.maxFileCount;
     if (options.startFileName !== undefined) body['startFileName'] = options.startFileName;
     if (options.delimiter !== undefined) body['delimiter'] = options.delimiter;
-
-    let response: Response;
-    try {
-      response = await this.fetchImpl(
-        `${account.success.apiUrl}/b2api/v3/b2_list_file_names`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: account.success.authorizationToken,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(body),
-        },
-      );
-    } catch (cause) {
-      return Result.fail(new ServiceUnavailableError('Backblaze B2 unreachable', { cause }));
-    }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), 'list');
-    const parsed = await response.json() as { files: B2FileVersion[], nextFileName: string | null };
-    return Result.succeed(parsed);
+    return this.postJson<B2FileNamesPage>('b2_list_file_names', body, 'list');
   }
 
-  /** Delete a specific file version by (fileName, fileId) tuple. */
+  /**
+   * One page of `b2_list_file_versions`: every version of every file name,
+   * names in order and each name's versions newest first. Pass `nextFileName`
+   * and `nextFileId` back as `startFileName` and `startFileId` until they are
+   * `null`.
+   */
+  async listFileVersions(options: {
+    prefix?: string,
+    maxFileCount?: number,
+    startFileName?: string,
+    startFileId?: string,
+  } = {}): Promise<ContentiaResult<B2FileVersionsPage>> {
+    const body: Record<string, unknown> = { bucketId: this.bucketId };
+    if (options.prefix !== undefined) body['prefix'] = options.prefix;
+    if (options.maxFileCount !== undefined) body['maxFileCount'] = options.maxFileCount;
+    if (options.startFileName !== undefined) body['startFileName'] = options.startFileName;
+    if (options.startFileId !== undefined) body['startFileId'] = options.startFileId;
+    return this.postJson<B2FileVersionsPage>('b2_list_file_versions', body, 'list versions');
+  }
+
+  /**
+   * Delete one file version by its (fileName, fileId) tuple. A version that
+   * doesn't exist fails with `NotFoundError` (B2's `file_not_present`).
+   */
   async deleteFileVersion(
     fileName: string,
     fileId: string,
   ): Promise<ContentiaResult<void>> {
-    const account = await this.ensureAccountAuth();
-    if (Result.isFailure(account)) return Result.fail(account.failure);
-    let response: Response;
-    try {
-      response = await this.fetchImpl(
-        `${account.success.apiUrl}/b2api/v3/b2_delete_file_version`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: account.success.authorizationToken,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ fileName, fileId }),
-        },
-      );
-    } catch (cause) {
-      return Result.fail(new ServiceUnavailableError('Backblaze B2 unreachable', { cause }));
-    }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), `delete ${fileName}`);
-    return Result.succeed(undefined);
+    const result = await this.postJson<unknown>('b2_delete_file_version', { fileName, fileId }, `delete ${fileName}`);
+    return Result.isFailure(result) ? Result.fail(result.failure) : Result.succeed(undefined);
   }
 
   /** Get file info by fileId. Used after upload to surface metadata. */
   async getFileInfo(fileId: string): Promise<ContentiaResult<B2FileVersion>> {
+    return this.postJson<B2FileVersion>('b2_get_file_info', { fileId }, `getFileInfo ${fileId}`);
+  }
+
+  // ───────────────────────── plumbing ─────────────────────────
+
+  /** POST a JSON body to `<apiUrl>/b2api/v3/<operation>` with the account token. */
+  private async postJson<T>(
+    operation: string,
+    body: Record<string, unknown>,
+    context: string,
+  ): Promise<ContentiaResult<T>> {
     const account = await this.ensureAccountAuth();
     if (Result.isFailure(account)) return Result.fail(account.failure);
     let response: Response;
     try {
-      response = await this.fetchImpl(
-        `${account.success.apiUrl}/b2api/v3/b2_get_file_info`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: account.success.authorizationToken,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ fileId }),
+      response = await this.fetchImpl(`${account.success.apiUrl}/b2api/v3/${operation}`, {
+        method: 'POST',
+        headers: {
+          Authorization: account.success.authorizationToken,
+          'Content-Type': 'application/json',
         },
-      );
+        body: JSON.stringify(body),
+      });
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Backblaze B2 unreachable', { cause }));
     }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), `getFileInfo ${fileId}`);
-    return Result.succeed(await response.json() as B2FileVersion);
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
+    return Result.succeed(await response.json() as T);
   }
-
-  // ───────────────────────── plumbing ─────────────────────────
 
   /** Acquire and cache `b2_authorize_account` result. */
   private async ensureAccountAuth(): Promise<ContentiaResult<AccountAuth>> {
@@ -408,7 +446,7 @@ export class B2DataSource {
         headers: {
           // **The defining auth-header quirk.** No `Bearer` or `Token` prefix.
           Authorization: upload.success.authorizationToken,
-          'X-Bz-File-Name': encodeURIComponent(fileName),
+          'X-Bz-File-Name': encodeB2FileName(fileName),
           'Content-Type': contentType,
           // **Mandatory** — B2 rejects on mismatch.
           'X-Bz-Content-Sha1': sha1,

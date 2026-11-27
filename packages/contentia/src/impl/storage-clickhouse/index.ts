@@ -2,6 +2,7 @@ export {
   type ClickHouseAuth,
   ClickHouseDataSource,
   type ClickHouseDataSourceOptions,
+  formatQueryParam,
   parseNdjson,
   serializeNdjson,
 } from './clickhouse-datasource.js';

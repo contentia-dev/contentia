@@ -1,139 +1,23 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  ServiceUnavailableError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
-import { vercelBlobContractCase } from './testing/index.js';
-import { VercelBlobDataSource } from './vercel-blob-datasource.js';
+import {
+  createVercelBlobFake,
+  fakeVercelBlobDataSource,
+  vercelBlobContractCase,
+  type VercelBlobFake,
+} from './testing/index.js';
 import { VercelBlobStorageRepository } from './vercel-blob-storage-repository.js';
 
 runStorageRepositoryContract(vercelBlobContractCase);
-
-// ---------------------------------------------------------------------------
-// In-memory Vercel Blob mock. Three endpoints carry the test surface:
-//
-//   PUT  https://api/<pathname>?addRandomSuffix=0   → upload
-//   GET  https://cdn/<pathname>                      → read by URL
-//   POST https://api/delete  {urls: [...]}           → bulk delete by URL
-//   GET  https://api/?prefix=…&cursor=…&limit=…      → paginated list
-//
-// The mock returns CDN URLs that map back to the same in-memory store.
-// ---------------------------------------------------------------------------
-
-const API = 'https://blob.test';
-const CDN = 'https://cdn.blob.test';
-const TOKEN = 'vercel_blob_rw_test';
-
-interface StoredBlob {
-  pathname: string;
-  body: string;
-  contentType?: string;
-  uploadedAt: string;
-  size: number;
-}
-
-let store: Map<string, StoredBlob>;
-let putCount = 0;
-let deleteCount = 0;
-
-const cdnUrlFor = (pathname: string): string => `${CDN}/${pathname}`;
-const pathnameFromCdnUrl = (url: string): string | null => {
-  if (!url.startsWith(`${CDN}/`)) return null;
-  return url.slice(CDN.length + 1);
-};
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const url = typeof input === 'string' ? input : (input as URL).toString();
-  const method = (init?.method ?? 'GET').toUpperCase();
-  const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
-
-  // ---- CDN read (no auth required) ---------------------------------------
-  if (url.startsWith(`${CDN}/`)) {
-    if (method !== 'GET') return new Response('Method not allowed', { status: 405 });
-    const pathname = pathnameFromCdnUrl(url)!;
-    const blob = store.get(pathname);
-    if (!blob) return new Response('Not found', { status: 404 });
-    return new Response(blob.body, {
-      status: 200,
-      headers: { 'content-type': blob.contentType ?? 'application/octet-stream' },
-    });
-  }
-
-  // Auth required on all other (API) endpoints.
-  if (auth !== `Bearer ${TOKEN}`) {
-    return new Response('Unauthorized', { status: 401 });
-  }
-
-  // ---- API: PUT /<pathname>?addRandomSuffix=0 ---------------------------
-  if (method === 'PUT' && url.startsWith(`${API}/`) && !url.startsWith(`${API}/delete`)) {
-    putCount += 1;
-    const u = new URL(url);
-    const pathname = u.pathname.replace(/^\/+/, '').split('/').map(decodeURIComponent).join('/');
-    const body = init?.body;
-    const text = typeof body === 'string'
-      ? body
-      : body instanceof Uint8Array
-      ? new TextDecoder().decode(body)
-      : '';
-    const contentType = (init?.headers as Record<string, string> | undefined)?.['x-content-type'];
-    store.set(pathname, {
-      pathname,
-      body: text,
-      contentType,
-      uploadedAt: new Date().toISOString(),
-      size: text.length,
-    });
-    return new Response(
-      JSON.stringify({
-        url: cdnUrlFor(pathname),
-        pathname,
-        contentType,
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    );
-  }
-
-  // ---- API: POST /delete -------------------------------------------------
-  if (method === 'POST' && url.startsWith(`${API}/delete`)) {
-    deleteCount += 1;
-    const body = JSON.parse(init?.body as string) as { urls: string[] };
-    for (const u of body.urls) {
-      const pathname = pathnameFromCdnUrl(u);
-      if (pathname) store.delete(pathname);
-    }
-    return new Response(JSON.stringify({ deleted: body.urls.length }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-  }
-
-  // ---- API: GET /?prefix=… ----------------------------------------------
-  if (method === 'GET' && url.startsWith(`${API}/`)) {
-    const u = new URL(url);
-    const prefix = u.searchParams.get('prefix') ?? '';
-    const limit = Number(u.searchParams.get('limit') ?? '1000');
-    const matched = [...store.values()].filter(b => b.pathname.startsWith(prefix));
-    matched.sort((a, b) => a.pathname.localeCompare(b.pathname));
-    const page = matched.slice(0, limit);
-    return new Response(
-      JSON.stringify({
-        blobs: page.map(b => ({
-          url: cdnUrlFor(b.pathname),
-          pathname: b.pathname,
-          size: b.size,
-          uploadedAt: b.uploadedAt,
-        })),
-        hasMore: matched.length > limit,
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    );
-  }
-
-  return new Response('Not found', { status: 404 });
-};
-
-// ---------------------------------------------------------------------------
-// Minimal test serializer registry.
-// ---------------------------------------------------------------------------
 
 const serializerRegistry = {
   json: {
@@ -143,43 +27,41 @@ const serializerRegistry = {
   },
 };
 
-const PAGE = { offset: 0, limit: 100 };
+const PAGE = { offset: 0, limit: 2000 };
 
-const makeRepo = (basePath?: string, fetchImpl: typeof fetch = mockFetch): VercelBlobStorageRepository => {
-  const ds = new VercelBlobDataSource({
-    auth: { token: TOKEN },
-    apiUrl: API,
-    fetch: fetchImpl,
-  });
-  return new VercelBlobStorageRepository({
-    dataSource: ds,
+let fake: VercelBlobFake;
+
+const makeRepo = (basePath?: string, fetchImpl: typeof fetch = fake.fetch): VercelBlobStorageRepository =>
+  new VercelBlobStorageRepository({
+    dataSource: fakeVercelBlobDataSource(fake, fetchImpl),
     basePath,
     serializerRegistry: serializerRegistry as never,
     defaultFileExtension: 'json',
   });
+
+const create = (repo: VercelBlobStorageRepository, key: string, content: Record<string, unknown>) =>
+  ContentiaTask.runPromise(repo.createObject({ type: 'object', key, content: content as never }));
+
+/** A `fetch` whose list requests answer `status` with `body`; everything else reaches the fake. */
+const failingList = (status: number, body: unknown): typeof fetch => async (input, init) => {
+  const url = new URL(typeof input === 'string' ? input : (input as URL).toString());
+  const isList = (init?.method ?? 'GET').toUpperCase() === 'GET' && url.searchParams.has('prefix');
+  return isList ? new Response(JSON.stringify(body), { status }) : fake.fetch(input, init);
 };
 
 beforeEach(() => {
-  store = new Map();
-  putCount = 0;
-  deleteCount = 0;
-});
-
-afterEach(() => {
-  store.clear();
+  fake = createVercelBlobFake();
 });
 
 describe('VercelBlobStorageRepository', () => {
   it('createObject + getObject round-trip', async () => {
     const repo = makeRepo();
-    const created = await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/hello', content: { title: 'hi' } as never }),
-    );
+    const created = await create(repo, 'notes/hello', { title: 'hi' });
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('json');
 
     // Stored at pathname `notes/hello.json` — extension flattened into pathname.
-    expect([...store.keys()]).toEqual(['notes/hello.json']);
+    expect([...fake.store.keys()]).toEqual(['notes/hello.json']);
 
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
     expect(fetched.content).toEqual({ title: 'hi' });
@@ -187,14 +69,8 @@ describe('VercelBlobStorageRepository', () => {
 
   it('createObject refuses to overwrite an existing key', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { a: 1 } as never }),
-    );
-    await expect(
-      ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: 'notes/x', content: { a: 2 } as never }),
-      ),
-    ).rejects.toThrow(/already exists/i);
+    await create(repo, 'notes/x', { a: 1 });
+    await expect(create(repo, 'notes/x', { a: 2 })).rejects.toThrow(/already exists/i);
   });
 
   it('createOrUpdateObject overwrites in place with a single PUT', async () => {
@@ -202,68 +78,27 @@ describe('VercelBlobStorageRepository', () => {
     await ContentiaTask.runPromise(
       repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { a: 1 } as never }),
     );
-    putCount = 0;
+    fake.calls.set('put', 0);
     await ContentiaTask.runPromise(
       repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { a: 2 } as never }),
     );
-    expect(putCount).toBe(1);
-    expect([...store.keys()]).toEqual(['notes/x.json']);
-    // Reread to confirm the body was actually replaced.
+    expect(fake.calls.get('put')).toBe(1);
+    expect([...fake.store.keys()]).toEqual(['notes/x.json']);
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/x'));
     expect(fetched.content).toEqual({ a: 2 });
   });
 
-  it('removeAtoms ships a single POST /delete for N keys', async () => {
-    const repo = makeRepo();
-    for (const k of ['a', 'b', 'c']) {
-      await ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: `notes/${k}`, content: { v: k } as never }),
-      );
-    }
-    deleteCount = 0;
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
-    );
-    expect(removed.done).toEqual({ removed: 3, skipped: 0 });
-    expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
-    // The single round-trip — *the* distinctive behaviour of this backend.
-    expect(deleteCount).toBe(1);
-    expect(store.size).toBe(0);
-  });
-
-  it('removeAtoms reports missing keys as skipped', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { v: 'a' } as never }),
-    );
-    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/nope']));
-    expect(removed.done).toEqual({ removed: 1, skipped: 1 });
-    expect(removed.recoverableErrors.length).toBe(1);
-    expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
-  });
-
   it('listAtomSummaries reconstructs subfolder grouping client-side', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { v: 1 } as never }),
-    );
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/b', content: { v: 2 } as never }),
-    );
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/sub/c', content: { v: 3 } as never }),
-    );
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/sub/d', content: { v: 4 } as never }),
-    );
+    await create(repo, 'notes/a', { v: 1 });
+    await create(repo, 'notes/b', { v: 2 });
+    await create(repo, 'notes/sub/c', { v: 3 });
+    await create(repo, 'notes/sub/d', { v: 4 });
 
     const collected = await ContentiaStream.runPromiseCollect(
       repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
     );
-    const types = collected.data.reduce((acc, s) => {
-      acc[s.key] = s.type;
-      return acc;
-    }, {} as Record<string, string>);
+    const types = Object.fromEntries(collected.data.map(s => [s.key, s.type] as const));
     expect(types).toEqual({
       'notes/a': 'object-summary',
       'notes/b': 'object-summary',
@@ -274,50 +109,153 @@ describe('VercelBlobStorageRepository', () => {
   it('createFolder lays down a .keep marker; getFolder finds it', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty-folder' }));
-    expect([...store.keys()]).toContain('empty-folder/.keep');
+    expect([...fake.store.keys()]).toContain('empty-folder/.keep');
     const folder = await ContentiaTask.runPromise(repo.getFolder('empty-folder'));
     expect(folder.type).toBe('folder');
   });
 
   it('getFolder fails for a non-existent folder', async () => {
-    const repo = makeRepo();
-    await expect(ContentiaTask.runPromise(repo.getFolder('nowhere'))).rejects.toThrow(/not found/i);
+    await expect(ContentiaTask.runPromise(makeRepo().getFolder('nowhere'))).rejects.toThrow(NotFoundError);
   });
 
   it('resolveKey ignores subfolder entries under the same prefix', async () => {
     // The key `notes/foo` should NOT match an entry like `notes/foo/bar.json`.
-    // resolveKey does this by checking that the tail after `notes/foo.` has no
-    // further `/`.
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/foo/bar', content: { v: 1 } as never }),
-    );
-    await expect(ContentiaTask.runPromise(repo.getObject('notes/foo'))).rejects.toThrow(/not found/i);
-  });
-
-  it('uploads always disable the random suffix', async () => {
-    let lastPutUrl = '';
-    const sniffingFetch: typeof fetch = async (input, init) => {
-      if ((init?.method ?? 'GET').toUpperCase() === 'PUT') {
-        lastPutUrl = typeof input === 'string' ? input : (input as URL).toString();
-      }
-      return mockFetch(input, init);
-    };
-    const repo = makeRepo(undefined, sniffingFetch);
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/check', content: { v: 1 } as never }),
-    );
-    expect(lastPutUrl).toContain('addRandomSuffix=0');
+    await create(repo, 'notes/foo/bar', { v: 1 });
+    await expect(ContentiaTask.runPromise(repo.getObject('notes/foo'))).rejects.toThrow(NotFoundError);
   });
 
   it('basePath scopes every operation', async () => {
     const repo = makeRepo('tenant-a');
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { v: 1 } as never }),
-    );
-    expect([...store.keys()]).toEqual(['tenant-a/notes/x.json']);
-
+    await create(repo, 'notes/x', { v: 1 });
+    expect([...fake.store.keys()]).toEqual(['tenant-a/notes/x.json']);
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/x'));
     expect(fetched.key).toBe('notes/x');
+  });
+});
+
+describe('VercelBlobStorageRepository uploads', () => {
+  it('sends upload options as the SDK does: pathname in the query, options in x-* headers', async () => {
+    await create(makeRepo(), 'notes/check', { v: 1 });
+    const put = fake.lastPut!;
+    expect(new URL(put.url).pathname).toBe('/');
+    expect(new URL(put.url).searchParams.get('pathname')).toBe('notes/check.json');
+    expect(new URL(put.url).searchParams.has('addRandomSuffix')).toBe(false);
+    expect(put.headers).toMatchObject({
+      'x-add-random-suffix': '0',
+      'x-allow-overwrite': '0',
+      'x-vercel-blob-access': 'public',
+      'x-content-type': 'application/json',
+    });
+    // No suffix was added: the blob sits at the key's own pathname.
+    expect([...fake.store.keys()]).toEqual(['notes/check.json']);
+  });
+
+  it('updates allow the overwrite; creates do not', async () => {
+    const repo = makeRepo();
+    await create(repo, 'notes/x', { v: 1 });
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { v: 2 } as never }));
+    expect(fake.lastPut?.headers['x-allow-overwrite']).toBe('1');
+    expect(updated.content).toEqual({ v: 2 });
+  });
+
+  it('a create that races another create fails with EntryAlreadyExistsError instead of overwriting', async () => {
+    // The blob appears between the probe and the upload; the upload must not replace it.
+    const racing: typeof fetch = async (input, init) => {
+      if ((init?.method ?? 'GET').toUpperCase() === 'PUT') fake.seed('notes/x.json', '{"winner":true}');
+      return fake.fetch(input, init);
+    };
+    await expect(create(makeRepo(undefined, racing), 'notes/x', { v: 1 })).rejects.toThrow(/already exists/i);
+    expect(fake.store.get('notes/x.json')?.body).toBe('{"winner":true}');
+  });
+});
+
+describe('VercelBlobStorageRepository metadata', () => {
+  it('revisionId is the blob ETag, which changes on overwrite while the URL does not', async () => {
+    const repo = makeRepo();
+    const created = await create(repo, 'notes/x', { v: 1 });
+    expect(created.metadata?.revisionId).toBe(fake.store.get('notes/x.json')?.etag);
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { v: 2 } as never }));
+    expect(updated.metadata?.revisionId).toBe(fake.store.get('notes/x.json')?.etag);
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+    expect(updated.updatedAt).toBe(fake.store.get('notes/x.json')?.uploadedAt);
+  });
+});
+
+describe('VercelBlobStorageRepository failed probes', () => {
+  it('reports a failed listing as that error, not as a missing key', async () => {
+    const repo = makeRepo();
+    await create(repo, 'notes/x', { v: 1 });
+    const broken = makeRepo(undefined, failingList(503, { error: { code: 'service_unavailable', message: 'down' } }));
+    await expect(ContentiaTask.runPromise(broken.getObject('notes/x'))).rejects.toThrow(ServiceUnavailableError);
+    await expect(ContentiaTask.runPromise(broken.getAtom('notes/x'))).rejects.toThrow(ServiceUnavailableError);
+    const removed = await ContentiaStream.runPromiseCollect(broken.removeAtoms(['notes/x']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+    expect(fake.store.has('notes/x.json')).toBe(true);
+  });
+
+  it('createObject does not upload when the existence probe fails', async () => {
+    const broken = makeRepo(undefined, failingList(503, { error: { code: 'service_unavailable', message: 'down' } }));
+    await expect(create(broken, 'notes/x', { v: 1 })).rejects.toThrow(ServiceUnavailableError);
+    expect(fake.calls.get('put')).toBeUndefined();
+  });
+
+  it('a store that does not exist is a configuration error, not a missing object', async () => {
+    const broken = makeRepo(undefined, failingList(404, { error: { code: 'store_not_found', message: 'gone' } }));
+    await expect(ContentiaTask.runPromise(broken.getObject('notes/x'))).rejects.toThrow(InternalError);
+  });
+});
+
+describe('VercelBlobStorageRepository removeAtoms', () => {
+  it('ships a single POST /delete for N keys', async () => {
+    const repo = makeRepo();
+    for (const k of ['a', 'b', 'c']) await create(repo, `notes/${k}`, { v: k });
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']));
+    expect(removed.done).toEqual({ removed: 3, skipped: 0 });
+    expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
+    expect(fake.calls.get('delete')).toBe(1);
+    expect(fake.store.size).toBe(0);
+  });
+
+  it('reports missing keys as skipped', async () => {
+    const repo = makeRepo();
+    await create(repo, 'notes/a', { v: 'a' });
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/nope']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 1 });
+    expect(removed.recoverableErrors).toHaveLength(1);
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+  });
+
+  it('removes an empty folder (its `.keep`) and refuses a non-empty one with ForbiddenError', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
+    await create(repo, 'full/a', { v: 1 });
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty', 'full']));
+    expect(removed.data).toEqual(['empty']);
+    expect(removed.done).toEqual({ removed: 1, skipped: 1 });
+    expect(removed.recoverableErrors).toHaveLength(1);
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(fake.store.has('empty/.keep')).toBe(false);
+    expect(fake.store.has('full/a.json')).toBe(true);
+  });
+});
+
+describe('VercelBlobStorageRepository listings', () => {
+  it('pages through more than 1000 blobs in a folder', async () => {
+    for (let i = 0; i <= 1000; i++) fake.seed(`notes/${String(i).padStart(4, '0')}.json`, '{}');
+    const collected = await ContentiaStream.runPromiseCollect(
+      makeRepo().listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
+    );
+    expect(collected.done.total).toBe(1001);
+  });
+
+  it('finds a key whose blob sorts after 1000 dotted siblings', async () => {
+    // Every `notes/a.<n>x/…` pathname sorts before `notes/a.json`.
+    for (let i = 0; i < 1001; i++) fake.seed(`notes/a.${String(i).padStart(4, '0')}x/inner.json`, '{}');
+    fake.seed('notes/a.json', '{"mine":true}');
+    const fetched = await ContentiaTask.runPromise(makeRepo().getObject('notes/a'));
+    expect(fetched.content).toEqual({ mine: true });
   });
 });

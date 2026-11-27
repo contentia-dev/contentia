@@ -84,6 +84,8 @@ repository never edits an existing content type's fields, so manage richer schem
 | `createOrUpdateObject`               | creates the content type first if it is missing                    |
 | `removeAtoms(['blog/x'])`            | deletes entry `x`, sending the version it just read                |
 | `removeAtoms(['blog'])`              | refused with a recoverable `ForbiddenError`                        |
+| `removeAtoms([''])`                  | refused with a recoverable `ForbiddenError`                        |
+| `removeAtoms(['blog/a/b'])`          | refused with a recoverable `BadRequestError`                       |
 
 Deleting content types is left to the Contentful web app or the CMA.
 

@@ -11,6 +11,7 @@ import {
   ForbiddenError,
   InternalError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -43,7 +44,6 @@ import {
   type AtprotoDataSource,
   type AtprotoRecord,
   pathToRkey,
-  rkeyToPath,
 } from './atproto-datasource.js';
 
 export interface AtprotoStorageRepositoryOptions {
@@ -98,6 +98,22 @@ interface StoredAtomValue extends Record<string, unknown> {
   updatedAt: string;
 }
 
+type StoredRecord = AtprotoRecord<StoredAtomValue>;
+
+/** Every Contentia record in both collections, read in one pass for a listing. */
+interface RepoSnapshot {
+  readonly files: readonly StoredRecord[];
+  readonly folders: readonly StoredRecord[];
+}
+
+/** Records written by other tools may not carry the fields this repository relies on. */
+const isStoredAtom = (record: AtprotoRecord<Record<string, unknown>>): record is StoredRecord =>
+  typeof record.value['path'] === 'string'
+  && typeof record.value['parent'] === 'string'
+  && typeof record.value['name'] === 'string';
+
+const isUnder = (path: string, folderKey: string): boolean => folderKey === '' || path.startsWith(`${folderKey}/`);
+
 /**
  * A {@link StorageRepository} backed by an AT Protocol repo on a PDS
  * (Personal Data Server). Records live in two custom collections:
@@ -121,6 +137,10 @@ interface StoredAtomValue extends Record<string, unknown> {
  *    ships as one `applyWrites` call with N
  *    `com.atproto.repo.applyWrites#delete` actions. Atomic at the repo
  *    level — partial failures roll back.
+ *
+ * `listRecords` has no key-range filter, so a listing reads both collections
+ * in full (following `cursor` to the last page) and builds the folder tree
+ * from each record's `path`.
  */
 export class AtprotoStorageRepository extends StorageRepository {
   private readonly dataSource: AtprotoDataSource;
@@ -202,21 +222,86 @@ export class AtprotoStorageRepository extends StorageRepository {
    * Resolve an extension-free key to its `(record, extension)` pair by
    * trying each known serializer extension in parallel. Each is a single
    * `getRecord` round-trip; we resolve in parallel so wall-clock latency
-   * is one round-trip's worth.
+   * is one round-trip's worth. Any failure other than "record not found"
+   * is returned, never read as a miss.
    */
   private async resolveFile(
     key: string,
-  ): Promise<{ record: AtprotoRecord<StoredAtomValue>, extension: string } | null> {
-    const base = this.stripExtension(stripSlashes(key));
-    const rkeyBase = pathToRkey(base);
+  ): Promise<ContentiaResult<{ record: StoredRecord, extension: string } | null>> {
+    const rkeyBase = pathToRkey(this.stripExtension(stripSlashes(key)));
     const probes = await Promise.all(
-      this.availableExtensions.map(async ext => {
-        const rkey = `${rkeyBase}.${ext}`;
-        const r = await this.dataSource.getRecord<StoredAtomValue>(this.fileCollection, rkey);
-        return Result.isSuccess(r) && r.success !== null ? { record: r.success, extension: ext } : null;
-      }),
+      this.availableExtensions.map(async extension => ({
+        extension,
+        result: await this.dataSource.getRecord<StoredAtomValue>(this.fileCollection, `${rkeyBase}.${extension}`),
+      })),
     );
-    return probes.find(p => p !== null) ?? null;
+    for (const { result } of probes) {
+      if (Result.isFailure(result)) return Result.fail(result.failure);
+    }
+    for (const { extension, result } of probes) {
+      if (Result.isSuccess(result) && result.success !== null) {
+        return Result.succeed({ record: result.success, extension });
+      }
+    }
+    return Result.succeed(null);
+  }
+
+  /** Both collections in full. Records without the Contentia fields are skipped. */
+  private loadSnapshot(): Effect.Effect<RepoSnapshot, ContentiaError> {
+    return Effect.all(
+      [
+        liftResult(this.dataSource.listAllRecords(this.fileCollection)),
+        liftResult(this.dataSource.listAllRecords(this.folderCollection)),
+      ],
+      { concurrency: 2 },
+    ).pipe(Effect.map(([files, folders]) => ({
+      files: files.filter(isStoredAtom),
+      folders: folders.filter(isStoredAtom),
+    })));
+  }
+
+  private hasDescendants(snapshot: RepoSnapshot, folderKey: string): boolean {
+    return [...snapshot.files, ...snapshot.folders].some(r => isUnder(r.value.path, folderKey));
+  }
+
+  /** The extension a file record was written with: the `extension` field, else the rkey tail. */
+  private extensionOf(record: StoredRecord): string | undefined {
+    const candidates = [record.value.extension, record.uri.slice(record.uri.lastIndexOf('.') + 1)];
+    return candidates.find((ext): ext is string => typeof ext === 'string' && this.availableExtensions.includes(ext));
+  }
+
+  private toStorageObject(
+    key: string,
+    record: StoredRecord,
+    extension: string,
+  ): Effect.Effect<StorageObject, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const v = record.value;
+      const content = yield* Effect.promise(() => this.deserialize(extension, v.content ?? ''));
+      return {
+        type: 'object',
+        key,
+        createdAt: v.createdAt ?? new Date(0).toISOString(),
+        updatedAt: v.updatedAt ?? new Date(0).toISOString(),
+        content,
+        // CID — a content hash of the record, not a counter or ETag.
+        metadata: { extension, revisionId: record.cid },
+      } satisfies StorageObject;
+    });
+  }
+
+  private toFolder(key: string, record: StoredRecord | undefined): Folder {
+    if (!record) {
+      // A folder with no record of its own exists because something lives under it.
+      const now = new Date().toISOString();
+      return { type: 'folder', key, createdAt: now, updatedAt: now };
+    }
+    return {
+      type: 'folder',
+      key,
+      createdAt: record.value.createdAt ?? new Date(0).toISOString(),
+      updatedAt: record.value.updatedAt ?? new Date(0).toISOString(),
+    };
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -224,21 +309,11 @@ export class AtprotoStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const resolved = yield* Effect.promise(() => this.resolveFile(key));
+        const resolved = yield* liftResult(this.resolveFile(key));
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`AT Protocol record not found: ${key}`));
         }
-        const v = resolved.record.value;
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, v.content ?? ''));
-        return {
-          type: 'object',
-          key: stripSlashes(key),
-          createdAt: v.createdAt ?? new Date(0).toISOString(),
-          updatedAt: v.updatedAt ?? new Date(0).toISOString(),
-          content,
-          // CID — a content hash of the record, not a counter or ETag.
-          metadata: { extension: resolved.extension, revisionId: resolved.record.cid },
-        } satisfies StorageObject;
+        return yield* this.toStorageObject(stripSlashes(key), resolved.record, resolved.extension);
       })
     );
   }
@@ -250,39 +325,18 @@ export class AtprotoStorageRepository extends StorageRepository {
         if (k === '') {
           // Root: any record in either collection means root exists.
           const probe = yield* liftResult(this.dataSource.listRecords(this.fileCollection, { limit: 1 }));
-          if (probe.records.length > 0) {
-            const now = new Date().toISOString();
-            return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
-          }
+          if (probe.records.length > 0) return this.toFolder('', undefined);
           const folderProbe = yield* liftResult(this.dataSource.listRecords(this.folderCollection, { limit: 1 }));
-          if (folderProbe.records.length > 0) {
-            const now = new Date().toISOString();
-            return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
-          }
+          if (folderProbe.records.length > 0) return this.toFolder('', undefined);
           return yield* Effect.fail(new NotFoundError('AT Protocol root folder is empty'));
         }
-        const rkey = pathToRkey(k);
         const explicit = yield* liftResult(
-          this.dataSource.getRecord<StoredAtomValue>(this.folderCollection, rkey),
+          this.dataSource.getRecord<StoredAtomValue>(this.folderCollection, pathToRkey(k)),
         );
-        if (explicit) {
-          return {
-            type: 'folder',
-            key: k,
-            createdAt: explicit.value.createdAt ?? new Date(0).toISOString(),
-            updatedAt: explicit.value.updatedAt ?? new Date(0).toISOString(),
-          } satisfies Folder;
-        }
-        // Implicit folder — any descendant under `rkey:` prefix?
-        const childProbe = yield* liftResult(this.dataSource.listRecords(this.fileCollection, {
-          rkeyStart: `${rkey}:`,
-          rkeyEnd: `${rkey};`, // `;` is the next ASCII char after `:`
-          limit: 1,
-        }));
-        if (childProbe.records.length > 0) {
-          const now = new Date().toISOString();
-          return { type: 'folder', key: k, createdAt: now, updatedAt: now } satisfies Folder;
-        }
+        if (explicit) return this.toFolder(k, explicit);
+        // Implicit folder: anything stored under `k/`.
+        const snapshot = yield* this.loadSnapshot();
+        if (this.hasDescendants(snapshot, k)) return this.toFolder(k, undefined);
         return yield* Effect.fail(new NotFoundError(`AT Protocol folder not found: ${k}`));
       })
     );
@@ -291,11 +345,9 @@ export class AtprotoStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.resolveFile(key));
-        if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        const file = yield* liftResult(this.resolveFile(key));
+        if (file) return yield* this.toStorageObject(stripSlashes(key), file.record, file.extension);
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -306,7 +358,7 @@ export class AtprotoStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* liftResult(this.resolveFile(create.key));
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -330,7 +382,15 @@ export class AtprotoStorageRepository extends StorageRepository {
           createdAt: now,
           updatedAt: now,
         };
-        yield* liftResult(this.dataSource.createRecord(this.fileCollection, rkey, value));
+        // `swapRecord: null` makes the put create-only: if another writer took
+        // the rkey since the probe, the PDS rejects it with InvalidSwap.
+        yield* liftResult(this.dataSource.putRecord(this.fileCollection, rkey, value, { swapRecord: null })).pipe(
+          Effect.mapError(error =>
+            error instanceof VersionMismatchError
+              ? new EntryAlreadyExistsError(`An object with key "${create.key}" already exists`)
+              : error
+          ),
+        );
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -339,9 +399,15 @@ export class AtprotoStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(update.key));
+        const existing = yield* liftResult(this.resolveFile(update.key));
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`AT Protocol record not found: ${update.key}`));
+        }
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && expected !== existing.record.cid) {
+          return yield* Effect.fail(
+            new VersionMismatchError(`AT Protocol record ${update.key} is at ${existing.record.cid}, not ${expected}`),
+          );
         }
         if (update.content) {
           const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
@@ -352,8 +418,9 @@ export class AtprotoStorageRepository extends StorageRepository {
             content: serialized,
             updatedAt: new Date().toISOString(),
           };
-          // Use swapRecord with the prior CID for CAS — if a concurrent
-          // writer beat us, the PDS rejects the put with InvalidSwap.
+          // swapRecord makes the put a compare-and-swap on the CID we read: a
+          // concurrent writer makes the PDS reject it with InvalidSwap, which
+          // the data source maps to VersionMismatchError.
           yield* liftResult(this.dataSource.putRecord(
             this.fileCollection,
             rkey,
@@ -369,7 +436,7 @@ export class AtprotoStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* liftResult(this.resolveFile(create.key));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
           ? yield* Effect.promise(() => this.serialize(extension, create.content!))
@@ -441,43 +508,28 @@ export class AtprotoStorageRepository extends StorageRepository {
         type ForbiddenFolder = { kind: 'forbidden', key: string };
         type Resolution = ResolvedFile | ResolvedFolder | MissingKey | ForbiddenFolder;
 
-        const resolved = yield* Effect.promise(async (): Promise<Resolution[]> => {
-          const out: Resolution[] = [];
-          for (const k of cleanKeys) {
-            const fileResult = await this.resolveFile(k);
-            if (fileResult) {
-              const rkey = `${pathToRkey(stripSlashes(this.stripExtension(k)))}.${fileResult.extension}`;
-              out.push({ kind: 'file', key: k, rkey });
-              continue;
-            }
-            // File miss — probe folder collection.
-            const folderRkey = pathToRkey(stripSlashes(k));
-            const folderResult = await this.dataSource.getRecord<StoredAtomValue>(
-              this.folderCollection,
-              folderRkey,
-            );
-            if (!Result.isSuccess(folderResult) || folderResult.success === null) {
-              // Neither collection has this key.
-              out.push({ kind: 'missing', key: k });
-              continue;
-            }
-            // Folder exists — check whether it has children before deleting.
-            const childProbeResult = await this.dataSource.listRecords<StoredAtomValue>(this.fileCollection, {
-              rkeyStart: `${folderRkey}:`,
-              rkeyEnd: `${folderRkey};`,
-              limit: 1,
-            });
-            const childPage = Result.isSuccess(childProbeResult)
-              ? (childProbeResult.success as { records: AtprotoRecord<StoredAtomValue>[] })
-              : null;
-            if (childPage && childPage.records.length > 0) {
-              out.push({ kind: 'forbidden', key: k });
-              continue;
-            }
-            out.push({ kind: 'folder', key: k, rkey: folderRkey });
+        // Read lazily, and only once, the first time a key turns out not to be a file.
+        let snapshot: RepoSnapshot | undefined;
+        const resolved: Resolution[] = [];
+        for (const k of cleanKeys) {
+          const fileResult = yield* liftResult(this.resolveFile(k));
+          if (fileResult) {
+            const rkey = `${pathToRkey(stripSlashes(this.stripExtension(k)))}.${fileResult.extension}`;
+            resolved.push({ kind: 'file', key: k, rkey });
+            continue;
           }
-          return out;
-        });
+          const folderRkey = pathToRkey(k);
+          const folderRecord = yield* liftResult(this.dataSource.getRecord(this.folderCollection, folderRkey));
+          snapshot ??= yield* this.loadSnapshot();
+          // Files and sub-folders both count: a folder with either is not empty.
+          if (this.hasDescendants(snapshot, k)) {
+            resolved.push({ kind: 'forbidden', key: k });
+          } else if (folderRecord) {
+            resolved.push({ kind: 'folder', key: k, rkey: folderRkey });
+          } else {
+            resolved.push({ kind: 'missing', key: k });
+          }
+        }
 
         const foundFiles = resolved.filter((r): r is ResolvedFile => r.kind === 'file');
         const foundFolders = resolved.filter((r): r is ResolvedFolder => r.kind === 'folder');
@@ -528,7 +580,8 @@ export class AtprotoStorageRepository extends StorageRepository {
   ): ContentiaStream.ContentiaStream<AtomSummary, ListAtomsDone> {
     return ContentiaStream.make<AtomSummary, ListAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const { summaries, aggregateTotal } = yield* this.collectFilteredSummaries(folderKey, options);
+        const snapshot = yield* this.loadSnapshot();
+        const { summaries, aggregateTotal } = yield* this.collectFilteredSummaries(snapshot, folderKey, options);
         if (summaries.length > 0) yield* emit.dataMany(summaries);
         return { total: aggregateTotal };
       })
@@ -538,94 +591,72 @@ export class AtprotoStorageRepository extends StorageRepository {
   listAtoms(folderKey: string, options: ListAtomsOptions): ContentiaStream.ContentiaStream<Atom, ListAtomsDone> {
     return ContentiaStream.make<Atom, ListAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const { summaries, aggregateTotal } = yield* this.collectFilteredSummaries(folderKey, options);
+        const snapshot = yield* this.loadSnapshot();
+        const { summaries, aggregateTotal } = yield* this.collectFilteredSummaries(snapshot, folderKey, options);
+        // The snapshot already holds every record's value, so atoms are built
+        // from it rather than read again one by one.
+        const filesByPath = new Map(snapshot.files.map(r => [r.value.path, r] as const));
+        const foldersByPath = new Map(snapshot.folders.map(r => [r.value.path, r] as const));
         for (const summary of summaries) {
-          if (summary.type === 'object-summary') {
-            const result = yield* Effect.result(ContentiaTask.runValueForwarding(this.getObject(summary.key), emit));
-            if (Result.isFailure(result)) yield* emit.recoverableError(result.failure);
-            else yield* emit.data(result.success);
-          } else {
-            const result = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(summary.key), emit));
-            if (Result.isFailure(result)) yield* emit.recoverableError(result.failure);
-            else yield* emit.data(result.success);
+          if (summary.type === 'folder-summary') {
+            yield* emit.data(this.toFolder(summary.key, foldersByPath.get(summary.key)));
+            continue;
           }
+          const record = filesByPath.get(summary.key);
+          const extension = record ? this.extensionOf(record) : undefined;
+          if (!record || !extension) {
+            yield* emit.recoverableError(new NotFoundError(`AT Protocol record not readable: ${summary.key}`));
+            continue;
+          }
+          yield* emit.data(yield* this.toStorageObject(summary.key, record, extension));
         }
         return { total: aggregateTotal };
       })
     );
   }
 
-  /**
-   * Two rkey-range scans (one file collection, one folder collection)
-   * bounded by `[<rkey>:, <rkey>;)`. The repository reconstructs the
-   * immediate-children view from each record's `parent` field.
-   */
   private collectFilteredSummaries(
+    snapshot: RepoSnapshot,
     folderKey: string,
     options: ListAtomsOptions,
   ): Effect.Effect<{ summaries: ReadonlyArray<AtomSummary>, aggregateTotal: number }, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
-      const all = yield* collectAtomSummariesWithDepth(folderKey, key => this.listFolderLevel(key), options.depth);
+      const all = yield* collectAtomSummariesWithDepth(
+        stripSlashes(folderKey),
+        key => Effect.succeed(this.listFolderLevel(snapshot, key)),
+        options.depth,
+      );
       const sorted = [...all].sort((a, b) => naturalCompare(a.key, b.key));
       const aggregateTotal = sorted.length;
       return { summaries: applyPagination(sorted, options.pagination), aggregateTotal };
     });
   }
 
-  private listFolderLevel(
-    folderKey: string,
-  ): Effect.Effect<AtomSummary[], ContentiaError> {
-    return Effect.gen({ self: this }, function*() {
-      const k = stripSlashes(folderKey);
-      const rkeyBase = k === '' ? '' : pathToRkey(k);
+  /**
+   * The direct children of `folderKey` in the snapshot. A deeper record makes
+   * the folder on its path show up even when that folder has no record.
+   */
+  private listFolderLevel(snapshot: RepoSnapshot, folderKey: string): AtomSummary[] {
+    const k = stripSlashes(folderKey);
+    const files = new Set<string>();
+    const folders = new Set<string>();
+    const visit = (record: StoredRecord, isFile: boolean): void => {
+      const path = record.value.path;
+      if (path === k || !isUnder(path, k)) return;
+      const rest = k === '' ? path : path.slice(k.length + 1);
+      const slash = rest.indexOf('/');
+      if (slash !== -1) folders.add(rest.slice(0, slash));
+      else if (isFile) files.add(rest);
+      else folders.add(rest);
+    };
+    for (const r of snapshot.files) visit(r, true);
+    for (const r of snapshot.folders) visit(r, false);
 
-      // For root, list everything; for subfolders, range-scan `[<rkey>:, <rkey>;)`.
-      const rangeOptions = rkeyBase === ''
-        ? { limit: 100 }
-        : { rkeyStart: `${rkeyBase}:`, rkeyEnd: `${rkeyBase};`, limit: 100 };
-
-      const [filePage, folderPage] = yield* Effect.all(
-        [
-          liftResult(this.dataSource.listRecords<StoredAtomValue>(this.fileCollection, rangeOptions)),
-          liftResult(this.dataSource.listRecords<StoredAtomValue>(this.folderCollection, rangeOptions)),
-        ],
-        { concurrency: 2 },
-      );
-
-      const seenFiles = new Set<string>();
-      const seenFolders = new Set<string>();
-
-      for (const r of filePage.records) {
-        if (r.value.parent !== k) continue; // skip deeper descendants
-        seenFiles.add(r.value.name);
-      }
-      for (const r of folderPage.records) {
-        if (r.value.parent !== k) continue;
-        seenFolders.add(r.value.name);
-      }
-      // Implicit folders: any deeper file under `<rkey>:` whose direct parent isn't `k`?
-      for (const r of filePage.records) {
-        if (r.value.parent === k) continue;
-        const parts = r.value.parent === '' ? [] : r.value.parent.split('/');
-        const myParts = k === '' ? [] : k.split('/');
-        if (parts.length > myParts.length && parts.slice(0, myParts.length).join('/') === k) {
-          seenFolders.add(parts[myParts.length]!);
-        }
-      }
-
-      const callerPrefix = k === '' ? '' : `${k}/`;
-      const files: AtomSummary[] = [...seenFiles].map(name => ({
-        type: 'object-summary',
-        key: callerPrefix + name,
-      }));
-      const folders: AtomSummary[] = [...seenFolders].map(name => ({
-        type: 'folder-summary',
-        key: callerPrefix + name,
-      }));
-
-      return [...files, ...folders]
-        .filter(s => !this.isIgnored(s.key));
-    });
+    const callerPrefix = k === '' ? '' : `${k}/`;
+    return [
+      ...[...files].map((name): AtomSummary => ({ type: 'object-summary', key: callerPrefix + name })),
+      ...[...folders].map((name): AtomSummary => ({ type: 'folder-summary', key: callerPrefix + name })),
+    ].filter(s => !this.isIgnored(s.key));
   }
 
   getCapabilities(): ContentiaTask.ContentiaTask<Capabilities> {
@@ -639,14 +670,11 @@ export class AtprotoStorageRepository extends StorageRepository {
       },
       pagination: {
         supported: true,
-        description: 'In-memory slicing over PDS listRecords pages; native cursor pagination not yet pushed down.',
+        description:
+          'In-memory slicing over every record of both collections, read with listRecords to the last cursor.',
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
     });
   }
 }
-
-// Reference rkeyToPath so unused-symbol lints don't trip — this is exported
-// for app code that needs to inspect AT Protocol records directly.
-void rkeyToPath;

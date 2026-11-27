@@ -39,23 +39,29 @@ Folder listings filter on `_parent`, so declare it for filtering in the index se
 | `determineExtension`   | no       | `defaultDetermineExtension`               | Overrides how the extension of a new object is chosen.                                           |
 | `apiUrl`               | no       | `https://<applicationId>-dsn.algolia.net` | API base URL.                                                                                    |
 | `fetch`                | no       | `globalThis.fetch`                        | Custom `fetch`, for tests and non-standard runtimes.                                             |
+| `taskTimeoutMs`        | no       | `30000`                                   | How long a write waits for its Algolia task to publish.                                          |
+| `taskPollIntervalMs`   | no       | `200`                                     | Delay between task status polls.                                                                 |
 
-The API key decides what the repository can do. A search-only key is enough for reads; writes need
-an admin or write-scoped key.
+The API key decides what the repository can do. Reads need the `search` ACL and listings the
+`browse` ACL, which a default search-only key doesn't have. Writes need `addObject` and
+`deleteObject`; checking a write's task status needs `addObject` too.
 
 ## Record layout
 
 Every record carries these reserved, underscore-prefixed attributes (exported as `TYPE_ATTR`,
-`PARENT_ATTR`, `EXTENSION_ATTR` and `CONTENT_ATTR`):
+`PARENT_ATTR`, `EXTENSION_ATTR`, `CONTENT_ATTR` and `REVISION_ATTR`):
 
 ```
 objectID   "<path>.<ext>" for files, "<path>" for folder markers
 _type      "file" | "folder"
-_parent    parent folder path (empty string for root)
+_parent    parent folder path, "/" for the root (exported as ROOT_PARENT)
 _extension on-server file extension                              (files only)
 _content   the serialized object content (string)                (files only)
+_revision  random token, new on every write                      (files only)
 _createdAt / _updatedAt   ISO timestamps
 ```
+
+The root is `"/"` rather than an empty string because Algolia can't filter on an empty value.
 
 ## How operations map
 
@@ -66,8 +72,9 @@ _createdAt / _updatedAt   ISO timestamps
 | `createObject` / `createOrUpdateObject` | `PUT /1/indexes/X/<objectID>`. Algolia writes are upserts, so `createObject` checks for an existing key first. |
 | `removeAtoms` (file)                    | `DELETE /1/indexes/X/<objectID>`                                                                               |
 | `removeAtoms` (folder)                  | refused with a recoverable `ForbiddenError` if non-empty, else `DELETE`                                        |
-| `listAtomSummaries('notes')`            | `POST /1/indexes/X/query` with `filters=_parent:"notes"`, paged 1000 hits at a time                            |
+| `listAtomSummaries('notes')`            | `POST /1/indexes/X/browse` with `filters: '_parent:"notes"'`, following `cursor` to the last page              |
 | `createFolder`                          | one `PUT` for each folder marker in the chain that is missing                                                  |
+| every `PUT` and `DELETE`                | then `GET /1/indexes/X/task/<taskID>` until it reports `published`                                             |
 
 Because every record has a `_parent` attribute, listing a folder is a single filtered query that
 returns its direct files and subfolders together. Writing an object also writes folder markers for
@@ -77,23 +84,17 @@ any missing ancestors.
 
 - **Content is a string.** `_content` holds whatever the registered serializer emits. Content fields
   are not spread onto the record, so search sees them only as part of that string.
-- **Eventual consistency.** Algolia applies writes asynchronously, so the index may not reflect a
-  write immediately. `AlgoliaDataSource.putRecord` returns a `taskID`, and `waitTask(taskID)` (on
-  the data source and the repository) polls `GET /1/indexes/<index>/task/<taskID>` until Algolia
-  reports `published`. The repository never waits on its own, and its write methods don't return the
-  `taskID`, so read-after-write code that needs the wait has to write through the data source:
-  ```ts
-  import * as Result from 'effect/Result';
-  const put = await dataSource.putRecord(record);
-  if (Result.isSuccess(put)) {
-    await dataSource.waitTask(put.success.taskID);
-    // subsequent reads now see the write
-  }
-  ```
+- **Writes wait for indexing.** Algolia applies writes asynchronously and answers with a `taskID`.
+  Each write polls `GET /1/indexes/<index>/task/<taskID>` until Algolia reports `published`, so a
+  read that follows sees it. A task that hasn't published after `taskTimeoutMs` fails the call with
+  `ServiceUnavailableError`; the write may still publish later.
+- **Complete listings.** Search stops at `paginationLimitedTo` hits (1000 by default), so listings
+  use the browse endpoint, which has no such cap, and follow its cursor to the last page. Facet
+  filters match case-insensitively, so the hits are narrowed to an exact `_parent` match.
 - **Record size.** Algolia caps record size by plan (10 KB by default). Keep large bodies in an
   object store such as [`contentia/storage/s3`](../storage-s3) and use Algolia as a searchable
   mirror.
-- **`revisionId`** is the record's `objectID`, not a version token.
+- **`revisionId`** is the record's `_revision`, a random token written with every write.
 - **Missing folders.** Listing a folder with no marker record returns `total: 0` with a recoverable
   `NotFoundError`.
 - **Capabilities.** Pagination is in-memory offset/page slicing after a natural-order sort. Cursor
@@ -104,7 +105,7 @@ any missing ancestors.
 | HTTP                 | Contentia error                                       |
 | -------------------- | ----------------------------------------------------- |
 | 401                  | `AuthenticationError`                                 |
-| 403                  | `ForbiddenError`                                      |
+| 403                  | `ForbiddenError`, including an invalid API key        |
 | 404                  | `NotFoundError`                                       |
 | 429                  | `TooManyRequestsError`                                |
 | 5xx, network failure | `ServiceUnavailableError`                             |

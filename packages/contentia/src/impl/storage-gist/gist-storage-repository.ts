@@ -8,9 +8,13 @@ import {
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  FileTooLargeError,
   ForbiddenError,
+  InternalError,
   InvalidData,
   NotFoundError,
+  NotImplementedError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -45,6 +49,7 @@ import {
   GistDataSource,
   type GistDataSourceOptions,
   type GistFile,
+  type GistResponse,
 } from './gist-datasource.js';
 
 export interface GistStorageRepositoryOptions extends GistDataSourceOptions {
@@ -57,6 +62,15 @@ const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, C
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
 
 const trimSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
+
+/** GitHub documents that a file over 10 MB can only be read by cloning the gist. */
+const MAX_RAW_FILE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Content of a folder's `.keep` file. GitHub treats a blank gist file as
+ * missing, so the placeholder can't be empty.
+ */
+const KEEP_FILE_CONTENT = 'Contentia folder placeholder\n';
 
 /**
  * A {@link StorageRepository} backed by a single GitHub Gist. Each Contentia
@@ -77,17 +91,19 @@ const trimSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
  * Other constraints:
  *
  * - **One gist per repository instance.** Add multiple gists by
- *   instantiating multiple repositories; gists are bounded by GitHub at
- *   ~300 files / ~1MB per gist, so this is the right unit of separation.
+ *   instantiating multiple repositories; the API lists at most 300 files
+ *   per gist, so this is the right unit of separation.
  * - **No real folders.** Folders are simulated via `.keep` placeholders
  *   under encoded prefixes, matching the storage-s3 / storage-r2 pattern.
- * - **No OCC.** Gist's PATCH endpoint accepts no `If-Match` or version
- *   parameter; updates are last-writer-wins.
+ * - **Revision check before write.** Gist's PATCH endpoint accepts no
+ *   `If-Match` or version parameter, so `updateObject` compares the caller's
+ *   `revisionId` with the gist's latest revision just before the PATCH.
  *
  * Runtime-agnostic — only depends on `fetch`.
  */
 export class GistStorageRepository extends StorageRepository {
   private readonly dataSource: GistDataSource;
+  private readonly gistId: string;
   private readonly serializerRegistry: StorageSerializerRegistry;
   private readonly defaultFileExtension: string;
   private readonly availableExtensions: readonly string[];
@@ -96,6 +112,7 @@ export class GistStorageRepository extends StorageRepository {
   constructor(options: GistStorageRepositoryOptions) {
     super();
     this.dataSource = new GistDataSource(options);
+    this.gistId = options.gistId;
     this.serializerRegistry = options.serializerRegistry;
     this.defaultFileExtension = options.defaultFileExtension.startsWith('.')
       ? options.defaultFileExtension.slice(1)
@@ -173,14 +190,52 @@ export class GistStorageRepository extends StorageRepository {
   }
 
   /**
-   * Fetch the file's actual content. GitHub may truncate large files in the
-   * gist listing — for those the data source fetches the `raw_url` separately.
+   * Fetch the file's actual content. GitHub returns at most 1 MB of each file
+   * in the gist response and flags the rest as `truncated`; for those the
+   * data source fetches the `raw_url`. Files over 10 MB can only be read by
+   * cloning the gist, which this repository doesn't do.
    */
   private async resolveContent(file: GistFile): Promise<ContentiaResult<string>> {
-    if (file.truncated && file.raw_url) {
-      return await this.dataSource.fetchRaw(file.raw_url);
+    if (!file.truncated) return Result.succeed(file.content ?? '');
+    if (file.size !== undefined && file.size > MAX_RAW_FILE_BYTES) {
+      return Result.fail(
+        new FileTooLargeError(
+          `Gist file "${file.filename}" is ${file.size} bytes; files over 10 MB can only be read by cloning the gist`,
+        ),
+      );
     }
-    return Result.succeed(file.content ?? '');
+    if (!file.raw_url) {
+      return Result.fail(
+        new InternalError(`GitHub truncated gist file "${file.filename}" and returned no raw_url for the rest`),
+      );
+    }
+    return await this.dataSource.fetchRaw(file.raw_url);
+  }
+
+  /**
+   * The error for a lookup that missed in a gist whose file list GitHub
+   * truncated (more than 300 files): the key may be among the files it left
+   * out, so the miss doesn't mean the key is absent.
+   */
+  private incompleteFileList(key: string): NotImplementedError {
+    return new NotImplementedError(
+      `Gist ${this.gistId} has more than 300 files and GitHub lists only the first 300, so "${key}" can't be resolved`,
+    );
+  }
+
+  /** Refuse content GitHub would treat as a missing file (empty or whitespace only). */
+  private rejectBlank(key: string, serialized: string): ContentiaResult<string> {
+    if (serialized.trim() === '') {
+      return Result.fail(
+        new BadRequestError(`GitHub Gist can't store an empty file; "${key}" serializes to blank content`),
+      );
+    }
+    return Result.succeed(serialized);
+  }
+
+  /** Lookup helper: a miss in a truncated file list fails instead of reporting not found. */
+  private missFor(gist: GistResponse, key: string, notFound: string): ContentiaError {
+    return gist.truncated ? this.incompleteFileList(key) : new NotFoundError(notFound);
   }
 
   // -----------------------------------------------------------------------
@@ -193,7 +248,7 @@ export class GistStorageRepository extends StorageRepository {
         const validated = yield* Effect.fromResult(this.validateKey(key));
         const gist = yield* liftResult(this.dataSource.getGist());
         const hit = this.findFileFor(validated, gist.files);
-        if (!hit) return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
+        if (!hit) return yield* Effect.fail(this.missFor(gist, key, `No object found at key "${key}"`));
         const raw = yield* liftResult(this.resolveContent(hit.file));
         const content = yield* Effect.promise(() => this.deserialize(hit.extension, raw));
         return {
@@ -219,7 +274,7 @@ export class GistStorageRepository extends StorageRepository {
         const encodedPrefix = encodeGistFilename(validated) + '__';
         // A folder "exists" if there's at least one file under its encoded prefix.
         const hasAny = Object.keys(gist.files).some(name => name.startsWith(encodedPrefix));
-        if (!hasAny) return yield* Effect.fail(new NotFoundError(`No folder found at key "${key}"`));
+        if (!hasAny) return yield* Effect.fail(this.missFor(gist, key, `No folder found at key "${key}"`));
         return {
           type: 'folder',
           key: validated,
@@ -274,8 +329,12 @@ export class GistStorageRepository extends StorageRepository {
             ),
           );
         }
+        // A truncated file list can't prove the key is free.
+        if (gist.truncated) return yield* Effect.fail(this.incompleteFileList(create.key));
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* Effect.fromResult(
+          this.rejectBlank(create.key, yield* Effect.promise(() => this.serialize(extension, create.content))),
+        );
         const filename = `${encodeGistFilename(validated)}.${extension}`;
         yield* liftResult(this.dataSource.commit({ [filename]: { content: serialized } }));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
@@ -290,10 +349,29 @@ export class GistStorageRepository extends StorageRepository {
         const gist = yield* liftResult(this.dataSource.getGist());
         const existing = this.findFileFor(validated, gist.files);
         if (!existing) {
-          return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
+          return yield* Effect.fail(this.missFor(gist, update.key, `No object found at key "${update.key}"`));
+        }
+        // The PATCH endpoint takes no precondition, so check the caller's
+        // revision against the one just read. The revision is gist-wide: a
+        // change to any file in the gist makes it stale.
+        const expected = update.metadata?.revisionId;
+        const current = gist.history?.[0]?.version;
+        if (expected !== undefined && expected !== current) {
+          return yield* Effect.fail(
+            new VersionMismatchError(
+              `Gist ${this.gistId} is at revision ${
+                current ?? '<unknown>'
+              }, not ${expected}; "${update.key}" was not updated`,
+            ),
+          );
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
+          const serialized = yield* Effect.fromResult(
+            this.rejectBlank(
+              update.key,
+              yield* Effect.promise(() => this.serialize(existing.extension, update.content!)),
+            ),
+          );
           const filename = `${encodeGistFilename(validated)}.${existing.extension}`;
           yield* liftResult(this.dataSource.commit({ [filename]: { content: serialized } }));
         }
@@ -328,7 +406,7 @@ export class GistStorageRepository extends StorageRepository {
         }
         // Drop a `.keep` placeholder so the folder is visible in listings.
         const keepFilename = encodeGistFilename(pathCombine(validated, '.keep'));
-        yield* liftResult(this.dataSource.commit({ [keepFilename]: { content: '' } }));
+        yield* liftResult(this.dataSource.commit({ [keepFilename]: { content: KEEP_FILE_CONTENT } }));
         return { type: 'folder', key: validated } satisfies Folder;
       })
     );
@@ -374,6 +452,12 @@ export class GistStorageRepository extends StorageRepository {
             queuedKeys.push(validated.success);
             continue;
           }
+          // A truncated file list can neither prove the key absent nor a folder empty.
+          if (gist.truncated) {
+            yield* emit.recoverableError(this.incompleteFileList(key));
+            skipped += 1;
+            continue;
+          }
           // Folder delete? Refuse non-empty.
           const encodedPrefix = encodeGistFilename(validated.success) + '__';
           const childKeys = Object.keys(gist.files).filter(n => n.startsWith(encodedPrefix));
@@ -382,14 +466,16 @@ export class GistStorageRepository extends StorageRepository {
             skipped += 1;
             continue;
           }
-          const nonKeep = childKeys.filter(n => !n.endsWith('__.keep') && n !== `${encodedPrefix}.keep`);
-          if (nonKeep.length > 0) {
+          // Only the folder's own `.keep` is a placeholder; a subfolder's
+          // `.keep` means the folder holds a subfolder.
+          const ownKeep = `${encodedPrefix}.keep`;
+          if (childKeys.some(n => n !== ownKeep)) {
             yield* emit.recoverableError(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
             skipped += 1;
             continue;
           }
-          // Empty folder — drop the keep placeholder(s).
-          for (const n of childKeys) deletions[n] = null;
+          // Empty folder — drop its keep placeholder.
+          deletions[ownKeep] = null;
           queuedKeys.push(validated.success);
         }
 
@@ -420,8 +506,8 @@ export class GistStorageRepository extends StorageRepository {
   ): ContentiaStream.ContentiaStream<AtomSummary, ListAtomsDone> {
     return ContentiaStream.make<AtomSummary, ListAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const { summaries, missingFolder, aggregateTotal } = yield* this.collectSummaries(folderKey, options);
-        if (missingFolder) yield* emit.recoverableError(missingFolder);
+        const { summaries, warning, aggregateTotal } = yield* this.collectSummaries(folderKey, options);
+        if (warning) yield* emit.recoverableError(warning);
         if (summaries.length > 0) yield* emit.dataMany(summaries);
         return { total: aggregateTotal };
       })
@@ -431,8 +517,8 @@ export class GistStorageRepository extends StorageRepository {
   listAtoms(folderKey: string, options: ListAtomsOptions): ContentiaStream.ContentiaStream<Atom, ListAtomsDone> {
     return ContentiaStream.make<Atom, ListAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const { summaries, missingFolder, aggregateTotal } = yield* this.collectSummaries(folderKey, options);
-        if (missingFolder) yield* emit.recoverableError(missingFolder);
+        const { summaries, warning, aggregateTotal } = yield* this.collectSummaries(folderKey, options);
+        if (warning) yield* emit.recoverableError(warning);
         for (const summary of summaries) {
           if (summary.type === 'object-summary') {
             const result = yield* Effect.result(ContentiaTask.runValueForwarding(this.getObject(summary.key), emit));
@@ -453,7 +539,7 @@ export class GistStorageRepository extends StorageRepository {
     folderKey: string,
     options: ListAtomsOptions,
   ): Effect.Effect<
-    { summaries: ReadonlyArray<AtomSummary>, missingFolder?: ContentiaError, aggregateTotal: number },
+    { summaries: ReadonlyArray<AtomSummary>, warning?: ContentiaError, aggregateTotal: number },
     ContentiaError
   > {
     return Effect.gen({ self: this }, function*() {
@@ -467,13 +553,15 @@ export class GistStorageRepository extends StorageRepository {
       if (validated !== '' && all.length === 0) {
         return {
           summaries: [] as ReadonlyArray<AtomSummary>,
-          missingFolder: new NotFoundError(`No folder found at key "${folderKey}"`),
+          warning: this.missFor(gist, folderKey, `No folder found at key "${folderKey}"`),
           aggregateTotal: 0,
         };
       }
       const sorted = [...all].sort((a, b) => naturalCompare(a.key, b.key));
       const aggregateTotal = sorted.length;
-      return { summaries: applyPagination(sorted, options.pagination), aggregateTotal };
+      // GitHub listed only the first 300 files: return what it listed, and say so.
+      const warning = gist.truncated ? this.incompleteFileList(folderKey) : undefined;
+      return { summaries: applyPagination(sorted, options.pagination), warning, aggregateTotal };
     });
   }
 

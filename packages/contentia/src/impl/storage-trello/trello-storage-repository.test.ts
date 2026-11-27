@@ -1,194 +1,29 @@
-import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError } from 'contentia/core';
+import {
+  AuthenticationError,
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
-import { trelloContractCase } from './testing/index.js';
-import { type TrelloCard, TrelloDataSource, type TrelloList } from './trello-datasource.js';
+import {
+  API,
+  API_KEY,
+  BOARD_ID,
+  createMockTrello,
+  type MockTrelloOptions,
+  TOKEN,
+  trelloContractCase,
+} from './testing/index.js';
+import { TrelloDataSource } from './trello-datasource.js';
 import { TrelloStorageRepository } from './trello-storage-repository.js';
 
 runStorageRepositoryContract(trelloContractCase);
-
-// ---------------------------------------------------------------------------
-// In-memory Trello REST mock.
-//
-// Implements only the endpoints the repository emits:
-//
-//   GET    /1/boards/{id}/lists?filter=open&cards=none
-//   GET    /1/lists/{id}/cards?filter=open
-//   GET    /1/cards/{id}
-//   POST   /1/lists                (form: name, idBoard, pos)
-//   POST   /1/cards                (form: idList, name, desc, pos)
-//   PUT    /1/cards/{id}           (form: name?, desc?, pos?, closed?)
-//   PUT    /1/lists/{id}/closed    (form: value)
-//   DELETE /1/cards/{id}
-//
-// All authenticated via `?key=&token=` URL query parameters, which the
-// mock records so tests can assert on them.
-// ---------------------------------------------------------------------------
-
-const API = 'https://api.trello.test/1';
-const BOARD_ID = 'board-contentia';
-const API_KEY = 'apikey-test';
-const TOKEN = 'token-test';
-
-let lists: Map<string, TrelloList>; // by id
-let cards: Map<string, TrelloCard>; // by id
-let listIdCounter: number;
-let cardIdCounter: number;
-let urlKeyParam: string | null = null;
-let urlTokenParam: string | null = null;
-let listRequestCount: number = 0;
-let cardDeleteCount: number = 0;
-
-const nextListId = (): string => `list-${++listIdCounter}`;
-const nextCardId = (): string => `card-${++cardIdCounter}`;
-const nowIso = (): string => new Date().toISOString();
-
-// ---- Form parser helper -------------------------------------------------
-
-const parseForm = (body: BodyInit | undefined): Record<string, string> => {
-  if (!body) return {};
-  // URLSearchParams round-trips through string when sent as body.
-  const text = body instanceof URLSearchParams ? body.toString() : String(body);
-  return Object.fromEntries(new URLSearchParams(text).entries());
-};
-
-// ---- Mock fetch ---------------------------------------------------------
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const url = typeof input === 'string' ? input : (input as URL).toString();
-  if (!url.startsWith(API)) return new Response('not found', { status: 404 });
-  const method = (init?.method ?? 'GET').toUpperCase();
-  const u = new URL(url);
-
-  // Verify the auth query parameters are present and correct.
-  urlKeyParam = u.searchParams.get('key');
-  urlTokenParam = u.searchParams.get('token');
-  if (urlKeyParam !== API_KEY || urlTokenParam !== TOKEN) {
-    return new Response('Unauthorized', { status: 401 });
-  }
-
-  const path = u.pathname.replace(/^\/1\//, '');
-
-  // ---- GET /boards/{id}/lists --------------------------------------------
-  let m = path.match(/^boards\/([^/]+)\/lists$/);
-  if (m && method === 'GET') {
-    listRequestCount += 1;
-    const boardId = decodeURIComponent(m[1]!);
-    const filter = u.searchParams.get('filter') ?? 'all';
-    const matches = [...lists.values()].filter(
-      l => l.idBoard === boardId && (filter !== 'open' || !l.closed),
-    );
-    return new Response(JSON.stringify(matches), { status: 200, headers: { 'content-type': 'application/json' } });
-  }
-
-  // ---- GET /lists/{id}/cards -----------------------------------------------
-  m = path.match(/^lists\/([^/]+)\/cards$/);
-  if (m && method === 'GET') {
-    const listId = decodeURIComponent(m[1]!);
-    const filter = u.searchParams.get('filter') ?? 'all';
-    const matches = [...cards.values()].filter(
-      c => c.idList === listId && (filter !== 'open' || !c.closed),
-    );
-    return new Response(JSON.stringify(matches), { status: 200, headers: { 'content-type': 'application/json' } });
-  }
-
-  // ---- GET /cards/{id} ----------------------------------------------------
-  m = path.match(/^cards\/([^/]+)$/);
-  if (m && method === 'GET') {
-    const cardId = decodeURIComponent(m[1]!);
-    const card = cards.get(cardId);
-    if (!card) return new Response('not found', { status: 404 });
-    return new Response(JSON.stringify(card), { status: 200, headers: { 'content-type': 'application/json' } });
-  }
-
-  // ---- POST /lists --------------------------------------------------------
-  if (path === 'lists' && method === 'POST') {
-    const form = parseForm(init?.body as BodyInit | undefined);
-    const id = nextListId();
-    // Assign `pos` as a float — Trello's idiom for ordering.
-    const lastPos = Math.max(0, ...[...lists.values()].filter(l => l.idBoard === form['idBoard']).map(l => l.pos));
-    const newList: TrelloList = {
-      id,
-      name: form['name'] ?? '',
-      closed: false,
-      pos: form['pos'] === 'bottom' ? lastPos + 1000.0 : Number(form['pos'] ?? lastPos + 1000.0),
-      idBoard: form['idBoard'] ?? '',
-    };
-    lists.set(id, newList);
-    return new Response(JSON.stringify(newList), { status: 200, headers: { 'content-type': 'application/json' } });
-  }
-
-  // ---- POST /cards --------------------------------------------------------
-  if (path === 'cards' && method === 'POST') {
-    const form = parseForm(init?.body as BodyInit | undefined);
-    const id = nextCardId();
-    const idList = form['idList']!;
-    const list = lists.get(idList);
-    const lastPos = Math.max(0, ...[...cards.values()].filter(c => c.idList === idList).map(c => c.pos));
-    const newCard: TrelloCard = {
-      id,
-      name: form['name'] ?? '',
-      desc: form['desc'] ?? '',
-      closed: false,
-      pos: form['pos'] === 'bottom' ? lastPos + 1000.0 : Number(form['pos'] ?? lastPos + 1000.0),
-      idList,
-      idBoard: list?.idBoard ?? '',
-      dateLastActivity: nowIso(),
-    };
-    cards.set(id, newCard);
-    return new Response(JSON.stringify(newCard), { status: 200, headers: { 'content-type': 'application/json' } });
-  }
-
-  // ---- PUT /cards/{id} ----------------------------------------------------
-  m = path.match(/^cards\/([^/]+)$/);
-  if (m && method === 'PUT') {
-    const cardId = decodeURIComponent(m[1]!);
-    const card = cards.get(cardId);
-    if (!card) return new Response('not found', { status: 404 });
-    const form = parseForm(init?.body as BodyInit | undefined);
-    const updated: TrelloCard = {
-      ...card,
-      ...(form['name'] !== undefined ? { name: form['name'] } : {}),
-      ...(form['desc'] !== undefined ? { desc: form['desc'] } : {}),
-      ...(form['pos'] !== undefined ? { pos: Number(form['pos']) } : {}),
-      ...(form['closed'] !== undefined ? { closed: form['closed'] === 'true' } : {}),
-      dateLastActivity: nowIso(),
-    };
-    cards.set(cardId, updated);
-    return new Response(JSON.stringify(updated), { status: 200, headers: { 'content-type': 'application/json' } });
-  }
-
-  // ---- PUT /lists/{id}/closed --------------------------------------------
-  m = path.match(/^lists\/([^/]+)\/closed$/);
-  if (m && method === 'PUT') {
-    const listId = decodeURIComponent(m[1]!);
-    const list = lists.get(listId);
-    if (!list) return new Response('not found', { status: 404 });
-    const form = parseForm(init?.body as BodyInit | undefined);
-    lists.set(listId, { ...list, closed: form['value'] === 'true' });
-    return new Response(JSON.stringify(lists.get(listId)), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-  }
-
-  // ---- DELETE /cards/{id} ------------------------------------------------
-  m = path.match(/^cards\/([^/]+)$/);
-  if (m && method === 'DELETE') {
-    cardDeleteCount += 1;
-    const cardId = decodeURIComponent(m[1]!);
-    if (!cards.has(cardId)) return new Response('not found', { status: 404 });
-    cards.delete(cardId);
-    return new Response('', { status: 200 });
-  }
-
-  return new Response(`mock: no route for ${method} ${path}`, { status: 404 });
-};
-
-// ---------------------------------------------------------------------------
-// Serializer registry
-// ---------------------------------------------------------------------------
 
 const serializerRegistry = {
   md: {
@@ -203,36 +38,39 @@ const serializerRegistry = {
   },
 };
 
-const PAGE = { offset: 0, limit: 100 };
+const PAGE = { offset: 0, limit: 2000 };
 
-const makeRepo = (fetchImpl: typeof fetch = mockFetch): TrelloStorageRepository => {
-  const ds = new TrelloDataSource({
-    apiUrl: API,
-    boardId: BOARD_ID,
-    auth: { apiKey: API_KEY, token: TOKEN },
-    fetch: fetchImpl,
-  });
-  return new TrelloStorageRepository({
-    dataSource: ds,
+let mock: ReturnType<typeof createMockTrello>;
+
+const useMock = (options: MockTrelloOptions): void => {
+  mock = createMockTrello(options);
+};
+
+const makeRepo = (fetchImpl: typeof fetch = mock.fetch): TrelloStorageRepository =>
+  new TrelloStorageRepository({
+    dataSource: new TrelloDataSource({
+      apiUrl: API,
+      boardId: BOARD_ID,
+      auth: { apiKey: API_KEY, token: TOKEN },
+      fetch: fetchImpl,
+    }),
     serializerRegistry: serializerRegistry as never,
     defaultFileExtension: 'md',
   });
+
+const failureOf = async (task: PromiseLike<unknown>): Promise<unknown> => {
+  try {
+    await task;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected the task to fail, and it succeeded');
 };
 
-beforeEach(() => {
-  lists = new Map();
-  cards = new Map();
-  listIdCounter = 0;
-  cardIdCounter = 0;
-  urlKeyParam = null;
-  urlTokenParam = null;
-  listRequestCount = 0;
-  cardDeleteCount = 0;
-});
+const listNamed = (name: string) => [...mock.lists.values()].find(l => l.name === name);
 
-afterEach(() => {
-  lists.clear();
-  cards.clear();
+beforeEach(() => {
+  mock = createMockTrello();
 });
 
 describe('TrelloStorageRepository', () => {
@@ -244,128 +82,145 @@ describe('TrelloStorageRepository', () => {
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
 
-    // Verify a list "notes" exists.
-    const list = [...lists.values()].find(l => l.name === 'notes');
+    const list = listNamed('notes');
     expect(list).toBeDefined();
-    // Verify a card "hello.md" exists in that list with the right desc.
-    const card = [...cards.values()].find(c => c.idList === list!.id && c.name === 'hello.md');
-    expect(card).toBeDefined();
+    const card = [...mock.cards.values()].find(c => c.idList === list!.id && c.name === 'hello.md');
     expect(card?.desc).toBe('hi');
 
-    // Round-trip read.
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
     expect(fetched.content).toEqual({ body: 'hi' });
   });
 
   it('every request carries ?key=&token= URL query parameters', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    expect(urlKeyParam).toBe(API_KEY);
-    expect(urlTokenParam).toBe(TOKEN);
+    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    expect(mock.lastAuth).toEqual({ key: API_KEY, token: TOKEN });
   });
 
   it('root-level files go into the __root__ list', async () => {
-    const repo = makeRepo();
     await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'standalone', content: { body: 'a' } }),
+      makeRepo().createObject({ type: 'object', key: 'standalone', content: { body: 'a' } }),
     );
-    const rootList = [...lists.values()].find(l => l.name === '__root__');
-    expect(rootList).toBeDefined();
-    const card = [...cards.values()].find(c => c.idList === rootList!.id);
-    expect(card?.name).toBe('standalone.md');
+    const rootList = listNamed('__root__');
+    expect([...mock.cards.values()].find(c => c.idList === rootList!.id)?.name).toBe('standalone.md');
   });
 
   it('deep paths flatten into list names (notes/sub/deep)', async () => {
-    const repo = makeRepo();
     await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/sub/deep', content: { body: 'd' } }),
+      makeRepo().createObject({ type: 'object', key: 'notes/sub/deep', content: { body: 'd' } }),
     );
-    // The list name IS the parent path with slashes preserved.
-    const list = [...lists.values()].find(l => l.name === 'notes/sub');
-    expect(list).toBeDefined();
-    const card = [...cards.values()].find(c => c.idList === list!.id);
-    expect(card?.name).toBe('deep.md');
+    const list = listNamed('notes/sub');
+    expect([...mock.cards.values()].find(c => c.idList === list!.id)?.name).toBe('deep.md');
+  });
+
+  it('the folders above a deep list exist without lists of their own', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/c/leaf', content: { body: 'x' } }));
+    expect([...mock.lists.values()].map(l => l.name)).toEqual(['a/b/c']);
+    expect((await ContentiaTask.runPromise(repo.getFolder('a'))).key).toBe('a');
+    expect((await ContentiaTask.runPromise(repo.getAtom('a/b'))).type).toBe('folder');
+    expect(await failureOf(ContentiaTask.runPromise(repo.getFolder('a/b/c/leaf')))).toBeInstanceOf(NotFoundError);
   });
 
   it('cards get a floating-point `pos` value (server-assigned ordering)', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/b', content: { body: 'b' } }));
-    const allCards = [...cards.values()];
-    expect(allCards).toHaveLength(2);
-    // Both pos values are positive floats.
-    for (const c of allCards) {
-      expect(typeof c.pos).toBe('number');
-      expect(c.pos).toBeGreaterThan(0);
-    }
-    // The second card created has a higher pos (appended at bottom).
-    expect(allCards[1]!.pos).toBeGreaterThan(allCards[0]!.pos);
+    const [first, second] = [...mock.cards.values()];
+    expect(first!.pos).toBeGreaterThan(0);
+    expect(second!.pos).toBeGreaterThan(first!.pos);
   });
 
-  it('`dateLastActivity` surfaces as `metadata.revisionId`', async () => {
+  it('revisionId changes on update even when dateLastActivity does not', async () => {
+    // Two changes within one millisecond of Trello's clock.
+    useMock({ clock: () => '2026-01-01T00:00:00.000Z' });
     const repo = makeRepo();
-    const created = await ContentiaTask.runPromise(
+    const v1 = await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    // Trello's server-managed timestamp.
-    expect(created.metadata?.revisionId).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    const v2 = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(v2.updatedAt).toBe(v1.updatedAt);
+    expect(v2.metadata?.revisionId).not.toBe(v1.metadata?.revisionId);
+    expect([...mock.cards.values()].find(c => c.name === 'x.md')?.desc).toBe('b');
   });
 
-  it('updateObject changes desc and advances dateLastActivity', async () => {
+  it('updateObject with a stale metadata.revisionId fails with VersionMismatchError', async () => {
     const repo = makeRepo();
-    const created = await ContentiaTask.runPromise(
+    const v1 = await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    await new Promise(r => setTimeout(r, 5)); // ensure timestamp advances
-    const updated = await ContentiaTask.runPromise(
-      repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    const error = await failureOf(
+      ContentiaTask.runPromise(
+        repo.updateObject({
+          key: 'notes/x',
+          content: { body: 'c' },
+          metadata: { revisionId: v1.metadata?.revisionId },
+        }),
+      ),
     );
-    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
-    const card = [...cards.values()].find(c => c.name === 'x.md');
-    expect(card?.desc).toBe('b');
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect([...mock.cards.values()].find(c => c.name === 'x.md')?.desc).toBe('b');
   });
 
   it('createObject rejects duplicates via the resolveFile probe', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    const error = await failureOf(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } })),
     );
-    await expect(
-      ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
-      ),
-    ).rejects.toThrow(/already exists/i);
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+  });
+
+  it('a failing lookup propagates instead of reading as "not found"', async () => {
+    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    const failing: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : (input as URL).toString();
+      if (url.includes('/cards?')) return new Response('upstream down', { status: 503 });
+      return mock.fetch(input, init);
+    };
+    const repo = makeRepo(failing);
+    expect(await failureOf(ContentiaTask.runPromise(repo.getObject('notes/x')))).toBeInstanceOf(
+      ServiceUnavailableError,
+    );
+    expect(await failureOf(ContentiaTask.runPromise(repo.getAtom('notes/x')))).toBeInstanceOf(
+      ServiceUnavailableError,
+    );
+    const createError = await failureOf(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } })),
+    );
+    expect(createError).toBeInstanceOf(ServiceUnavailableError);
+    expect([...mock.cards.values()]).toHaveLength(1);
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/x']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+
+    const badToken = makeRepo(async (input, init) =>
+      mock.fetch(String(input).replace(`token=${TOKEN}`, 'token=wrong'), init)
+    );
+    expect(await failureOf(ContentiaTask.runPromise(badToken.getFolder('notes')))).toBeInstanceOf(
+      AuthenticationError,
+    );
   });
 
   it('removeAtoms does N parallel DELETE /1/cards/:id calls', async () => {
     const repo = makeRepo();
     for (const k of ['a', 'b', 'c']) {
-      await ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
-      );
+      await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }));
     }
-    cardDeleteCount = 0;
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
-    );
+    mock.counts.cardDeletes = 0;
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']));
     expect(removed.done).toEqual({ removed: 3, skipped: 0 });
     expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
-    // Honest: 3 separate DELETEs. Trello has no bulk-delete endpoint.
-    expect(cardDeleteCount).toBe(3);
+    expect(mock.counts.cardDeletes).toBe(3);
     // The `notes` list remains (Trello soft-deletes lists only).
-    expect([...lists.values()].some(l => l.name === 'notes' && !l.closed)).toBe(true);
+    expect(listNamed('notes')?.closed).toBe(false);
   });
 
   it('removeAtoms reports missing keys as skipped', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
-    );
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/nope']),
-    );
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/nope']));
     expect(removed.done).toEqual({ removed: 1, skipped: 1 });
     expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
   });
@@ -373,30 +228,34 @@ describe('TrelloStorageRepository', () => {
   it('removeAtoms archives an empty Trello list (folder) and emits its key', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty-folder' }));
-    const listBefore = [...lists.values()].find(l => l.name === 'empty-folder');
-    expect(listBefore).toBeDefined();
-    expect(listBefore?.closed).toBe(false);
-
     const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty-folder']));
     expect(result.done).toEqual({ removed: 1, skipped: 0 });
     expect(result.data).toEqual(['empty-folder']);
     expect(result.recoverableErrors).toHaveLength(0);
-    // List is archived (soft-deleted) — not physically removed from the map.
-    const listAfter = [...lists.values()].find(l => l.name === 'empty-folder');
-    expect(listAfter?.closed).toBe(true);
+    expect(listNamed('empty-folder')?.closed).toBe(true);
   });
 
-  it('removeAtoms emits ForbiddenError for a non-empty Trello list (folder with cards)', async () => {
+  it('removeAtoms refuses a folder whose list has cards', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/doc', content: { body: 'x' } }));
-
     const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
     expect(result.done).toEqual({ removed: 0, skipped: 1 });
-    expect(result.data).toHaveLength(0);
     expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
-    // List must still be open.
-    const list = [...lists.values()].find(l => l.name === 'notes');
-    expect(list?.closed).toBe(false);
+    expect(listNamed('notes')?.closed).toBe(false);
+  });
+
+  it('removeAtoms refuses a folder that still has a sub-folder list', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/sub/doc', content: { body: 'x' } }));
+    await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'implicit/sub/doc', content: { body: 'y' } }),
+    );
+
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes', 'implicit']));
+    expect(result.done).toEqual({ removed: 0, skipped: 2 });
+    expect(result.recoverableErrors.every(e => e instanceof ForbiddenError)).toBe(true);
+    expect(listNamed('notes')?.closed).toBe(false);
   });
 
   it('listAtomSummaries returns files + nested folders for a parent', async () => {
@@ -404,56 +263,64 @@ describe('TrelloStorageRepository', () => {
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/b', content: { body: 'b' } }));
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/sub/c', content: { body: 'c' } }));
-
     const collected = await ContentiaStream.runPromiseCollect(
       repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
     );
-    const types = collected.data.reduce((acc, s) => {
-      acc[s.key] = s.type;
-      return acc;
-    }, {} as Record<string, string>);
-    expect(types).toEqual({
+    expect(Object.fromEntries(collected.data.map(s => [s.key, s.type]))).toEqual({
       'notes/a': 'object-summary',
       'notes/b': 'object-summary',
       'notes/sub': 'folder-summary',
     });
   });
 
-  it('createFolder creates an empty list', async () => {
+  it('listings page past the 1000 cards Trello returns per request', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    const list = [...lists.values()].find(l => l.name === 'empty');
-    expect(list).toBeDefined();
-    expect(list?.closed).toBe(false);
-    const folder = await ContentiaTask.runPromise(repo.getFolder('empty'));
-    expect(folder.type).toBe('folder');
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'bulk' }));
+    const list = listNamed('bulk')!;
+    for (let i = 0; i < 1050; i += 1) {
+      const id = `card-${String(100000 + i).padStart(6, '0')}`;
+      mock.cards.set(id, {
+        id,
+        name: `c${String(i).padStart(4, '0')}.md`,
+        desc: `body ${i}`,
+        closed: false,
+        pos: i + 1,
+        idList: list.id,
+        idBoard: BOARD_ID,
+        dateLastActivity: new Date(0).toISOString(),
+      });
+    }
+    const collected = await ContentiaStream.runPromiseCollect(
+      repo.listAtomSummaries('bulk', { depth: 1, pagination: PAGE }),
+    );
+    expect(collected.data).toHaveLength(1050);
+    expect(collected.done.total).toBe(1050);
+    expect((await ContentiaTask.runPromise(repo.getObject('bulk/c0000'))).content).toEqual({ body: 'body 0' });
   });
 
-  it('createFolder is idempotent — re-creating returns the existing list', async () => {
+  it('createFolder creates an empty list, once', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'twice' }));
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'twice' }));
-    const matching = [...lists.values()].filter(l => l.name === 'twice');
-    expect(matching).toHaveLength(1);
+    expect([...mock.lists.values()].filter(l => l.name === 'twice')).toHaveLength(1);
+    expect((await ContentiaTask.runPromise(repo.getFolder('twice'))).type).toBe('folder');
   });
 
-  it('getFolder fails for a missing list', async () => {
-    const repo = makeRepo();
-    await expect(ContentiaTask.runPromise(repo.getFolder('nowhere'))).rejects.toThrow(/not found|open lists/i);
+  it('getFolder fails with NotFoundError for a missing list', async () => {
+    expect(await failureOf(ContentiaTask.runPromise(makeRepo().getFolder('nowhere')))).toBeInstanceOf(NotFoundError);
   });
 
-  it('listBoardLists filters out archived (closed=true) lists', async () => {
+  it('archived (closed=true) lists are not folders', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'visible' }));
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'hidden' }));
-    // Archive `hidden` via the data source.
-    const hidden = [...lists.values()].find(l => l.name === 'hidden')!;
-    lists.set(hidden.id, { ...hidden, closed: true });
+    const hidden = listNamed('hidden')!;
+    mock.lists.set(hidden.id, { ...hidden, closed: true });
 
     const collected = await ContentiaStream.runPromiseCollect(
       repo.listAtomSummaries('', { depth: 1, pagination: PAGE }),
     );
-    const folderNames = collected.data.filter(s => s.type === 'folder-summary').map(s => s.key);
-    expect(folderNames).toEqual(['visible']);
+    expect(collected.data.filter(s => s.type === 'folder-summary').map(s => s.key)).toEqual(['visible']);
+    expect(await failureOf(ContentiaTask.runPromise(repo.getFolder('hidden')))).toBeInstanceOf(NotFoundError);
   });
 });

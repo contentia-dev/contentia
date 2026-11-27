@@ -1,184 +1,52 @@
-import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { SolidDataSource } from './solid-datasource.js';
 import { SolidStorageRepository } from './solid-storage-repository.js';
-import { solidContractCase } from './testing/index.js';
+import {
+  createMockSolid,
+  type MockSolid,
+  type MockSolidResource,
+  POD_ROOT,
+  solidContractCase,
+  TOKEN,
+} from './testing/index.js';
 import { parseTurtle, resolveIri, serializeTurtle, type TurtleTriple } from './turtle.js';
 
 runStorageRepositoryContract(solidContractCase);
 
 // ---------------------------------------------------------------------------
-// In-memory Solid Pod / LDP mock.
-//
-// Implements the LDP semantics the repository relies on:
-//
-//   - PUT  <url>           — create/replace a resource (file)
-//   - PUT  <url/> (Content-Type: text/turtle) — create a container
-//   - GET  <url>           — fetch a resource (content negotiated)
-//   - GET  <url/> (Accept: text/turtle) — return container Turtle
-//                            listing the children via `ldp:contains`
-//   - HEAD <url>           — existence probe
-//   - DELETE <url>         — remove
-//
-// Files are tracked in `resources`; containers (folders) in `containers`.
-// The container listing endpoint emits real Turtle so the repository's
-// parser is exercised on the wire.
+// The shared in-memory Pod from `./testing`, wrapped to count requests and
+// capture the last container listing.
 // ---------------------------------------------------------------------------
 
-const POD_ROOT = 'https://alice.pod.test/contentia/';
-const TOKEN = 'solid_test_token';
-
-interface Resource {
-  url: string;
-  content: string;
-  contentType: string;
-  etag: string;
-}
-
-let resources: Map<string, Resource>;
+let mock: MockSolid;
+let resources: Map<string, MockSolidResource>;
 let containers: Set<string>; // every URL of a container; always ends in `/`
 let putCount: number;
 let deleteCount: number;
 let containerGetCount: number;
 let lastListingTurtle: string | null = null;
 
-// Provision the pod root container.
-const installRoot = () => {
-  containers.add(POD_ROOT);
-};
-
-const nextEtag = (() => {
-  let n = 0;
-  return () => {
-    n += 1;
-    return `"${n.toString(16).padStart(8, '0')}"`;
-  };
-})();
-
-// ---- Mock fetch ----------------------------------------------------------
-
 const mockFetch: typeof fetch = async (input, init) => {
   const url = typeof input === 'string' ? input : (input as URL).toString();
   const method = (init?.method ?? 'GET').toUpperCase();
-  const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
-  if (auth !== `Bearer ${TOKEN}`) return new Response('Unauthorized', { status: 401 });
-
-  // ---- HEAD --------------------------------------------------------------
-  if (method === 'HEAD') {
-    if (containers.has(url) || resources.has(url)) {
-      return new Response(null, { status: 200 });
-    }
-    return new Response(null, { status: 404 });
+  if (method === 'PUT') putCount += 1;
+  if (method === 'DELETE') deleteCount += 1;
+  const response = await mock.fetch(input, init);
+  if (method === 'GET' && url.endsWith('/') && response.ok) {
+    containerGetCount += 1;
+    lastListingTurtle = await response.clone().text();
   }
-
-  // ---- DELETE ------------------------------------------------------------
-  if (method === 'DELETE') {
-    deleteCount += 1;
-    if (resources.delete(url)) return new Response(null, { status: 204 });
-    if (containers.delete(url)) return new Response(null, { status: 204 });
-    return new Response('not found', { status: 404 });
-  }
-
-  // ---- PUT ---------------------------------------------------------------
-  if (method === 'PUT') {
-    putCount += 1;
-    const ct = (init?.headers as Record<string, string> | undefined)?.['Content-Type'] ?? '';
-    const ifNoneMatch = (init?.headers as Record<string, string> | undefined)?.['If-None-Match'];
-    const body = init?.body as string ?? '';
-
-    // Container declaration: PUT <url/> with Content-Type: text/turtle.
-    if (url.endsWith('/') && ct.startsWith('text/turtle')) {
-      if (containers.has(url) && ifNoneMatch === '*') {
-        return new Response('exists', { status: 412 });
-      }
-      containers.add(url);
-      return new Response(null, { status: 201 });
-    }
-    // Resource creation / overwrite.
-    if (resources.has(url) && ifNoneMatch === '*') {
-      return new Response('exists', { status: 412 });
-    }
-    resources.set(url, { url, content: body, contentType: ct, etag: nextEtag() });
-    return new Response(null, { status: 201, headers: { etag: nextEtag() } });
-  }
-
-  // ---- GET ---------------------------------------------------------------
-  if (method === 'GET') {
-    const accept = (init?.headers as Record<string, string> | undefined)?.['Accept'] ?? '*/*';
-
-    // Container listing.
-    if (url.endsWith('/') && containers.has(url)) {
-      if (!accept.includes('text/turtle') && accept !== '*/*') {
-        // Other Accept types — fall through; for our purposes we always serve Turtle.
-      }
-      containerGetCount += 1;
-      // Build triples: <> a ldp:BasicContainer, ldp:Container; ldp:contains <child1>, <child2>...
-      const childTriples: TurtleTriple[] = [];
-      const containerSubject = url;
-      childTriples.push({
-        subject: containerSubject,
-        predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-        object: 'http://www.w3.org/ns/ldp#BasicContainer',
-      });
-      childTriples.push({
-        subject: containerSubject,
-        predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-        object: 'http://www.w3.org/ns/ldp#Container',
-      });
-
-      // Immediate children: resources whose URL = `url + <name>` (no further `/`)
-      // and containers whose URL = `url + <name>/`.
-      for (const r of resources.values()) {
-        if (!r.url.startsWith(url)) continue;
-        const tail = r.url.slice(url.length);
-        if (tail === '' || tail.includes('/')) continue;
-        childTriples.push({
-          subject: containerSubject,
-          predicate: 'http://www.w3.org/ns/ldp#contains',
-          object: r.url,
-        });
-        childTriples.push({
-          subject: r.url,
-          predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-          object: 'http://www.w3.org/ns/ldp#Resource',
-        });
-      }
-      for (const c of containers) {
-        if (c === url || !c.startsWith(url)) continue;
-        const tail = c.slice(url.length);
-        // Direct children only — tail has exactly one trailing slash and no internal slashes.
-        if (tail === '' || tail.slice(0, -1).includes('/')) continue;
-        childTriples.push({
-          subject: containerSubject,
-          predicate: 'http://www.w3.org/ns/ldp#contains',
-          object: c,
-        });
-        childTriples.push({
-          subject: c,
-          predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-          object: 'http://www.w3.org/ns/ldp#BasicContainer',
-        });
-      }
-      const ttl = serializeTurtle(childTriples, { baseIri: url });
-      lastListingTurtle = ttl;
-      return new Response(ttl, {
-        status: 200,
-        headers: { 'content-type': 'text/turtle' },
-      });
-    }
-
-    // Regular resource fetch.
-    const resource = resources.get(url);
-    if (!resource) return new Response('not found', { status: 404 });
-    return new Response(resource.content, {
-      status: 200,
-      headers: { 'content-type': resource.contentType, etag: resource.etag },
-    });
-  }
-
-  return new Response('method not allowed', { status: 405 });
+  return response;
 };
 
 // ---------------------------------------------------------------------------
@@ -214,9 +82,9 @@ const makeRepo = (fetchImpl: typeof fetch = mockFetch): SolidStorageRepository =
 };
 
 beforeEach(() => {
-  resources = new Map();
-  containers = new Set();
-  installRoot();
+  mock = createMockSolid();
+  resources = mock.resources;
+  containers = mock.containers;
   putCount = 0;
   deleteCount = 0;
   containerGetCount = 0;
@@ -479,5 +347,218 @@ describe('SolidStorageRepository', () => {
     // Container: trailing slash, stored in `containers`.
     expect(containers.has(`${POD_ROOT}notes/`)).toBe(true);
     expect(resources.has(`${POD_ROOT}notes/`)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Failure handling
+// ---------------------------------------------------------------------------
+
+type Intercept = (url: string, method: string, init?: RequestInit) => Response | Promise<Response> | undefined;
+
+/** A fetch that answers from `intercept` when it returns a response, otherwise from the Pod. */
+const intercepting = (intercept: Intercept): typeof fetch => async (input, init) => {
+  const url = typeof input === 'string' ? input : (input as URL).toString();
+  const answer = await intercept(url, (init?.method ?? 'GET').toUpperCase(), init);
+  return answer ?? mockFetch(input, init);
+};
+
+const unavailable = () => new Response('upstream down', { status: 503 });
+
+describe('SolidStorageRepository lookups', () => {
+  it('a failed existence probe fails getObject with the mapped error, not NotFoundError', async () => {
+    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    const repo = makeRepo(
+      intercepting((url, method) => method === 'HEAD' && url.endsWith('x.md') ? unavailable() : undefined),
+    );
+    await expect(ContentiaTask.runPromise(repo.getObject('notes/x'))).rejects.toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('a failed existence probe stops createObject before it writes anything', async () => {
+    const repo = makeRepo(
+      intercepting(url => url.endsWith('x.md') || url.endsWith('x.json') ? unavailable() : undefined),
+    );
+    await expect(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } })),
+    ).rejects.toBeInstanceOf(ServiceUnavailableError);
+    expect(putCount).toBe(0);
+    expect(resources.size).toBe(0);
+  });
+
+  it('treats 410 Gone like 404: the key is free', async () => {
+    const repo = makeRepo(
+      intercepting((url, method) =>
+        method === 'HEAD' && url.endsWith('x.json') ? new Response(null, { status: 410 }) : undefined
+      ),
+    );
+    await expect(ContentiaTask.runPromise(repo.getObject('notes/x'))).rejects.toBeInstanceOf(NotFoundError);
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    expect(created.content).toEqual({ body: 'a' });
+  });
+});
+
+describe('SolidStorageRepository revisions', () => {
+  it('reports the ETag as revisionId, and leaves it undefined when the server sends none', async () => {
+    const created = await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    expect(created.metadata?.revisionId).toBe(resources.get(`${POD_ROOT}notes/x.md`)?.etag);
+
+    const withoutEtags = makeRepo(async (input, init) => {
+      const response = await mockFetch(input, init);
+      const headers = new Headers(response.headers);
+      headers.delete('etag');
+      return new Response(response.body, { status: response.status, headers });
+    });
+    const fetched = await ContentiaTask.runPromise(withoutEtags.getObject('notes/x'));
+    expect(fetched.metadata?.revisionId).toBeUndefined();
+  });
+
+  it('updateObject with a stale revisionId fails with VersionMismatchError and leaves the resource alone', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+
+    await expect(
+      ContentiaTask.runPromise(
+        repo.updateObject({ key: 'notes/x', content: { body: 'c' }, metadata: created.metadata }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(resources.get(`${POD_ROOT}notes/x.md`)?.content).toBe('b');
+  });
+
+  it('rejects a stale revisionId even when the server ignores If-Match', async () => {
+    const created = await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(makeRepo().updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    // Conditional requests are optional in the Solid Protocol: drop If-Match before it reaches the Pod.
+    const ignoresIfMatch = makeRepo(async (input, init) => {
+      const { 'If-Match': _ignored, ...headers } = (init?.headers as Record<string, string> | undefined) ?? {};
+      return mockFetch(input, { ...init, headers });
+    });
+    await expect(
+      ContentiaTask.runPromise(
+        ignoresIfMatch.updateObject({ key: 'notes/x', content: { body: 'c' }, metadata: created.metadata }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(resources.get(`${POD_ROOT}notes/x.md`)?.content).toBe('b');
+  });
+
+  it('updateObject with the current revisionId sends it as If-Match and succeeds', async () => {
+    let ifMatch: string | undefined;
+    const repo = makeRepo(intercepting((url, method, init) => {
+      if (method === 'PUT' && url.endsWith('x.md')) ifMatch = (init?.headers as Record<string, string>)['If-Match'];
+      return undefined;
+    }));
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    const updated = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'notes/x', content: { body: 'b' }, metadata: created.metadata }),
+    );
+    expect(ifMatch).toBe(created.metadata?.revisionId);
+    expect(updated.content).toEqual({ body: 'b' });
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+  });
+
+  it('a write that loses the If-Match race fails with VersionMismatchError', async () => {
+    const created = await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    // Another writer changes the resource between the repository's probe and its PUT.
+    const repo = makeRepo(intercepting((url, method) => {
+      const stored = resources.get(`${POD_ROOT}notes/x.md`);
+      if (method === 'PUT' && url.endsWith('x.md') && stored) stored.etag = '"changed-elsewhere"';
+      return undefined;
+    }));
+    await expect(
+      ContentiaTask.runPromise(
+        repo.updateObject({ key: 'notes/x', content: { body: 'b' }, metadata: created.metadata }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(resources.get(`${POD_ROOT}notes/x.md`)?.content).toBe('a');
+  });
+});
+
+describe('SolidStorageRepository depth listings', () => {
+  it('skips a nested container that 404s mid-walk, with a recoverable NotFoundError', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/c', content: { body: 'c' } }));
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/d/e', content: { body: 'e' } }));
+
+    const walking = makeRepo(
+      intercepting((url, method) =>
+        method === 'GET' && url === `${POD_ROOT}a/b/` ? new Response('gone', { status: 404 }) : undefined
+      ),
+    );
+    const collected = await ContentiaStream.runPromiseCollect(
+      walking.listAtomSummaries('a', { depth: 3, pagination: PAGE }),
+    );
+    expect(collected.data.map(s => s.key).sort()).toEqual(['a/b', 'a/d', 'a/d/e']);
+    expect(collected.recoverableErrors).toHaveLength(1);
+    expect(collected.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+  });
+
+  it('fails the listing when a nested container fails for any other reason', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/c', content: { body: 'c' } }));
+
+    const walking = makeRepo(
+      intercepting((url, method) => method === 'GET' && url === `${POD_ROOT}a/b/` ? unavailable() : undefined),
+    );
+    await expect(
+      ContentiaStream.runPromiseCollect(walking.listAtomSummaries('a', { depth: 3, pagination: PAGE })),
+    ).rejects.toBeInstanceOf(ServiceUnavailableError);
+  });
+});
+
+describe('SolidStorageRepository removeAtoms failures', () => {
+  it('reports a failed probe with its mapped error, not NotFoundError', async () => {
+    await ContentiaTask.runPromise(makeRepo().createFolder({ type: 'folder', key: 'notes' }));
+    const repo = makeRepo(
+      intercepting((url, method) => method === 'HEAD' && url.includes('notes') ? unavailable() : undefined),
+    );
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+    expect(containers.has(`${POD_ROOT}notes/`)).toBe(true);
+  });
+
+  it('does not delete a container whose listing failed', async () => {
+    await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'notes/doc', content: { body: 'x' } }),
+    );
+    const repo = makeRepo(
+      intercepting((url, method) => method === 'GET' && url === `${POD_ROOT}notes/` ? unavailable() : undefined),
+    );
+    deleteCount = 0;
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+    expect(deleteCount).toBe(0);
+  });
+
+  it('reports a container that gained a child before its DELETE (409) as ForbiddenError', async () => {
+    await ContentiaTask.runPromise(makeRepo().createFolder({ type: 'folder', key: 'notes' }));
+    const repo = makeRepo(intercepting((url, method) => {
+      if (method === 'DELETE' && url === `${POD_ROOT}notes/`) {
+        resources.set(`${POD_ROOT}notes/late.md`, {
+          url: `${POD_ROOT}notes/late.md`,
+          content: '',
+          contentType: 'text/markdown',
+          etag: '"late"',
+        });
+      }
+      return undefined;
+    }));
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(containers.has(`${POD_ROOT}notes/`)).toBe(true);
   });
 });

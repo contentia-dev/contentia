@@ -3,6 +3,7 @@ import * as Result from 'effect/Result';
 import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
   NotFoundError,
@@ -62,6 +63,9 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
       return Result.fail(new ForbiddenError(`Cloudflare Images access denied for ${context}${detail}`));
     case 404:
       return Result.fail(new NotFoundError(`Cloudflare Images resource not found: ${context}`));
+    case 409:
+      // An upload with an id that is already taken.
+      return Result.fail(new EntryAlreadyExistsError(`Cloudflare Images already has an image ${context}${detail}`));
     case 429:
       return Result.fail(new TooManyRequestsError(`Cloudflare Images rate-limited request for ${context}`));
     case 503:
@@ -122,7 +126,10 @@ export class CloudflareImagesDataSource {
     return `${this.apiUrl}/accounts/${encodeURIComponent(this.accountId)}/images/v1${rest}`;
   }
 
-  /** Upload a binary asset. Setting `id` makes the key deterministic. */
+  /**
+   * Upload a binary asset under `id`. Cloudflare refuses an id that is
+   * already taken (`EntryAlreadyExistsError`); it never overwrites.
+   */
   async upload(
     id: string,
     content: Uint8Array | ArrayBuffer | ReadableStream<Uint8Array>,
@@ -162,16 +169,17 @@ export class CloudflareImagesDataSource {
     return this.unwrapEnvelope<CloudflareImageResource | null>(await response.json());
   }
 
-  /** Delete an image by id. 404 is treated as success. */
-  async deleteImage(id: string): Promise<ContentiaResult<void>> {
+  /** Delete an image by id: `true` once deleted, `false` when Cloudflare has no image with that id (404). */
+  async deleteImage(id: string): Promise<ContentiaResult<boolean>> {
     let response: Response;
     try {
       response = await this.request('DELETE', this.imagesUrl(`/${encodeURIComponent(id)}`));
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Cloudflare Images unreachable', { cause }));
     }
-    if (response.ok || response.status === 404) return Result.succeed(undefined);
-    return errorForResponse(response.status, await safeText(response), id);
+    if (response.status === 404) return Result.succeed(false);
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), id);
+    return Result.succeed(true);
   }
 
   /**

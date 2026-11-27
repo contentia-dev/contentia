@@ -57,6 +57,18 @@ export interface CloudinaryResource {
 const DEFAULT_API_URL = 'https://api.cloudinary.com/v1_1';
 const DEFAULT_DELIVERY_URL = 'https://res.cloudinary.com';
 
+/** The most public ids one Admin API delete request takes. */
+export const CLOUDINARY_DELETE_LIMIT = 100;
+
+/** The largest page the Admin API returns for resource and subfolder listings. */
+const MAX_RESULTS = '500';
+
+/**
+ * Percent-encodes each segment of a public id or folder path for a URL path,
+ * keeping the `/` separators literal as Cloudinary's own SDKs and docs do.
+ */
+const encodePath = (path: string): string => path.split('/').map(encodeURIComponent).join('/');
+
 /** Base64-encode a UTF-8 string without depending on `Buffer`. */
 const base64Utf8 = (value: string): string => {
   const bytes = new TextEncoder().encode(value);
@@ -265,17 +277,16 @@ export class CloudinaryDataSource {
   private async adminRequest(
     method: string,
     path: string,
-    init?: { body?: unknown, headers?: Record<string, string>, queryString?: string },
+    init?: { form?: URLSearchParams, queryString?: string },
   ): Promise<Response> {
     const url = `${this.adminUrl(path)}${init?.queryString ? `?${init.queryString}` : ''}`;
     const headers: Record<string, string> = {
       Authorization: `Basic ${base64Utf8(`${this.auth.apiKey}:${this.auth.apiSecret}`)}`,
-      ...(init?.headers ?? {}),
     };
     let body: string | undefined;
-    if (init?.body !== undefined) {
-      body = JSON.stringify(init.body);
-      headers['Content-Type'] ??= 'application/json';
+    if (init?.form !== undefined) {
+      body = init.form.toString();
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
     }
     return this.fetchImpl(url, { method, headers, body });
   }
@@ -287,10 +298,7 @@ export class CloudinaryDataSource {
   ): Promise<ContentiaResult<CloudinaryResource | null>> {
     let response: Response;
     try {
-      response = await this.adminRequest(
-        'GET',
-        `/resources/${resourceType}/upload/${encodeURIComponent(publicId)}`,
-      );
+      response = await this.adminRequest('GET', `/resources/${resourceType}/upload/${encodePath(publicId)}`);
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Cloudinary unreachable', { cause }));
     }
@@ -300,8 +308,10 @@ export class CloudinaryDataSource {
   }
 
   /**
-   * List resources under a prefix. Pages through `next_cursor` until exhausted.
-   * Use the empty prefix to list every resource in the account.
+   * List uploaded resources whose public id starts with `prefix`, paging
+   * through `next_cursor` until exhausted. The match is a plain string prefix:
+   * `photos` also matches `photos-hero`, so pass `photos/` for a folder. Use
+   * the empty prefix to list every resource in the account.
    */
   async listResources(
     prefix: string,
@@ -311,13 +321,12 @@ export class CloudinaryDataSource {
     let nextCursor: string | undefined;
     do {
       const params = new URLSearchParams();
-      params.set('type', 'upload');
-      params.set('max_results', '500');
+      params.set('max_results', MAX_RESULTS);
       if (prefix !== '') params.set('prefix', prefix);
       if (nextCursor) params.set('next_cursor', nextCursor);
       let response: Response;
       try {
-        response = await this.adminRequest('GET', `/resources/${resourceType}`, {
+        response = await this.adminRequest('GET', `/resources/${resourceType}/upload`, {
           queryString: params.toString(),
         });
       } catch (cause) {
@@ -331,18 +340,28 @@ export class CloudinaryDataSource {
     return Result.succeed(out);
   }
 
-  /** Delete multiple resources by public_id. Cloudinary returns per-id results. */
+  /**
+   * Delete up to {@link CLOUDINARY_DELETE_LIMIT} resources by public_id in one
+   * request. Cloudinary answers a verdict per id (`deleted`, or `not_found`
+   * for an id it doesn't have); an id missing from the answer was not
+   * confirmed.
+   */
   async deleteResources(
     publicIds: readonly string[],
     resourceType: 'image' | 'video' | 'raw' = 'image',
   ): Promise<ContentiaResult<Record<string, string>>> {
     if (publicIds.length === 0) return Result.succeed({});
-    const params = new URLSearchParams();
-    for (const id of publicIds) params.append('public_ids[]', id);
+    if (publicIds.length > CLOUDINARY_DELETE_LIMIT) {
+      return Result.fail(
+        new InternalError(`Cloudinary deletes at most ${CLOUDINARY_DELETE_LIMIT} public ids per request`),
+      );
+    }
+    const form = new URLSearchParams();
+    for (const id of publicIds) form.append('public_ids[]', id);
     let response: Response;
     try {
       response = await this.adminRequest('DELETE', `/resources/${resourceType}/upload`, {
-        queryString: params.toString(),
+        form,
       });
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Cloudinary unreachable', { cause }));
@@ -352,28 +371,42 @@ export class CloudinaryDataSource {
     return Result.succeed(result.deleted ?? {});
   }
 
-  /** List subfolders. Pass an empty string for top-level folders. */
+  /**
+   * List subfolders, paging through `next_cursor`. Pass an empty string for
+   * the root folders, which Cloudinary returns in one response of at most
+   * 2000. A missing folder fails with `NotFoundError`.
+   */
   async listFolders(path: string): Promise<ContentiaResult<Array<{ name: string, path: string }>>> {
-    const target = path === '' ? '/folders' : `/folders/${encodeURIComponent(path)}`;
-    let response: Response;
-    try {
-      response = await this.adminRequest('GET', target);
-    } catch (cause) {
-      return Result.fail(new ServiceUnavailableError('Cloudinary unreachable', { cause }));
-    }
-    if (response.status === 404) {
-      return Result.fail(new NotFoundError(`Cloudinary folder not found: ${path || '<root>'}`));
-    }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), path || '<root>');
-    const data = (await response.json()) as { folders: Array<{ name: string, path: string }> };
-    return Result.succeed(data.folders);
+    const target = path === '' ? '/folders' : `/folders/${encodePath(path)}`;
+    const out: Array<{ name: string, path: string }> = [];
+    let nextCursor: string | undefined;
+    do {
+      const params = new URLSearchParams();
+      // Subfolder listings default to 10 per page; the root listing takes no page size.
+      if (path !== '') params.set('max_results', MAX_RESULTS);
+      if (nextCursor) params.set('next_cursor', nextCursor);
+      let response: Response;
+      try {
+        response = await this.adminRequest('GET', target, { queryString: params.toString() });
+      } catch (cause) {
+        return Result.fail(new ServiceUnavailableError('Cloudinary unreachable', { cause }));
+      }
+      if (response.status === 404) {
+        return Result.fail(new NotFoundError(`Cloudinary folder not found: ${path || '<root>'}`));
+      }
+      if (!response.ok) return errorForResponse(response.status, await safeText(response), path || '<root>');
+      const page = (await response.json()) as { folders: Array<{ name: string, path: string }>, next_cursor?: string };
+      out.push(...page.folders);
+      nextCursor = page.next_cursor;
+    } while (nextCursor);
+    return Result.succeed(out);
   }
 
   /** Create a folder. Idempotent — a 409 / already-exists is treated as success. */
   async createFolder(path: string): Promise<ContentiaResult<{ path: string }>> {
     let response: Response;
     try {
-      response = await this.adminRequest('POST', `/folders/${encodeURIComponent(path)}`);
+      response = await this.adminRequest('POST', `/folders/${encodePath(path)}`);
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Cloudinary unreachable', { cause }));
     }
@@ -385,7 +418,7 @@ export class CloudinaryDataSource {
   async deleteFolder(path: string): Promise<ContentiaResult<void>> {
     let response: Response;
     try {
-      response = await this.adminRequest('DELETE', `/folders/${encodeURIComponent(path)}`);
+      response = await this.adminRequest('DELETE', `/folders/${encodePath(path)}`);
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Cloudinary unreachable', { cause }));
     }

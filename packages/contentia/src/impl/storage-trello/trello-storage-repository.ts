@@ -10,6 +10,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -106,8 +107,8 @@ const ROOT_LIST_NAME = '__root__';
  *
  *  - **Floating-point `pos` ordering.** New cards/lists are appended at
  *    the bottom (`pos: 'bottom'`); Trello assigns a positive-float `pos`
- *    server-side. The repository surfaces `dateLastActivity` as
- *    `metadata.revisionId`.
+ *    server-side. `metadata.revisionId` is a digest of the card's
+ *    `dateLastActivity` and `desc`.
  *
  *  - **Soft-delete via `closed=true` for lists.** Trello doesn't expose
  *    a physical-delete endpoint for lists; the repository archives
@@ -119,6 +120,10 @@ const ROOT_LIST_NAME = '__root__';
  *    via `GET /boards/:id/lists` to find one by name. The data source
  *    layer doesn't cache; the repository keeps a per-call snapshot but
  *    doesn't persist it — concurrent writers may invalidate it.
+ *
+ * A folder exists when a list carries its path, or when any list's name
+ * starts with `<path>/`: `notes/sub/deep` makes `notes` and `notes/sub`
+ * folders without lists of their own.
  *
  * `removeAtoms(N)` does N parallel `DELETE /1/cards/:id` calls — Trello
  * has no bulk-delete endpoint.
@@ -197,44 +202,73 @@ export class TrelloStorageRepository extends StorageRepository {
     return parent === '' ? ROOT_LIST_NAME : parent;
   }
 
-  /** Find a list by its Trello name. `null` when absent. */
-  private async findListByName(listName: string): Promise<TrelloList | null> {
+  /** Find a list by its Trello name. `null` when absent; a failed request is returned. */
+  private async findListByName(listName: string): Promise<ContentiaResult<TrelloList | null>> {
     const result = await this.dataSource.listBoardLists();
-    if (Result.isFailure(result)) return null;
-    return result.success.find(l => l.name === listName) ?? null;
+    if (Result.isFailure(result)) return Result.fail(result.failure);
+    return Result.succeed(result.success.find(l => l.name === listName) ?? null);
+  }
+
+  /** Whether `folderKey` is a folder: a list of that name, or a list somewhere under it. */
+  private isFolder(lists: readonly TrelloList[], folderKey: string): boolean {
+    return lists.some(l => l.name !== ROOT_LIST_NAME && (l.name === folderKey || l.name.startsWith(`${folderKey}/`)));
+  }
+
+  /**
+   * A card's revision: a digest of `dateLastActivity` and `desc`. Trello has
+   * no version counter, and two changes can land in the same millisecond;
+   * the digest still changes when the content does.
+   */
+  private async revisionOf(card: TrelloCard): Promise<string> {
+    const bytes = new TextEncoder().encode(`${card.dateLastActivity ?? ''}\n${card.desc ?? ''}`);
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    return [...digest.slice(0, 16)].map(b => b.toString(16).padStart(2, '0')).join('');
   }
 
   /**
    * Resolve an extension-free key to its `(list, card, extension)` triple.
    *
    * Two-step lookup:
-   *   1. Find the list named after the parent path.
+   *   1. Find the list named after the parent path (in `lists` when given).
    *   2. Within that list, find a card whose name starts with `<name>.`
    *      and ends with a known serializer extension.
+   *
+   * A failed request is returned, never read as "not found".
    */
-  private async resolveFile(key: string): Promise<{ list: TrelloList, card: TrelloCard, extension: string } | null> {
+  private async resolveFile(
+    key: string,
+    lists?: readonly TrelloList[],
+  ): Promise<ContentiaResult<{ list: TrelloList, card: TrelloCard, extension: string } | null>> {
     const { parent, name } = splitPath(this.stripExtension(key));
     const listName = this.parentToListName(parent);
-    const list = await this.findListByName(listName);
-    if (!list) return null;
+    let list: TrelloList | null;
+    if (lists) {
+      list = lists.find(l => l.name === listName) ?? null;
+    } else {
+      const found = await this.findListByName(listName);
+      if (Result.isFailure(found)) return Result.fail(found.failure);
+      list = found.success;
+    }
+    if (!list) return Result.succeed(null);
     const cardsResult = await this.dataSource.listListCards(list.id);
-    if (Result.isFailure(cardsResult)) return null;
+    if (Result.isFailure(cardsResult)) return Result.fail(cardsResult.failure);
+    const prefix = `${name}.`;
     for (const card of cardsResult.success) {
       // Match `<name>.<ext>` where `<ext>` is registered.
-      const prefix = `${name}.`;
       if (!card.name.startsWith(prefix)) continue;
       const ext = card.name.slice(prefix.length);
       if (this.availableExtensions.includes(ext)) {
-        return { list, card, extension: ext };
+        return Result.succeed({ list, card, extension: ext });
       }
     }
-    return null;
+    return Result.succeed(null);
   }
 
   /** Ensure a list exists with the given name; return the (existing or new) list. */
   private async ensureList(listName: string): Promise<ContentiaResult<TrelloList>> {
     const existing = await this.findListByName(listName);
-    if (existing) return Result.succeed(existing);
+    if (Result.isFailure(existing)) return Result.fail(existing.failure);
+    if (existing.success) return Result.succeed(existing.success);
     return await this.dataSource.createList(listName, { pos: 'bottom' });
   }
 
@@ -243,19 +277,19 @@ export class TrelloStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const resolved = yield* Effect.promise(() => this.resolveFile(key));
+        const resolved = yield* liftResult(this.resolveFile(key));
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`Trello card not found: ${key}`));
         }
         const content = yield* Effect.promise(() => this.deserialize(resolved.extension, resolved.card.desc ?? ''));
+        const revisionId = yield* Effect.promise(() => this.revisionOf(resolved.card));
         return {
           type: 'object',
           key: stripSlashes(key),
           createdAt: resolved.card.dateLastActivity ?? new Date(0).toISOString(),
           updatedAt: resolved.card.dateLastActivity ?? new Date(0).toISOString(),
           content,
-          // `dateLastActivity` is server-managed; surfaces as revisionId.
-          metadata: { extension: resolved.extension, revisionId: resolved.card.dateLastActivity },
+          metadata: { extension: resolved.extension, revisionId },
         } satisfies StorageObject;
       })
     );
@@ -274,8 +308,8 @@ export class TrelloStorageRepository extends StorageRepository {
           const now = new Date().toISOString();
           return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
         }
-        const list = yield* Effect.promise(() => this.findListByName(k));
-        if (!list) {
+        const lists = yield* liftResult(this.dataSource.listBoardLists());
+        if (!this.isFolder(lists, k)) {
           return yield* Effect.fail(new NotFoundError(`Trello list not found: ${k}`));
         }
         const now = new Date().toISOString();
@@ -287,11 +321,9 @@ export class TrelloStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.resolveFile(key));
+        const file = yield* liftResult(this.resolveFile(key));
         if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -302,7 +334,7 @@ export class TrelloStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* liftResult(this.resolveFile(create.key));
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -326,9 +358,20 @@ export class TrelloStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(update.key));
+        const existing = yield* liftResult(this.resolveFile(update.key));
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`Trello card not found: ${update.key}`));
+        }
+        // Trello takes no precondition on a card update, so this check and
+        // the write are two requests; a change landing between them goes unseen.
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined) {
+          const current = yield* Effect.promise(() => this.revisionOf(existing.card));
+          if (current !== expected) {
+            return yield* Effect.fail(
+              new VersionMismatchError(`Trello card ${update.key} is at revision ${current}, not ${expected}`),
+            );
+          }
         }
         if (update.content) {
           const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
@@ -342,7 +385,7 @@ export class TrelloStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* liftResult(this.resolveFile(create.key));
         if (existing) {
           return yield* ContentiaTask.runValueForwarding(
             this.updateObject({
@@ -385,24 +428,28 @@ export class TrelloStorageRepository extends StorageRepository {
           return { removed: 0, skipped: skipped0 };
         }
 
-        // Parallel resolve + delete per key.
+        // One snapshot of the board's lists, then a parallel resolve + delete per key.
+        const lists = yield* liftResult(this.dataSource.listBoardLists());
         const results = yield* Effect.promise(async () => {
           return await Promise.all(cleanKeys.map(async k => {
-            const resolved = await this.resolveFile(k);
-            if (resolved) {
-              const del = await this.dataSource.deleteCard(resolved.card.id);
+            const resolved = await this.resolveFile(k, lists);
+            if (Result.isFailure(resolved)) return { key: k, outcome: 'failed' as const, error: resolved.failure };
+            if (resolved.success) {
+              const del = await this.dataSource.deleteCard(resolved.success.card.id);
               return Result.isSuccess(del)
                 ? { key: k, outcome: 'removed' as const }
                 : { key: k, outcome: 'failed' as const, error: del.failure };
             }
-            // Probe for a folder list by name (folders are Trello lists).
-            const list = await this.findListByName(k);
+            // Folders are Trello lists; a list named `k/…` is a sub-folder.
+            const list = lists.find(l => l.name === k);
+            const hasSubFolders = lists.some(l => l.name.startsWith(`${k}/`));
+            if (hasSubFolders) return { key: k, outcome: 'non-empty-folder' as const };
             if (!list) return { key: k, outcome: 'missing' as const };
-            // Check for cards in this list to enforce non-empty guard.
             const cardsResult = await this.dataSource.listListCards(list.id);
-            if (Result.isSuccess(cardsResult) && cardsResult.success.length > 0) {
-              return { key: k, outcome: 'non-empty-folder' as const };
+            if (Result.isFailure(cardsResult)) {
+              return { key: k, outcome: 'failed' as const, error: cardsResult.failure };
             }
+            if (cardsResult.success.length > 0) return { key: k, outcome: 'non-empty-folder' as const };
             // Archive (soft-delete) the list.
             const archive = await this.dataSource.archiveList(list.id);
             return Result.isSuccess(archive)
@@ -482,7 +529,12 @@ export class TrelloStorageRepository extends StorageRepository {
     options: ListAtomsOptions,
   ): Effect.Effect<{ summaries: ReadonlyArray<AtomSummary>, aggregateTotal: number }, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
-      const all = yield* collectAtomSummariesWithDepth(folderKey, key => this.listFolderLevel(key), options.depth);
+      const lists = yield* liftResult(this.dataSource.listBoardLists());
+      const all = yield* collectAtomSummariesWithDepth(
+        folderKey,
+        key => this.listFolderLevel(lists, key),
+        options.depth,
+      );
       const sorted = [...all].sort((a, b) => naturalCompare(a.key, b.key));
       const aggregateTotal = sorted.length;
       return { summaries: applyPagination(sorted, options.pagination), aggregateTotal };
@@ -490,11 +542,11 @@ export class TrelloStorageRepository extends StorageRepository {
   }
 
   private listFolderLevel(
+    lists: readonly TrelloList[],
     folderKey: string,
   ): Effect.Effect<AtomSummary[], ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const k = stripSlashes(folderKey);
-      const lists = yield* liftResult(this.dataSource.listBoardLists());
       const summaries: AtomSummary[] = [];
 
       // Files from the list whose name matches folderKey (or __root__ for root).
@@ -560,7 +612,8 @@ export class TrelloStorageRepository extends StorageRepository {
       },
       pagination: {
         supported: true,
-        description: 'In-memory slicing over Trello card listings; native cursor pagination not yet pushed down.',
+        description:
+          'In-memory slicing over Trello card listings, read in full; native cursor pagination not pushed down.',
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,

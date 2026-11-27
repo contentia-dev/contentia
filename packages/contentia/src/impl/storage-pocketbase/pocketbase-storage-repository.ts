@@ -11,6 +11,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -66,6 +67,36 @@ const TYPE_FILE = 'file';
 const TYPE_FOLDER = 'folder';
 
 /**
+ * cyrb53: a 53-bit string hash, as hex. Not cryptographic; it only has to
+ * tell two contents apart when PocketBase stamps both with the same
+ * `updated` millisecond.
+ */
+const fingerprint = (text: string): string => {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
+  h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
+  h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+};
+
+/**
+ * The revision of a file record: its `updated` autodate plus a fingerprint
+ * of its stored content. `updated` alone has millisecond resolution, so two
+ * writes in the same millisecond would share it.
+ */
+const revisionOf = (record: PocketBaseRecord): string => {
+  const hash = fingerprint(String(record.content ?? ''));
+  return typeof record.updated === 'string' ? `${record.updated}#${hash}` : hash;
+};
+
+/**
  * A {@link StorageRepository} backed by [PocketBase](https://pocketbase.io):
  * a single self-hosted binary, SQLite under the hood, REST + JWT on the wire.
  *
@@ -96,6 +127,12 @@ const TYPE_FOLDER = 'folder';
  *     type       SELECT  values: file, folder
  *     extension  TEXT
  *     content    TEXT
+ *
+ * `metadata.revisionId` is the record's `updated` autodate plus a
+ * fingerprint of its content. `updateObject` with a `revisionId` compares it
+ * with the current record before the `PATCH` and fails with
+ * `VersionMismatchError` when they differ. PocketBase has no conditional
+ * update, so a write landing between that read and the `PATCH` still wins.
  *
  * Runtime-agnostic — only depends on `fetch`. Caller owns JWT refresh via
  * `auth.tokenProvider`.
@@ -215,7 +252,7 @@ export class PocketBaseStorageRepository extends StorageRepository {
           createdAt: typeof found.created === 'string' ? found.created : undefined,
           updatedAt: typeof found.updated === 'string' ? found.updated : undefined,
           content,
-          metadata: { extension, revisionId: typeof found.updated === 'string' ? found.updated : undefined },
+          metadata: { extension, revisionId: revisionOf(found) },
         } satisfies StorageObject;
       })
     );
@@ -302,10 +339,7 @@ export class PocketBaseStorageRepository extends StorageRepository {
           createdAt: typeof record.created === 'string' ? record.created : undefined,
           updatedAt: typeof record.updated === 'string' ? record.updated : undefined,
           content: create.content,
-          metadata: {
-            extension,
-            revisionId: typeof record.updated === 'string' ? record.updated : undefined,
-          },
+          metadata: { extension, revisionId: revisionOf(record) },
         } satisfies StorageObject;
       })
     );
@@ -317,6 +351,12 @@ export class PocketBaseStorageRepository extends StorageRepository {
         const existing = yield* liftResult(this.findExistingFile(update.key));
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
+        }
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && revisionOf(existing) !== expected) {
+          return yield* Effect.fail(
+            new VersionMismatchError(`Object "${update.key}" changed since revision ${expected}`),
+          );
         }
         if (update.content) {
           const extension = String(existing.extension ?? this.defaultFileExtension);
@@ -375,16 +415,17 @@ export class PocketBaseStorageRepository extends StorageRepository {
           }
 
           if (direct.success?.type === TYPE_FOLDER) {
-            const children = yield* Effect.result(liftResult(this.dataSource.list(
+            // One child is enough to refuse: `findOne` asks for one record
+            // and skips the count, instead of paging through every child.
+            const child = yield* Effect.result(liftResult(this.dataSource.findOne(
               `parent = ${escapePbFilterValue(trimmed)}`,
-              { perPage: 1 },
             )));
-            if (Result.isFailure(children)) {
-              yield* emit.recoverableError(children.failure);
+            if (Result.isFailure(child)) {
+              yield* emit.recoverableError(child.failure);
               skipped += 1;
               continue;
             }
-            if (children.success.length > 0) {
+            if (child.success !== null) {
               yield* emit.recoverableError(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
               skipped += 1;
               continue;

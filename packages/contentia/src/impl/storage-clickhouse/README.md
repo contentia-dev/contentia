@@ -55,7 +55,8 @@ await repo.removeAtoms(['notes/hello']).collect();
 
 The table name is interpolated into the SQL, so the constructor throws `BadRequestError` for a name
 that doesn't match `^[A-Za-z_][A-Za-z0-9_]*$`. Values travel as `{name:Type}` query parameters,
-except the path list of a delete, which is sent as escaped string literals.
+written in ClickHouse's escaped text format (the exported `formatQueryParam` does this), except the
+path list of a delete, which is sent as escaped string literals.
 
 ## Auth
 
@@ -88,19 +89,22 @@ ORDER BY (type, parent, name);
 ```
 
 `ReplacingMergeTree(version)` keeps, per `ORDER BY` key, the row with the highest `version`. The
-repository writes `version = Date.now()`, so two writes to the same key in the same millisecond tie.
+repository writes `Date.now()` for a new row and, for a write to an existing one, the larger of
+`Date.now()` and the current version plus one, so every write gets a higher version.
+
+`DELETE FROM … SETTINGS lightweight_deletes_sync = 2` needs ClickHouse 24.4 or later.
 
 ## Operation mapping
 
 | Contentia operation         | ClickHouse                                                                                                    |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `getObject(key)`            | `SELECT … FROM table FINAL WHERE type = 'file' AND parent = {parent:String} AND name = {name:String} LIMIT 1` |
-| `createObject(key, …)`      | 1 × probe + 1 × `INSERT INTO table FORMAT JSONEachRow` with an NDJSON body + readback                         |
-| `updateObject(key, …)`      | 1 × probe + 1 × `INSERT` of the row with a newer `version` + readback                                         |
-| `createOrUpdateObject`      | 1 × probe + 1 × `INSERT` + readback                                                                           |
-| `createFolder(key)`         | 1 × `INSERT` of a `folder` row + readback                                                                     |
-| `removeAtoms([k₁…kₙ])`      | n × probe + 1 × `DELETE FROM table WHERE type = 'file' AND path IN (…) SETTINGS mutations_sync = 1`           |
-| `listAtomSummaries(folder)` | 1 × `SELECT … FROM table FINAL WHERE parent = {parent:String}` per folder level                               |
+| `createObject(key, …)`      | 1 × probe + 1 × folder lookup + 1 × `INSERT INTO table FORMAT JSONEachRow` (NDJSON body) + readback           |
+| `updateObject(key, …)`      | 1 × probe + 1 × `INSERT` of the row with a higher `version` + readback                                        |
+| `createOrUpdateObject`      | `updateObject` when the object exists, `createObject` otherwise                                               |
+| `createFolder(key)`         | 1 × folder lookup + 1 × `INSERT` of the missing `folder` rows + readback                                      |
+| `removeAtoms([k₁…kₙ])`      | probes per key + 1 × `DELETE FROM table WHERE (type, path) IN (…) SETTINGS lightweight_deletes_sync = 2`      |
+| `listAtomSummaries(folder)` | `SELECT … FROM table FINAL WHERE parent = {parent:String} ORDER BY type, name LIMIT … OFFSET …` per level     |
 | `getCapabilities()`         | no I/O                                                                                                        |
 
 SQL travels in the `query` URL parameter and `INSERT` rows travel in the body as NDJSON
@@ -109,22 +113,36 @@ exported for code that talks to the same tables directly.
 
 ## Behaviour notes
 
-- **Deletes.** `removeAtoms` removes all resolved objects with one lightweight `DELETE` sent with
-  `mutations_sync = 1`, so it has been applied when the call returns. Storage is reclaimed on a
-  later background merge. Only objects can be removed: folder keys, like missing keys, are skipped
-  with a recoverable `NotFoundError`.
-- **Folders.** Listings show folders that have a `folder` row. `createObject` does not insert one
-  for its parent, so use `createFolder` for every folder that should appear in a listing.
-  `getFolder` also succeeds for a folder with no row as long as something sits directly inside it.
-- **`revisionId`** is the row's `version`. Writes are unconditional, so the last writer wins.
-  ClickHouse has no unique constraint either: `createObject` checks for an existing object first,
-  but two concurrent creates both succeed and the higher `version` wins.
+- **Folders.** Folders are rows. `createObject`, `createOrUpdateObject` and `createFolder` look up
+  the folders above the key in one query and insert the missing ones in the same `INSERT` as the new
+  row; existing folder rows are left as they are. `getFolder` also succeeds for a folder with no row
+  as long as something sits directly inside it. Listing a folder that doesn't exist completes empty,
+  with no warning.
+- **Deletes.** `removeAtoms` removes objects and empty folders with one lightweight `DELETE` sent
+  with `lightweight_deletes_sync = 2`, so the rows are gone on every replica when the call returns.
+  Storage is reclaimed on a later background merge. A folder with something inside it is skipped
+  with a recoverable `ForbiddenError`, the root likewise, and a missing key with a recoverable
+  `NotFoundError`. If the `DELETE` fails, every key in it is skipped with that error. The emptiness
+  check and the `DELETE` are separate statements, so an object created inside a folder in between is
+  left without its folder row.
+- **Revisions.** `metadata.revisionId` is the row's `version`. `updateObject` with a
+  `metadata.revisionId` that isn't the current version fails with `VersionMismatchError`. ClickHouse
+  has no compare-and-set, so the check and the `INSERT` are separate statements: two concurrent
+  updates from the same revision can both pass, and the higher `version` wins. Likewise there is no
+  unique constraint: `createObject` checks for an existing object first, but two concurrent creates
+  both succeed.
+- **`UInt64` values.** `version` is read whether the server writes 64-bit integers as JSON numbers
+  or as strings (`output_format_json_quote_64bit_integers`).
+- **Listings page.** Each folder level is read in pages of 1000 rows until a page comes back empty,
+  so a server profile with `max_result_rows` and `result_overflow_mode = 'break'` can't truncate a
+  listing. Listings load the whole folder before applying the caller's pagination.
 - **`FINAL` costs read performance.** Every read merges on the fly. For heavy read traffic, put a
   materialized view or a cache in front.
-- **Buffered reads.** The data source reads the whole NDJSON response before parsing it, and
-  listings load the full folder before paginating.
-- **Errors.** HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, 404 → `NotFoundError`, 429 →
-  `TooManyRequestsError`, 5xx or an unreachable server → `ServiceUnavailableError`, anything else or
-  an unparseable response → `InternalError`.
+- **Buffered reads.** The data source reads the whole NDJSON response before parsing it.
+- **Errors.** HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, 429 →
+  `TooManyRequestsError`, 5xx or an unreachable server → `ServiceUnavailableError`. A 404 means an
+  unknown endpoint, table, database or setting, never a missing key, so it is an `InternalError`, as
+  is anything else or an unparseable response. Stored content that its serializer can't parse fails
+  with `InvalidData`. Only an empty result is a `NotFoundError`.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full listing. Cursor
   pagination and `subscribeChanges` are not supported.

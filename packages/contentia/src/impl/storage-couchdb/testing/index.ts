@@ -4,14 +4,27 @@ import { CouchDbDataSource, type StorageDoc } from '../couchdb-datasource.js';
 import { CouchDbStorageRepository } from '../couchdb-storage-repository.js';
 
 // ---------------------------------------------------------------------------
-// In-memory CouchDB mock — per-instance state so every makeRepo() call gets
+// In-memory CouchDB fake — per-instance state so every makeRepo() call gets
 // a fully isolated document store.
+//
+// Endpoints:
+//
+//   HEAD /db/{id}                  → 200 with ETag _rev / 404
+//   GET  /db/{id}                  → full doc or 404
+//   PUT  /db/{id}                  → create or update; 409 when the _rev isn't
+//                                    the current one (including a _rev for a
+//                                    missing doc, or none for an existing one)
+//   POST /db/_find {selector}      → Mango query, default limit 25
+//   POST /db/_bulk_docs {docs}     → per-doc writes, same conflict rule
+//
+// The Mango evaluator handles exactly the operators the repository emits:
+// plain field equality, $or, $and, $in and $eq.
 // ---------------------------------------------------------------------------
 
-const BASE = 'https://couch.contract.test/cms';
-const USER = 'admin';
-const PASS = 'password';
-const expectedAuth = `Basic ${btoa(`${USER}:${PASS}`)}`;
+export const COUCH_BASE = 'https://couch.contract.test/cms';
+export const COUCH_USER = 'admin';
+export const COUCH_PASS = 'password';
+const expectedAuth = `Basic ${btoa(`${COUCH_USER}:${COUCH_PASS}`)}`;
 
 type Predicate = (doc: StorageDoc) => boolean;
 
@@ -63,8 +76,23 @@ const makeSelector = (selector: Record<string, unknown>): Predicate => {
   return doc => subs.every(p => p(doc));
 };
 
-const createMockCouchDb = () => {
-  const docs = new Map<string, StorageDoc & { _rev: string }>();
+const conflict = (): Response =>
+  new Response(JSON.stringify({ error: 'conflict', reason: 'Document update conflict.' }), {
+    status: 409,
+    headers: { 'content-type': 'application/json' },
+  });
+
+export interface InMemoryCouchDb {
+  readonly fetch: typeof fetch;
+  /** Live documents keyed by `_id`. */
+  readonly docs: Map<string, StorageDoc>;
+  /** How many `_find` and `_bulk_docs` requests were made. */
+  readonly calls: { find: number, bulkDocs: number };
+}
+
+export const createInMemoryCouchDb = (): InMemoryCouchDb => {
+  const docs = new Map<string, StorageDoc>();
+  const calls = { find: 0, bulkDocs: 0 };
   let revCounter = 0;
 
   const nextRev = (oldRev?: string): string => {
@@ -83,6 +111,7 @@ const createMockCouchDb = () => {
     const path = url.pathname.replace(/^\/cms\/?/, '');
 
     if (method === 'POST' && path === '_find') {
+      calls.find += 1;
       const body = JSON.parse(init?.body as string) as {
         selector: Record<string, unknown>,
         limit?: number,
@@ -109,6 +138,7 @@ const createMockCouchDb = () => {
     }
 
     if (method === 'POST' && path === '_bulk_docs') {
+      calls.bulkDocs += 1;
       const body = JSON.parse(init?.body as string) as {
         docs: Array<Partial<StorageDoc> & { _id: string, _rev?: string, _deleted?: boolean }>,
       };
@@ -123,7 +153,7 @@ const createMockCouchDb = () => {
           return { id: doc._id, rev: nextRev(current._rev), ok: true };
         }
         const current = docs.get(doc._id);
-        if (current && current._rev !== doc._rev) {
+        if (current?._rev !== doc._rev) {
           return { id: doc._id, error: 'conflict', reason: 'Document update conflict.' };
         }
         const newRev = nextRev(current?._rev);
@@ -158,13 +188,8 @@ const createMockCouchDb = () => {
       if (method === 'PUT') {
         const body = JSON.parse(init?.body as string) as Partial<StorageDoc> & { _rev?: string };
         const current = docs.get(id);
+        if (current?._rev !== body._rev) return conflict();
         if (current) {
-          if (body._rev !== current._rev) {
-            return new Response(JSON.stringify({ error: 'conflict', reason: 'Document update conflict.' }), {
-              status: 409,
-              headers: { 'content-type': 'application/json' },
-            });
-          }
           const newRev = nextRev(current._rev);
           docs.set(id, { ...(body as StorageDoc), _id: id, _rev: newRev });
           return new Response(JSON.stringify({ id, rev: newRev, ok: true }), {
@@ -184,7 +209,7 @@ const createMockCouchDb = () => {
     return new Response('not found', { status: 404 });
   };
 
-  return fetchImpl;
+  return { fetch: fetchImpl, docs, calls };
 };
 
 const serializerRegistry = {
@@ -199,11 +224,11 @@ export const couchdbContractCase: StorageContractCase = {
   name: 'CouchDbStorageRepository',
   missingFolderBehavior: 'silent',
   async makeRepo(): Promise<CouchDbStorageRepository> {
-    const fetchImpl = createMockCouchDb();
+    const couch = createInMemoryCouchDb();
     const ds = new CouchDbDataSource({
-      auth: { basic: { username: USER, password: PASS } },
-      url: BASE,
-      fetch: fetchImpl,
+      auth: { basic: { username: COUCH_USER, password: COUCH_PASS } },
+      url: COUCH_BASE,
+      fetch: couch.fetch,
     });
     return new CouchDbStorageRepository({
       dataSource: ds,

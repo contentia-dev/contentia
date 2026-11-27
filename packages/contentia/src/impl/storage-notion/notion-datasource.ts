@@ -6,6 +6,7 @@ import {
   ConflictError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
@@ -61,11 +62,146 @@ export interface NotionPageSummary {
   readonly lastEditedTime?: string;
 }
 
+// ---------------------------------------------------------------------------
+// Request limits (https://developers.notion.com/reference/request-limits)
+// ---------------------------------------------------------------------------
+//
+// Where the docs leave the unit open, these take the stricter reading:
+// characters are UTF-16 code units, and rich text items count towards the
+// per-request element limit alongside blocks.
+
+/** Characters per rich text `text.content`. */
+const TEXT_CONTENT_LIMIT = 2000;
+/** Elements per array: rich text items in a block, blocks in `children`. */
+const ARRAY_LIMIT = 100;
+/** Block elements per request. */
+const REQUEST_ELEMENT_LIMIT = 1000;
+/** Bytes of `children` per request. Notion caps the whole payload at 500KB; the rest is headroom. */
+const REQUEST_CHILDREN_BYTES = 450_000;
+/**
+ * Longest paragraph text in code units. 100 items of at least 1999 each (an
+ * item ends one early rather than split a surrogate pair) always fit.
+ */
+const PARAGRAPH_LENGTH_LIMIT = ARRAY_LIMIT * (TEXT_CONTENT_LIMIT - 1);
+/** Longest paragraph text as escaped JSON, leaving room for the item and block wrappers. */
+const PARAGRAPH_BYTE_LIMIT = REQUEST_CHILDREN_BYTES - 10_000;
+
+interface ParagraphInput {
+  readonly object: 'block';
+  readonly type: 'paragraph';
+  readonly paragraph: {
+    readonly rich_text: ReadonlyArray<{ readonly type: 'text', readonly text: { readonly content: string } }>,
+  };
+}
+
+const encoder = new TextEncoder();
+
+/** UTF-8 size of a value as JSON. */
+const jsonBytes = (value: unknown): number => encoder.encode(JSON.stringify(value)).length;
+
+const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff;
+
+/** Cut text into contents of at most 2000 code units, never between the halves of a surrogate pair. */
+const splitTextContent = (text: string): string[] => {
+  const pieces: string[] = [];
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + TEXT_CONTENT_LIMIT, text.length);
+    if (end < text.length && isHighSurrogate(text.charCodeAt(end - 1))) end -= 1;
+    pieces.push(text.slice(start, end));
+    start = end;
+  }
+  return pieces;
+};
+
+const paragraphOf = (text: string): ParagraphInput => ({
+  object: 'block',
+  type: 'paragraph',
+  paragraph: { rich_text: splitTextContent(text).map(content => ({ type: 'text', text: { content } })) },
+});
+
+/**
+ * Lay a body out as paragraph blocks within Notion's limits. Reads join
+ * paragraphs with `\n`, so a paragraph only ends at a `\n` in the body, and
+ * lines share a paragraph while they fit. A single line too long for one
+ * paragraph fails with `InvalidData`: splitting it would add a newline on
+ * read. An empty body is no blocks.
+ */
+export const paragraphsForBody = (body: string): ContentiaResult<ParagraphInput[]> => {
+  if (body === '') return Result.succeed([]);
+  const paragraphs: ParagraphInput[] = [];
+  let lines: string[] = [];
+  let length = 0;
+  let bytes = 0;
+  for (const line of body.split('\n')) {
+    // The line's escaped size inside a JSON string, without the quotes.
+    const lineBytes = jsonBytes(line) - 2;
+    if (line.length > PARAGRAPH_LENGTH_LIMIT || lineBytes > PARAGRAPH_BYTE_LIMIT) {
+      return Result.fail(
+        new InvalidData(
+          `Notion can't store a line of ${line.length} characters: one paragraph holds at most `
+            + `${PARAGRAPH_LENGTH_LIMIT} characters and ${PARAGRAPH_BYTE_LIMIT} bytes`,
+        ),
+      );
+    }
+    // A joining `\n` is one code unit, and two bytes escaped.
+    if (
+      lines.length > 0 && length + 1 + line.length <= PARAGRAPH_LENGTH_LIMIT
+      && bytes + 2 + lineBytes <= PARAGRAPH_BYTE_LIMIT
+    ) {
+      lines.push(line);
+      length += 1 + line.length;
+      bytes += 2 + lineBytes;
+      continue;
+    }
+    if (lines.length > 0) paragraphs.push(paragraphOf(lines.join('\n')));
+    lines = [line];
+    length = line.length;
+    bytes = lineBytes;
+  }
+  paragraphs.push(paragraphOf(lines.join('\n')));
+  return Result.succeed(paragraphs);
+};
+
+/** Group blocks into `children` arrays that each fit one request. */
+const requestBatches = (blocks: ReadonlyArray<ParagraphInput>): ParagraphInput[][] => {
+  const batches: ParagraphInput[][] = [];
+  let batch: ParagraphInput[] = [];
+  let elements = 0;
+  let bytes = 0;
+  for (const block of blocks) {
+    const blockElements = 1 + block.paragraph.rich_text.length;
+    const blockBytes = jsonBytes(block) + 1; // and its comma
+    const full = batch.length === ARRAY_LIMIT
+      || elements + blockElements > REQUEST_ELEMENT_LIMIT
+      || bytes + blockBytes > REQUEST_CHILDREN_BYTES;
+    if (batch.length > 0 && full) {
+      batches.push(batch);
+      batch = [];
+      elements = 0;
+      bytes = 0;
+    }
+    batch.push(block);
+    elements += blockElements;
+    bytes += blockBytes;
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches;
+};
+
 const safeText = async (response: Response): Promise<string> => {
   try {
     return await response.text();
   } catch {
     return '';
+  }
+};
+
+/** Parse a 2xx body; a body that isn't JSON is an `InternalError`, never a thrown defect. */
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed((await response.json()) as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`Notion returned a body that is not JSON for ${context}`, { cause }));
   }
 };
 
@@ -113,7 +249,7 @@ const titleOfPage = (page: { properties?: Record<string, unknown> }): string => 
 };
 
 /**
- * Talks the [Notion API](https://developers.notion.com) over `fetch`. Two
+ * Talks the [Notion API](https://developers.notion.com) over `fetch`. Three
  * concerns this datasource handles for the repository:
  *
  * 1. **Pagination.** Notion's `start_cursor`/`next_cursor` cursor model is
@@ -122,6 +258,9 @@ const titleOfPage = (page: { properties?: Record<string, unknown> }): string => 
  *    `child_page` block in the parent's children. This data source returns
  *    them as `NotionPageSummary` objects so the repository can pretend pages
  *    and folders are first-class.
+ * 3. **Request limits.** A body is written as paragraph blocks of at most 100
+ *    rich text items of 2000 characters, sent at most 100 blocks and about
+ *    450KB per request, so a long body takes several requests.
  */
 export class NotionDataSource {
   private readonly fetchImpl: typeof fetch;
@@ -178,13 +317,15 @@ export class NotionDataSource {
     }
     if (response.status === 404) return Result.succeed(null);
     if (!response.ok) return errorForResponse(response.status, await safeText(response), pageId);
-    const page = (await response.json()) as {
+    const parsed = await readJson<{
       id: string,
       archived?: boolean,
       created_time?: string,
       last_edited_time?: string,
       properties?: Record<string, unknown>,
-    };
+    }>(response, pageId);
+    if (Result.isFailure(parsed)) return Result.fail(parsed.failure);
+    const page = parsed.success;
     return Result.succeed({
       id: page.id,
       title: titleOfPage(page),
@@ -215,9 +356,10 @@ export class NotionDataSource {
         return Result.fail(new NotFoundError(`Notion page not found: ${pageId}`));
       }
       if (!response.ok) return errorForResponse(response.status, await safeText(response), pageId);
-      const data = (await response.json()) as { results: NotionBlock[], next_cursor?: string };
-      out.push(...data.results);
-      cursor = data.next_cursor ?? undefined;
+      const data = await readJson<{ results: NotionBlock[], next_cursor?: string | null }>(response, pageId);
+      if (Result.isFailure(data)) return Result.fail(data.failure);
+      out.push(...data.success.results);
+      cursor = data.success.next_cursor ?? undefined;
     } while (cursor);
     return Result.succeed(out);
   }
@@ -255,30 +397,28 @@ export class NotionDataSource {
   }
 
   /**
-   * Create a child page under `parentPageId` with the given title. Optionally
-   * attach a single paragraph block carrying `body` as plain text — that's how
-   * the repository persists object content.
+   * Create a child page under `parentPageId` with the given title and,
+   * optionally, `body` as its paragraphs. The page is created with as many
+   * blocks as fit one request and the rest are appended; if an append fails
+   * the half-written page is archived again. A body that can't be laid out
+   * fails with `InvalidData` before any request.
    */
   async createChildPage(
     parentPageId: string,
     title: string,
-    body?: string,
+    body = '',
   ): Promise<ContentiaResult<NotionPageSummary>> {
+    const paragraphs = paragraphsForBody(body);
+    if (Result.isFailure(paragraphs)) return Result.fail(paragraphs.failure);
+    const [first = [], ...rest] = requestBatches(paragraphs.success);
+
     const payload: Record<string, unknown> = {
       parent: { page_id: parentPageId },
       properties: {
         title: { title: [{ type: 'text', text: { content: title } }] },
       },
     };
-    if (body !== undefined && body !== '') {
-      payload.children = [
-        {
-          object: 'block',
-          type: 'paragraph',
-          paragraph: { rich_text: [{ type: 'text', text: { content: body } }] },
-        },
-      ];
-    }
+    if (first.length > 0) payload.children = first;
     let response: Response;
     try {
       response = await this.request('POST', '/pages', { body: payload });
@@ -286,28 +426,39 @@ export class NotionDataSource {
       return Result.fail(new ServiceUnavailableError('Notion unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), title);
-    const created = (await response.json()) as {
-      id: string,
-      created_time?: string,
-      last_edited_time?: string,
-    };
-    return Result.succeed({
-      id: created.id,
+    const created = await readJson<{ id: string, created_time?: string, last_edited_time?: string }>(
+      response,
       title,
-      hasChildren: body !== undefined && body !== '',
+    );
+    if (Result.isFailure(created)) return Result.fail(created.failure);
+
+    for (const batch of rest) {
+      const appended = await this.appendBlocks(created.success.id, batch);
+      if (Result.isFailure(appended)) {
+        await this.archivePage(created.success.id);
+        return Result.fail(appended.failure);
+      }
+    }
+    return Result.succeed({
+      id: created.success.id,
+      title,
+      hasChildren: paragraphs.success.length > 0,
       archived: false,
-      createdTime: created.created_time,
-      lastEditedTime: created.last_edited_time,
+      createdTime: created.success.created_time,
+      lastEditedTime: created.success.last_edited_time,
     });
   }
 
   /**
    * Replace a page's body. Notion doesn't expose a "replace blocks" call, so
-   * we delete every existing block child via `archived: true` and append a
-   * fresh paragraph. Not the most efficient — but it's atomic enough for
-   * single-paragraph storage objects.
+   * this archives every existing block child except child pages, then
+   * appends `body` as fresh paragraphs. It is not atomic: a failure part-way
+   * leaves the page with part of its old or new body. A body that can't be
+   * laid out fails with `InvalidData` before anything is archived.
    */
   async replacePageBody(pageId: string, body: string): Promise<ContentiaResult<void>> {
+    const paragraphs = paragraphsForBody(body);
+    if (Result.isFailure(paragraphs)) return Result.fail(paragraphs.failure);
     const blocks = await this.listBlockChildren(pageId);
     if (Result.isFailure(blocks)) return Result.fail(blocks.failure);
     for (const block of blocks.success) {
@@ -315,23 +466,33 @@ export class NotionDataSource {
       const deleted = await this.archiveBlock(block.id);
       if (Result.isFailure(deleted)) return Result.fail(deleted.failure);
     }
-    return this.appendParagraph(pageId, body);
+    return this.appendBatches(pageId, paragraphs.success);
   }
 
-  /** Append a single paragraph block to a page. */
-  async appendParagraph(pageId: string, body: string): Promise<ContentiaResult<void>> {
+  /** Append `body` to a page as paragraph blocks, in as many requests as the limits need. */
+  async appendBody(pageId: string, body: string): Promise<ContentiaResult<void>> {
+    const paragraphs = paragraphsForBody(body);
+    if (Result.isFailure(paragraphs)) return Result.fail(paragraphs.failure);
+    return this.appendBatches(pageId, paragraphs.success);
+  }
+
+  private async appendBatches(
+    pageId: string,
+    paragraphs: ReadonlyArray<ParagraphInput>,
+  ): Promise<ContentiaResult<void>> {
+    for (const batch of requestBatches(paragraphs)) {
+      const appended = await this.appendBlocks(pageId, batch);
+      if (Result.isFailure(appended)) return appended;
+    }
+    return Result.succeed(undefined);
+  }
+
+  /** One `PATCH /blocks/{id}/children` with blocks that fit one request. */
+  private async appendBlocks(pageId: string, children: ReadonlyArray<ParagraphInput>): Promise<ContentiaResult<void>> {
     let response: Response;
     try {
       response = await this.request('PATCH', `/blocks/${encodeURIComponent(pageId)}/children`, {
-        body: {
-          children: [
-            {
-              object: 'block',
-              type: 'paragraph',
-              paragraph: { rich_text: [{ type: 'text', text: { content: body } }] },
-            },
-          ],
-        },
+        body: { children },
       });
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Notion unreachable', { cause }));

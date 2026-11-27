@@ -1,175 +1,18 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
-import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-
-import { mongodbContractCase } from './testing/index.js';
-
 import {
-  type Filter,
-  type MongoCollectionLike,
-  MongoDataSource,
-  type PipelineStage,
-  type StorageDoc,
-} from './mongodb-datasource.js';
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
+import { runStorageRepositoryContract } from 'contentia/storage/testing';
+import { beforeEach, describe, expect, it } from 'vitest';
+
+import { InMemoryMongoCollection, mongodbContractCase } from './testing/index.js';
+
+import { type Filter, MongoDataSource, type PipelineStage, type StorageDoc } from './mongodb-datasource.js';
 import { MongoStorageRepository } from './mongodb-storage-repository.js';
-
-// ---------------------------------------------------------------------------
-// In-memory MongoDB mock. Implements `MongoCollectionLike` over a plain Map.
-//
-// The filter evaluator handles exactly the operator subset the repository
-// emits:
-//   - plain equality:                   {field: value}
-//   - $in:                               {field: {$in: [...]}}
-//   - implicit $and (multiple fields):  {f1: v1, f2: v2}
-//
-// The aggregation pipeline evaluator handles:
-//   - $match  (reuses the filter evaluator)
-//   - $sort
-//   - $project (exclusion only — {field: 0})
-//   - $limit / $skip
-// ---------------------------------------------------------------------------
-
-let store: Map<string, StorageDoc>;
-let aggregateCount = 0;
-let deleteManyCount = 0;
-let findOneCount = 0;
-
-// ---- Filter evaluator ----------------------------------------------------
-
-type Predicate = (doc: StorageDoc) => boolean;
-
-const valueMatches = (docVal: unknown, expected: unknown): boolean => {
-  if (expected && typeof expected === 'object' && !Array.isArray(expected)) {
-    const ops = expected as Record<string, unknown>;
-    for (const [op, opVal] of Object.entries(ops)) {
-      if (op === '$in' && Array.isArray(opVal)) {
-        if (!opVal.includes(docVal)) return false;
-      } else if (op === '$eq') {
-        if (docVal !== opVal) return false;
-      } else if (op === '$ne') {
-        if (docVal === opVal) return false;
-      } else {
-        throw new Error(`unsupported filter op: ${op}`);
-      }
-    }
-    return true;
-  }
-  return docVal === expected;
-};
-
-const makeFilterPredicate = (filter: Filter): Predicate => {
-  const subs: Predicate[] = [];
-  for (const [k, v] of Object.entries(filter)) {
-    subs.push(doc => valueMatches((doc as unknown as Record<string, unknown>)[k], v));
-  }
-  return doc => subs.every(p => p(doc));
-};
-
-// ---- Pipeline evaluator --------------------------------------------------
-
-const evaluatePipeline = (
-  docs: StorageDoc[],
-  pipeline: PipelineStage[],
-): StorageDoc[] => {
-  let working = [...docs];
-  for (const stage of pipeline) {
-    if ('$match' in stage) {
-      const pred = makeFilterPredicate(stage.$match);
-      working = working.filter(pred);
-    } else if ('$sort' in stage) {
-      const [field, dir] = Object.entries(stage.$sort)[0]!;
-      working.sort((a, b) => {
-        const va = String((a as unknown as Record<string, unknown>)[field] ?? '');
-        const vb = String((b as unknown as Record<string, unknown>)[field] ?? '');
-        return dir === 1 ? va.localeCompare(vb) : vb.localeCompare(va);
-      });
-    } else if ('$project' in stage) {
-      working = working.map(doc => {
-        const out: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(doc)) {
-          // Only exclusion ({field: 0}) is supported here — matches the
-          // repository's actual usage.
-          if (stage.$project[k] === 0) continue;
-          out[k] = v;
-        }
-        return out as unknown as StorageDoc;
-      });
-    } else if ('$limit' in stage) {
-      working = working.slice(0, stage.$limit);
-    } else if ('$skip' in stage) {
-      working = working.slice(stage.$skip);
-    }
-  }
-  return working;
-};
-
-// ---- Collection implementation -------------------------------------------
-
-class MockCollection implements MongoCollectionLike<StorageDoc> {
-  async findOne(filter: Filter): Promise<StorageDoc | null> {
-    findOneCount += 1;
-    const pred = makeFilterPredicate(filter);
-    for (const doc of store.values()) if (pred(doc)) return { ...doc };
-    return null;
-  }
-
-  async insertOne(doc: StorageDoc) {
-    if (store.has(doc._id)) {
-      // Mongo signals duplicate key with code 11000.
-      const err = Object.assign(new Error(`E11000 duplicate key error: ${doc._id}`), { code: 11000 });
-      throw err;
-    }
-    store.set(doc._id, { ...doc });
-    return { insertedId: doc._id, acknowledged: true };
-  }
-
-  async replaceOne(filter: Filter, doc: StorageDoc, options?: { upsert?: boolean }) {
-    const pred = makeFilterPredicate(filter);
-    let matched = 0;
-    for (const [id, d] of store) {
-      if (pred(d)) {
-        store.set(id, { ...doc, _id: id });
-        matched = 1;
-        break;
-      }
-    }
-    if (matched === 0 && options?.upsert) {
-      store.set(doc._id, { ...doc });
-      return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: doc._id };
-    }
-    return { matchedCount: matched, modifiedCount: matched };
-  }
-
-  async deleteMany(filter: Filter) {
-    deleteManyCount += 1;
-    const pred = makeFilterPredicate(filter);
-    let deletedCount = 0;
-    for (const [id, doc] of [...store]) {
-      if (pred(doc)) {
-        store.delete(id);
-        deletedCount += 1;
-      }
-    }
-    return { deletedCount };
-  }
-
-  async countDocuments(filter: Filter): Promise<number> {
-    const pred = makeFilterPredicate(filter);
-    let n = 0;
-    for (const doc of store.values()) if (pred(doc)) n += 1;
-    return n;
-  }
-
-  aggregate(pipeline: PipelineStage[]) {
-    aggregateCount += 1;
-    const snapshot = [...store.values()];
-    return {
-      async toArray() {
-        return evaluatePipeline(snapshot, pipeline);
-      },
-    };
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Minimal test serializer registry.
@@ -190,25 +33,29 @@ const serializerRegistry = {
 
 const PAGE = { offset: 0, limit: 100 };
 
-const makeRepo = (): MongoStorageRepository => {
-  const collection = new MockCollection();
-  const dataSource = new MongoDataSource({ collection });
-  return new MongoStorageRepository({
-    dataSource,
+/** What the driver throws when it can't reach the server. */
+const networkError = (): Error => Object.assign(new Error('connection refused'), { name: 'MongoNetworkError' });
+
+let collection: InMemoryMongoCollection;
+
+const makeRepo = (c: InMemoryMongoCollection = collection): MongoStorageRepository =>
+  new MongoStorageRepository({
+    dataSource: new MongoDataSource({ collection: c }),
     serializerRegistry: serializerRegistry as never,
     defaultFileExtension: 'md',
   });
+
+const failureOf = async (task: PromiseLike<unknown>): Promise<unknown> => {
+  try {
+    await task;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected the task to fail, and it succeeded');
 };
 
 beforeEach(() => {
-  store = new Map();
-  aggregateCount = 0;
-  deleteManyCount = 0;
-  findOneCount = 0;
-});
-
-afterEach(() => {
-  store.clear();
+  collection = new InMemoryMongoCollection();
 });
 
 describe('MongoStorageRepository', () => {
@@ -220,7 +67,7 @@ describe('MongoStorageRepository', () => {
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
 
-    const stored = store.get('notes/hello.md');
+    const stored = collection.store.get('notes/hello.md');
     expect(stored).toMatchObject({
       type: 'file',
       parent: 'notes',
@@ -245,6 +92,23 @@ describe('MongoStorageRepository', () => {
     ).rejects.toThrow(/already exists/i);
   });
 
+  it('createObject writes a folder document for every ancestor', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/leaf', content: { body: 'x' } }));
+    expect(collection.store.get('a')).toMatchObject({ type: 'folder', parent: '', name: 'a' });
+    expect(collection.store.get('a/b')).toMatchObject({ type: 'folder', parent: 'a', name: 'b' });
+
+    // A second object under the same folders finds them already there.
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/other', content: { body: 'y' } }));
+    expect([...collection.store.values()].filter(d => d.type === 'folder')).toHaveLength(2);
+  });
+
+  it('createFolder writes its ancestors too', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'x/y/z' }));
+    expect([...collection.store.keys()].sort()).toEqual(['x', 'x/y', 'x/y/z']);
+  });
+
   it('updateObject overwrites in place; getObject reads back', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(
@@ -253,9 +117,67 @@ describe('MongoStorageRepository', () => {
     await ContentiaTask.runPromise(
       repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
     );
-    expect(store.get('notes/x.md')?.content).toBe('b');
+    expect(collection.store.get('notes/x.md')?.content).toBe('b');
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/x'));
     expect(fetched.content).toEqual({ body: 'b' });
+  });
+
+  it('updateObject with a stale metadata.revisionId fails with VersionMismatchError', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+
+    const error = await failureOf(ContentiaTask.runPromise(
+      repo.updateObject({ key: 'notes/x', content: { body: 'c' }, metadata: created.metadata }),
+    ));
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(collection.store.get('notes/x.md')?.content).toBe('b');
+  });
+
+  it('updateObject fails with VersionMismatchError when a write lands between its read and its replace', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+
+    // A concurrent writer bumps the revision right after updateObject's read.
+    class RacingCollection extends InMemoryMongoCollection {
+      override async findOne(filter: Filter): Promise<StorageDoc | null> {
+        const doc = await super.findOne(filter);
+        const stored = this.store.get('notes/x.md')!;
+        this.store.set('notes/x.md', { ...stored, content: 'theirs', revision: (stored.revision ?? 0) + 1 });
+        return doc;
+      }
+    }
+    const racing = new RacingCollection();
+    for (const [id, doc] of collection.store) racing.store.set(id, doc);
+
+    const error = await failureOf(ContentiaTask.runPromise(
+      makeRepo(racing).updateObject({ key: 'notes/x', content: { body: 'mine' } }),
+    ));
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(racing.store.get('notes/x.md')?.content).toBe('theirs');
+  });
+
+  it('updateObject updates a file document that has no revision field and starts its counter', async () => {
+    collection.store.set('legacy.md', { _id: 'legacy.md', type: 'file', parent: '', name: 'legacy', content: 'a' });
+    const repo = makeRepo();
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'legacy', content: { body: 'b' } }));
+    expect(updated.content).toEqual({ body: 'b' });
+    expect(updated.metadata?.revisionId).toBe('1');
+  });
+
+  it('createOrUpdateObject bumps the revision of an existing object', async () => {
+    const repo = makeRepo();
+    const first = await ContentiaTask.runPromise(
+      repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    const second = await ContentiaTask.runPromise(
+      repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
+    );
+    expect(first.metadata?.revisionId).toBe('1');
+    expect(second.metadata?.revisionId).toBe('2');
+    expect(second.content).toEqual({ body: 'b' });
   });
 
   it('removeAtoms packs into a single deleteMany({_id: {$in: ...}}) call', async () => {
@@ -265,15 +187,16 @@ describe('MongoStorageRepository', () => {
         repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
       );
     }
-    deleteManyCount = 0;
+    collection.calls.deleteMany = 0;
     const removed = await ContentiaStream.runPromiseCollect(
       repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
     );
     expect(removed.done).toEqual({ removed: 3, skipped: 0 });
     expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
     // The distinctive single-roundtrip property — irrespective of N.
-    expect(deleteManyCount).toBe(1);
-    expect(store.size).toBe(0);
+    expect(collection.calls.deleteMany).toBe(1);
+    // Only the `notes` folder document is left.
+    expect([...collection.store.keys()]).toEqual(['notes']);
   });
 
   it('removeAtoms reports missing keys as skipped', async () => {
@@ -298,11 +221,10 @@ describe('MongoStorageRepository', () => {
     expect(removed.done).toEqual({ removed: 1, skipped: 0 });
     expect(removed.data).toEqual(['my-folder']);
     expect(removed.recoverableErrors.length).toBe(0);
-    expect(store.has('my-folder')).toBe(false);
+    expect(collection.store.has('my-folder')).toBe(false);
   });
 
   it('removeAtoms emits ForbiddenError for a non-empty folder key (LCMS-184)', async () => {
-    const { ForbiddenError } = await import('contentia/core');
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'my-folder' }));
     await ContentiaTask.runPromise(
@@ -316,6 +238,56 @@ describe('MongoStorageRepository', () => {
     expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
   });
 
+  it('removeAtoms emits ForbiddenError for a folder that has children but no document', async () => {
+    collection.store.set('bare/child.md', { _id: 'bare/child.md', type: 'file', parent: 'bare', name: 'child' });
+    const removed = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['bare']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+  });
+
+  it('removeAtoms fails, and deletes nothing, when a child probe fails', async () => {
+    await ContentiaTask.runPromise(makeRepo().createFolder({ type: 'folder', key: 'my-folder' }));
+    await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'my-folder/child', content: { body: 'x' } }),
+    );
+    class Unreachable extends InMemoryMongoCollection {
+      override async countDocuments(): Promise<number> {
+        throw networkError();
+      }
+    }
+    const failing = new Unreachable();
+    for (const [id, doc] of collection.store) failing.store.set(id, doc);
+
+    const error = await failureOf(ContentiaStream.runPromiseCollect(makeRepo(failing).removeAtoms(['my-folder'])));
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+    expect(failing.store.has('my-folder')).toBe(true);
+  });
+
+  it('removeAtoms fails, and deletes nothing, when a file probe fails', async () => {
+    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'a', content: { body: 'a' } }));
+    class Unreachable extends InMemoryMongoCollection {
+      override async findOne(): Promise<StorageDoc | null> {
+        throw networkError();
+      }
+    }
+    const failing = new Unreachable();
+    for (const [id, doc] of collection.store) failing.store.set(id, doc);
+
+    const error = await failureOf(ContentiaStream.runPromiseCollect(makeRepo(failing).removeAtoms(['a'])));
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+    expect(failing.store.has('a.md')).toBe(true);
+  });
+
+  it('getAtom propagates a failed lookup instead of reporting the key missing', async () => {
+    class Unreachable extends InMemoryMongoCollection {
+      override async countDocuments(): Promise<number> {
+        throw networkError();
+      }
+    }
+    const error = await failureOf(ContentiaTask.runPromise(makeRepo(new Unreachable()).getAtom('anything')));
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+
   it('listAtomSummaries dispatches an aggregation pipeline; suppresses content', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
@@ -323,11 +295,11 @@ describe('MongoStorageRepository', () => {
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes/sub' }));
 
     // Sniff the pipeline used.
-    aggregateCount = 0;
+    collection.calls.aggregate = 0;
     const collected = await ContentiaStream.runPromiseCollect(
       repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
     );
-    expect(aggregateCount).toBe(1);
+    expect(collection.calls.aggregate).toBe(1);
     const types = collected.data.reduce((acc, s) => {
       acc[s.key] = s.type;
       return acc;
@@ -342,18 +314,13 @@ describe('MongoStorageRepository', () => {
   it('aggregation pipeline includes the $project: {content: 0} stage', async () => {
     // Intercept the pipeline stages handed to the collection.
     const captured: PipelineStage[][] = [];
-    class SnoopCollection extends MockCollection {
+    class SnoopCollection extends InMemoryMongoCollection {
       override aggregate(pipeline: PipelineStage[]) {
         captured.push(pipeline);
         return super.aggregate(pipeline);
       }
     }
-    const ds = new MongoDataSource({ collection: new SnoopCollection() });
-    const repo = new MongoStorageRepository({
-      dataSource: ds,
-      serializerRegistry: serializerRegistry as never,
-      defaultFileExtension: 'md',
-    });
+    const repo = makeRepo(new SnoopCollection());
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'x', content: { body: 'x' } }),
     );
@@ -384,18 +351,15 @@ describe('MongoStorageRepository', () => {
   it('createFolder creates an explicit folder document', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    expect(store.get('empty')).toMatchObject({ type: 'folder', parent: '', name: 'empty' });
+    expect(collection.store.get('empty')).toMatchObject({ type: 'folder', parent: '', name: 'empty' });
 
     const folder = await ContentiaTask.runPromise(repo.getFolder('empty'));
     expect(folder.type).toBe('folder');
   });
 
-  it('getFolder also recognises a folder via descendants (implicit)', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'x' } }),
-    );
-    const folder = await ContentiaTask.runPromise(repo.getFolder('notes'));
+  it('getFolder also recognises a folder that has children but no document', async () => {
+    collection.store.set('notes/x.md', { _id: 'notes/x.md', type: 'file', parent: 'notes', name: 'x' });
+    const folder = await ContentiaTask.runPromise(makeRepo().getFolder('notes'));
     expect(folder.type).toBe('folder');
   });
 

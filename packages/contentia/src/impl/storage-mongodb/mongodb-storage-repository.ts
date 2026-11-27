@@ -10,6 +10,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -71,6 +72,15 @@ const splitPath = (key: string): { parent: string, name: string } => {
   return { parent: k.slice(0, last), name: k.slice(last + 1) };
 };
 
+/** `'a/b/c'` → `['a', 'a/b', 'a/b/c']`; `''` → `[]`. */
+const folderChain = (folder: string): string[] => {
+  const segments = stripSlashes(folder).split('/').filter(s => s !== '');
+  return segments.map((_, i) => segments.slice(0, i + 1).join('/'));
+};
+
+const revisionIdOf = (doc: StorageDoc): string | undefined =>
+  doc.revision === undefined ? undefined : String(doc.revision);
+
 /**
  * A {@link StorageRepository} backed by a single MongoDB collection.
  *
@@ -92,8 +102,16 @@ const splitPath = (key: string): { parent: string, name: string } => {
  *    Atlas Data API shims, in-memory mocks, and the native driver all
  *    satisfy it.
  *
+ *  - **Folder documents for every ancestor.** Creating an object or folder
+ *    inserts a folder document for each missing ancestor (a duplicate key
+ *    means it is already there), so listings show the whole tree.
+ *
+ *  - **Revision counter.** File documents carry a `revision` that every
+ *    content write bumps with a `replaceOne` filtered on the revision it
+ *    read; `metadata.revisionId` is that counter.
+ *
  *  - **Two round-trips for multi-key removal.** `removeAtoms(N)` issues N
- *    parallel `findOne` calls (one per key, fanned out via `Promise.all`) to
+ *    parallel `findOne` calls (one per key) to
  *    resolve each path to its `_id` and detect missing keys, then issues a
  *    single `deleteMany({_id: {$in: [...]}})` to remove the found documents.
  *    Two observable round-trips total; no aggregate is involved.
@@ -173,6 +191,30 @@ export class MongoStorageRepository extends StorageRepository {
     return parent === '' ? `${name}.${extension}` : `${parent}/${name}.${extension}`;
   }
 
+  /**
+   * Insert a folder document for each key that has none, top-down. A
+   * duplicate key means the folder already exists; any other failure fails.
+   */
+  private ensureFolders(keys: readonly string[]): Effect.Effect<void, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      for (const key of keys) {
+        const { parent, name } = splitPath(key);
+        const now = new Date().toISOString();
+        const inserted = yield* Effect.result(liftResult(this.dataSource.insertOne({
+          _id: key,
+          type: TYPE_FOLDER,
+          parent,
+          name,
+          createdAt: now,
+          updatedAt: now,
+        })));
+        if (Result.isFailure(inserted) && !(inserted.failure instanceof EntryAlreadyExistsError)) {
+          return yield* Effect.fail(inserted.failure);
+        }
+      }
+    });
+  }
+
   // ───────────────────────── contract methods ─────────────────────────
 
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
@@ -192,7 +234,7 @@ export class MongoStorageRepository extends StorageRepository {
           createdAt: doc.createdAt ?? new Date(0).toISOString(),
           updatedAt: doc.updatedAt ?? new Date(0).toISOString(),
           content,
-          metadata: { extension, revisionId: doc._id },
+          metadata: { extension, revisionId: revisionIdOf(doc) },
         } satisfies StorageObject;
       })
     );
@@ -235,9 +277,9 @@ export class MongoStorageRepository extends StorageRepository {
         const { parent, name } = splitPath(this.stripExtension(key));
         const doc = yield* liftResult(this.dataSource.findFileDoc(parent, name));
         if (doc) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit).pipe(
+          Effect.mapError(e => e instanceof NotFoundError ? new NotFoundError(`MongoDB path not found: ${key}`) : e),
+        );
       })
     );
   }
@@ -265,6 +307,7 @@ export class MongoStorageRepository extends StorageRepository {
         const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
         const now = new Date().toISOString();
 
+        yield* this.ensureFolders(folderChain(parent));
         yield* liftResult(this.dataSource.insertOne({
           _id: this.fileId(create.key, extension),
           type: TYPE_FILE,
@@ -272,6 +315,7 @@ export class MongoStorageRepository extends StorageRepository {
           name,
           extension,
           content: serialized,
+          revision: 1,
           createdAt: now,
           updatedAt: now,
         }));
@@ -288,14 +332,28 @@ export class MongoStorageRepository extends StorageRepository {
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`MongoDB document not found: ${update.key}`));
         }
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && expected !== revisionIdOf(existing)) {
+          return yield* Effect.fail(
+            new VersionMismatchError(
+              `MongoDB document ${update.key} is at revision ${revisionIdOf(existing)}, not ${expected}`,
+            ),
+          );
+        }
         if (update.content) {
           const extension = existing.extension ?? this.defaultFileExtension;
           const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
-          yield* liftResult(this.dataSource.upsert({
+          const replaced = yield* liftResult(this.dataSource.replaceAtRevision({
             ...existing,
             content: serialized,
+            revision: (existing.revision ?? 0) + 1,
             updatedAt: new Date().toISOString(),
-          }));
+          }, existing.revision));
+          if (!replaced) {
+            return yield* Effect.fail(
+              new VersionMismatchError(`MongoDB document ${update.key} changed while it was being updated`),
+            );
+          }
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -307,22 +365,13 @@ export class MongoStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const existing = yield* liftResult(this.dataSource.findFileDoc(parent, name));
-        const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
-        const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
-          : '';
-        const now = new Date().toISOString();
-        yield* liftResult(this.dataSource.upsert({
-          _id: this.fileId(create.key, extension),
-          type: TYPE_FILE,
-          parent,
-          name,
-          extension,
-          content: serialized,
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-        }));
-        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
+        if (existing) {
+          return yield* ContentiaTask.runValueForwarding(
+            this.updateObject({ key: create.key, content: create.content, metadata: create.metadata }),
+            emit,
+          );
+        }
+        return yield* ContentiaTask.runValueForwarding(this.createObject(create), emit);
       })
     );
   }
@@ -332,19 +381,7 @@ export class MongoStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(folderCreate.key);
         if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
-        const { parent, name } = splitPath(k);
-        const existing = yield* liftResult(this.dataSource.findById(k));
-        const now = new Date().toISOString();
-        if (!existing) {
-          yield* liftResult(this.dataSource.insertOne({
-            _id: k,
-            type: TYPE_FOLDER,
-            parent,
-            name,
-            createdAt: now,
-            updatedAt: now,
-          }));
-        }
+        yield* this.ensureFolders(folderChain(k));
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
     );
@@ -362,51 +399,34 @@ export class MongoStorageRepository extends StorageRepository {
           return { removed: 0, skipped: skipped0 };
         }
 
-        // ── Round-trip 1: resolve every key to its _id via a single `findOne`
-        //    per key. (Mongo doesn't have a single batch lookup that returns
-        //    rows in the same order we asked.) We use Promise.all so it's
-        //    one observable wall-clock round trip's worth of latency, but
-        //    technically N driver calls.
-        const docs = yield* Effect.promise(async () => {
-          const results = await Promise.all(cleanKeys.map(async k => {
-            const { parent, name } = splitPath(this.stripExtension(k));
-            const r = await this.dataSource.findFileDoc(parent, name);
-            return { key: k, doc: Result.isSuccess(r) ? r.success : null };
-          }));
-          return results;
-        });
+        // ── Round-trip 1: resolve every key to its file document, one
+        //    `findOne` per key in parallel. A failed lookup fails the whole
+        //    removal before anything is deleted.
+        const fileProbes = yield* Effect.forEach(cleanKeys, key => {
+          const { parent, name } = splitPath(this.stripExtension(key));
+          return Effect.map(liftResult(this.dataSource.findFileDoc(parent, name)), doc => ({ key, doc }));
+        }, { concurrency: 'unbounded' });
 
-        const found = docs.filter(d => d.doc !== null) as Array<{ key: string, doc: StorageDoc }>;
-        const fileMissing = docs.filter(d => d.doc === null).map(d => d.key);
+        const found = fileProbes.flatMap(p => p.doc ? [p.doc] : []);
+        const fileMissing = fileProbes.filter(p => p.doc === null).map(p => p.key);
 
-        // ── Round-trip 1b: for keys with no matching file, probe for folders.
-        interface FolderProbeResult {
-          key: string;
-          explicit: StorageDoc | null;
-          hasChildren: boolean;
-        }
-        const folderProbes = yield* Effect.promise(async (): Promise<FolderProbeResult[]> => {
-          return Promise.all(fileMissing.map(async k => {
-            const explicitResult = await this.dataSource.findById(k);
-            const explicit = Result.isSuccess(explicitResult) && explicitResult.success?.type === TYPE_FOLDER
-              ? explicitResult.success
-              : null;
-            let hasChildren = false;
-            if (explicit) {
-              const childResult = await this.dataSource.hasDescendants(k);
-              hasChildren = Result.isSuccess(childResult) ? childResult.success : false;
-            }
-            return { key: k, explicit, hasChildren };
-          }));
-        });
+        // ── Round-trip 1b: for keys with no matching file, probe for a folder
+        //    document and for children. A folder with children is non-empty
+        //    whether or not it has a document of its own.
+        const folderProbes = yield* Effect.forEach(fileMissing, key =>
+          Effect.gen({ self: this }, function*() {
+            const doc = yield* liftResult(this.dataSource.findById(key));
+            const hasChildren = yield* liftResult(this.dataSource.hasDescendants(key));
+            return { key, folder: doc?.type === TYPE_FOLDER ? doc : null, hasChildren };
+          }), { concurrency: 'unbounded' });
 
-        const emptyFolders = folderProbes.filter(p => p.explicit !== null && !p.hasChildren) as Array<
-          FolderProbeResult & { explicit: StorageDoc }
-        >;
-        const nonEmptyFolders = folderProbes.filter(p => p.explicit !== null && p.hasChildren);
-        const trulyMissing = folderProbes.filter(p => p.explicit === null);
+        const emptyFolders = folderProbes.flatMap(p =>
+          p.folder !== null && !p.hasChildren ? [{ key: p.key, folder: p.folder }] : []
+        );
+        const nonEmptyFolders = folderProbes.filter(p => p.hasChildren);
+        const trulyMissing = folderProbes.filter(p => p.folder === null && !p.hasChildren);
 
-        const foundIds = found.map(d => d.doc._id);
+        const foundIds = found.map(doc => doc._id);
 
         // ── Round-trip 2: one `deleteMany({_id: {$in: [...]}})` — atomic,
         //    independent of N.
@@ -414,19 +434,18 @@ export class MongoStorageRepository extends StorageRepository {
           yield* liftResult(this.dataSource.deleteByIds(foundIds));
         }
 
-        // ── Round-trip 3: delete empty folder records one by one.
-        const folderIdsToDelete = emptyFolders.map(ef => ef.explicit._id);
+        // ── Round-trip 3: one more `deleteMany` for the empty folder documents.
+        const folderIdsToDelete = emptyFolders.map(ef => ef.folder._id);
         if (folderIdsToDelete.length > 0) {
           yield* liftResult(this.dataSource.deleteByIds(folderIdsToDelete));
         }
 
         let removed = 0;
         let skipped = skipped0;
-        for (const { key, doc } of found) {
+        for (const doc of found) {
           const callerKey = doc.parent === '' ? doc.name : `${doc.parent}/${doc.name}`;
           yield* emit.data(callerKey);
           removed += 1;
-          void key;
         }
         for (const ef of emptyFolders) {
           yield* emit.data(ef.key);

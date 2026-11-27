@@ -79,24 +79,25 @@ which surfaces as `EntryAlreadyExistsError`.
 
 ```
 (:ContentiaFile { path: "notes/hello.md", parent: "notes", name: "hello",
-                  extension: "md", content: "...", createdAt, updatedAt })
+                  extension: "md", content: "...", revision: 1, createdAt, updatedAt })
   -[:CHILD_OF]->
 (:ContentiaFolder { path: "notes", parent: "", name: "notes", createdAt, updatedAt })
 ```
 
-Root-level nodes have no outgoing `[:CHILD_OF]` relationship.
+Root-level nodes have no outgoing `[:CHILD_OF]` relationship. Every other node is linked to its
+parent folder, and every folder above it exists and is linked the same way.
 
 ## Operation mapping
 
-| Contentia operation               | Cypher                                                                                 |
-| --------------------------------- | -------------------------------------------------------------------------------------- |
-| `getObject(key)`                  | `MATCH (f:ContentiaFile {parent, name}) RETURN f LIMIT 1`                              |
-| `createObject`                    | probe, then one `tx/commit`: `CREATE` the file, `MERGE` the parent folder and the edge |
-| `updateObject`                    | probe, then `MATCH (f) SET f.content = $content, f.updatedAt = $now`                   |
-| `createOrUpdateObject`            | probe, then `updateObject` or `createObject`                                           |
-| `createFolder(key)`               | one `tx/commit`: `MERGE` the folder, `MERGE` its parent folder and the edge            |
-| `listAtoms` / `listAtomSummaries` | `MATCH (p:ContentiaFolder {path: $parent})<-[:CHILD_OF]-(c) RETURN c`                  |
-| `removeAtoms(keys)`               | one probe per key, then one `tx/commit` with a `DETACH DELETE` per file                |
+| Contentia operation               | Cypher                                                                                                    |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `getObject(key)`                  | `MATCH (f:ContentiaFile {parent, name}) RETURN f LIMIT 1`                                                 |
+| `createObject`                    | probe, then one `tx/commit`: `CREATE` the file, `MERGE` each folder above it with its edge, link the file |
+| `updateObject`                    | probe, then `MATCH (f) WHERE f.revision = $expected SET f.content = …, f.revision = f.revision + 1`       |
+| `createOrUpdateObject`            | probe, then `updateObject` or `createObject`                                                              |
+| `createFolder(key)`               | one `tx/commit`: `MERGE` the folder and each folder above it, each with its edge                          |
+| `listAtoms` / `listAtomSummaries` | `MATCH (p:ContentiaFolder {path: $parent})<-[:CHILD_OF]-(c) RETURN c`                                     |
+| `removeAtoms(keys)`               | one probe per key, then one `tx/commit` with a `DETACH DELETE` per file                                   |
 
 ## Behaviour notes
 
@@ -105,10 +106,16 @@ Root-level nodes have no outgoing `[:CHILD_OF]` relationship.
 - **Listings.** `listAtoms` reads each listed object with `getObject`. Listing a folder that doesn't
   exist completes empty with `total: 0`.
 - **Removal.** `DETACH DELETE` removes a node together with its relationships. Empty folders are
-  deleted too. A non-empty folder is skipped with a recoverable `ForbiddenError`, a missing key with
-  a recoverable `NotFoundError`.
-- **`revisionId`.** `metadata.revisionId` is `<fileLabel>:<path>`. It stays the same when the object
-  is updated. Neo4j's `elementId()` is not used because it is not stable across restores.
+  deleted too. A folder with a file or a sub-folder in it is skipped with a recoverable
+  `ForbiddenError`, a missing key with a recoverable `NotFoundError`. Only nodes with the
+  repository's labels count as children.
+- **`revisionId`** is the file node's `revision` counter: 1 on create, raised by one on every
+  update. `updateObject` fails with `VersionMismatchError` when a `metadata.revisionId` you pass is
+  not the current revision. The check is a `WHERE` on the revision in the same statement as the
+  write, so an update that lands between the repository's read and its write is caught too. A node
+  written by something else, without `revision`, has no `revisionId` until its first update.
+- **Lookups.** A failed request is never read as "not found": `getObject`, `createObject`,
+  `removeAtoms` and the rest fail with its error.
 - **HTTP only.** Bolt, Neo4j's binary protocol, is not supported; it needs the official
   `neo4j-driver`. Every `tx/commit` returns its full result set in one response.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the Cypher result rows; `SKIP`
@@ -125,6 +132,7 @@ Root-level nodes have no outgoing `[:CHILD_OF]` relationship.
 | 429                                                       | `TooManyRequestsError`    |
 | 5xx                                                       | `ServiceUnavailableError` |
 | other non-2xx                                             | `InternalError`           |
+| body that isn't JSON                                      | `InternalError`           |
 | 200 with `ConstraintValidationFailed` or "already exists" | `EntryAlreadyExistsError` |
 | 200 with `EntityNotFound`                                 | `NotFoundError`           |
 | 200 with any other Cypher error                           | `InternalError`           |

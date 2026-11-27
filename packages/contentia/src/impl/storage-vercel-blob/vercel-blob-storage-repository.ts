@@ -8,7 +8,7 @@ import {
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
-  InternalError,
+  ForbiddenError,
   InvalidData,
   NotFoundError,
 } from 'contentia/core';
@@ -66,6 +66,18 @@ const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, C
 
 const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
+/** Entries per list call; the API's maximum. */
+const LIST_PAGE_SIZE = 1000;
+
+/** A resolved object: its pathname, extension, blob URL, ETag and upload time. */
+interface ResolvedKey {
+  readonly pathname: string;
+  readonly extension: string;
+  readonly url: string;
+  readonly etag?: string;
+  readonly uploadedAt: string;
+}
+
 /**
  * A {@link StorageRepository} backed by [Vercel Blob](https://vercel.com/docs/storage/vercel-blob).
  *
@@ -75,16 +87,18 @@ const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
  *   - **No native delete-by-pathname.** Deletes go through `POST /delete`
  *     with the *URL* in the body, not the pathname. The repository therefore
  *     resolves keys → URLs via `list({prefix})`, then ships every URL in
- *     **one** `POST /delete` body, making `removeAtoms(N)` a single
- *     round-trip regardless of N.
+ *     **one** `POST /delete` body, so `removeAtoms(N)` makes a single
+ *     delete request regardless of N.
  *   - **No delimiter parameter on list.** Unlike S3's `ListObjectsV2`
  *     `Delimiter: '/'`, Vercel Blob's list always returns deep-nested
  *     results. Subfolder grouping is reconstructed client-side from the
  *     pathname segment after the prefix.
  *
- * `addRandomSuffix=0` is hard-coded on every upload — Contentia owns the key,
- * and a random suffix would break overwrite. Empty folders use `.keep`
- * placeholders, same as the S3/R2 implementations.
+ * `x-add-random-suffix: 0` is sent on every upload — Contentia owns the key,
+ * and a random suffix would break overwrite. Creates send
+ * `x-allow-overwrite: 0`, so a concurrent create can't replace a blob;
+ * updates send `1`. Empty folders use `.keep` placeholders, same as the
+ * S3/R2 implementations.
  */
 export class VercelBlobStorageRepository extends StorageRepository {
   private readonly dataSource: VercelBlobDataSource;
@@ -175,43 +189,67 @@ export class VercelBlobStorageRepository extends StorageRepository {
   // ─────────────── extension-free key resolution ───────────────
 
   /**
-   * Find the live `pathname` (with extension) and its blob URL for an
-   * extension-free key. Single `list({prefix: key.})` call — Vercel returns
-   * the URL inline, so no second HEAD is needed.
+   * Find the live `pathname` (with extension), blob URL and ETag for an
+   * extension-free key: `list({prefix: key.})`, paged through `cursor` until
+   * a pathname `<key>.<registered extension>` turns up. Vercel returns the
+   * URL inline, so no second HEAD is needed. A failed listing fails the
+   * probe: it is not a missing key.
    */
-  private async resolveKey(
-    key: string,
-  ): Promise<{ pathname: string, extension: string, url: string } | null> {
-    const base = this.stripExtension(stripSlashes(key));
-    const fullPrefix = this.fullPath(base) + '.';
-    const result = await this.dataSource.list({ prefix: fullPrefix });
-    if (Result.isFailure(result)) {
-      // List failure is observable in resolveKey only as "not found"; the
-      // explicit error path goes through `getObject` which re-runs list.
+  private resolveKey(key: string): Effect.Effect<ResolvedKey | null, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const base = this.stripExtension(stripSlashes(key));
+      const fullPrefix = this.fullPath(base) + '.';
+      let cursor: string | undefined;
+      do {
+        const page = yield* liftResult(this.dataSource.list({ prefix: fullPrefix, cursor, limit: LIST_PAGE_SIZE }));
+        for (const entry of page.blobs) {
+          const tail = entry.pathname.slice(fullPrefix.length);
+          if (tail.includes('/')) continue; // entry is in a subfolder, not the key itself
+          if (this.availableExtensions.includes(tail)) {
+            return {
+              pathname: entry.pathname,
+              extension: tail,
+              url: entry.url,
+              etag: entry.etag,
+              uploadedAt: entry.uploadedAt,
+            };
+          }
+        }
+        cursor = page.hasMore ? page.cursor : undefined;
+      } while (cursor);
       return null;
-    }
-    for (const entry of result.success.blobs) {
-      const tail = entry.pathname.slice(fullPrefix.length);
-      if (tail.includes('/')) continue; // entry is in a subfolder, not the key itself
-      if (this.availableExtensions.includes(tail)) {
-        return { pathname: entry.pathname, extension: tail, url: entry.url };
+    });
+  }
+
+  /** Up to `limit` entries under `<key>/`. */
+  private listUnder(key: string, limit: number): Effect.Effect<VercelBlobListEntry[], ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const fullPrefix = this.fullPath(key);
+      const search = fullPrefix === '' ? '' : `${fullPrefix}/`;
+      const page = yield* liftResult(this.dataSource.list({ prefix: search, limit }));
+      return page.blobs;
+    });
+  }
+
+  /**
+   * Resolve one `removeAtoms` key to the URL to delete: the object's blob, or
+   * the `.keep` of an empty folder. A folder holding anything besides its
+   * `.keep` is refused with a `ForbiddenError`; a key that is neither fails
+   * with `NotFoundError`.
+   */
+  private urlToRemove(key: string): Effect.Effect<string, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const resolved = yield* this.resolveKey(key);
+      if (resolved) return resolved.url;
+      const entries = yield* this.listUnder(key, 2);
+      const placeholder = this.fullPath(pathCombine(key, '.keep'));
+      if (entries.some(entry => entry.pathname !== placeholder)) {
+        return yield* Effect.fail(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
       }
-    }
-    return null;
-  }
-
-  /** Direct existence probe — for `isFile`. */
-  private async hasKey(key: string): Promise<boolean> {
-    return (await this.resolveKey(key)) !== null;
-  }
-
-  /** Directory probe: any entry under `prefix/`. */
-  private async hasDirectory(key: string): Promise<boolean> {
-    const fullPrefix = this.fullPath(key);
-    const search = fullPrefix === '' ? '' : `${fullPrefix}/`;
-    const result = await this.dataSource.list({ prefix: search, limit: 1 });
-    if (Result.isFailure(result)) return false;
-    return result.success.blobs.length > 0;
+      const keep = entries[0];
+      if (!keep) return yield* Effect.fail(new NotFoundError(`Vercel Blob object not found: ${key}`));
+      return keep.url;
+    });
   }
 
   // ─────────────────────── contract methods ───────────────────────
@@ -219,7 +257,7 @@ export class VercelBlobStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const resolved = yield* Effect.promise(() => this.resolveKey(key));
+        const resolved = yield* this.resolveKey(key);
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`Vercel Blob object not found: ${key}`));
         }
@@ -228,15 +266,16 @@ export class VercelBlobStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`Vercel Blob URL gone: ${key}`));
         }
         const content = yield* Effect.promise(() => this.deserialize(resolved.extension, body.body));
-        const now = new Date();
         const callerKey = this.stripExtension(this.relativePath(resolved.pathname));
         return {
           type: 'object',
           key: callerKey,
-          createdAt: now.toISOString(),
-          updatedAt: now.toISOString(),
+          // Vercel keeps one upload time per blob, and an overwrite moves it.
+          createdAt: resolved.uploadedAt,
+          updatedAt: resolved.uploadedAt,
           content,
-          metadata: { extension: resolved.extension, revisionId: resolved.url },
+          // The blob URL stays the same across overwrites; the ETag doesn't.
+          metadata: { extension: resolved.extension, revisionId: resolved.etag },
         } satisfies StorageObject;
       })
     );
@@ -245,7 +284,7 @@ export class VercelBlobStorageRepository extends StorageRepository {
   getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(() =>
       Effect.gen({ self: this }, function*() {
-        const exists = yield* Effect.promise(() => this.hasDirectory(key));
+        const exists = (yield* this.listUnder(key, 1)).length > 0;
         if (!exists) {
           return yield* Effect.fail(new NotFoundError(`Vercel Blob folder not found: ${key || '<root>'}`));
         }
@@ -263,11 +302,9 @@ export class VercelBlobStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const isFile = yield* Effect.promise(() => this.hasKey(key));
+        const isFile = (yield* this.resolveKey(key)) !== null;
         if (isFile) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const isDir = yield* Effect.promise(() => this.hasDirectory(key));
-        if (isDir) return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -278,7 +315,7 @@ export class VercelBlobStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.resolveKey(create.key));
+        const existing = yield* this.resolveKey(create.key);
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -290,7 +327,7 @@ export class VercelBlobStorageRepository extends StorageRepository {
         const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
         const path = `${this.fullPath(this.stripExtension(create.key))}.${extension}`;
         yield* liftResult(
-          this.dataSource.put(path, serialized, { contentType: contentTypeFor(extension) }),
+          this.dataSource.put(path, serialized, { contentType: contentTypeFor(extension), allowOverwrite: false }),
         );
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
@@ -300,7 +337,7 @@ export class VercelBlobStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const resolved = yield* Effect.promise(() => this.resolveKey(update.key));
+        const resolved = yield* this.resolveKey(update.key);
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`Vercel Blob object not found: ${update.key}`));
         }
@@ -309,6 +346,7 @@ export class VercelBlobStorageRepository extends StorageRepository {
           yield* liftResult(
             this.dataSource.put(resolved.pathname, serialized, {
               contentType: contentTypeFor(resolved.extension),
+              allowOverwrite: true,
             }),
           );
         }
@@ -320,7 +358,7 @@ export class VercelBlobStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveKey(create.key));
+        const existing = yield* this.resolveKey(create.key);
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
           ? yield* Effect.promise(() => this.serialize(extension, create.content!))
@@ -329,7 +367,7 @@ export class VercelBlobStorageRepository extends StorageRepository {
           ? existing.pathname
           : `${this.fullPath(this.stripExtension(create.key))}.${extension}`;
         yield* liftResult(
-          this.dataSource.put(path, serialized, { contentType: contentTypeFor(extension) }),
+          this.dataSource.put(path, serialized, { contentType: contentTypeFor(extension), allowOverwrite: true }),
         );
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
@@ -341,44 +379,44 @@ export class VercelBlobStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         // Vercel Blob is path-flat; an empty folder is implied by a `.keep` placeholder.
         const path = this.fullPath(pathCombine(folderCreate.key, '.keep'));
-        yield* liftResult(this.dataSource.put(path, '', { contentType: 'text/plain' }));
+        yield* liftResult(this.dataSource.put(path, '', { contentType: 'text/plain', allowOverwrite: true }));
         return yield* ContentiaTask.runValueForwarding(this.getFolder(folderCreate.key), emit);
       })
     );
   }
 
+  /**
+   * Resolve every key to a URL (an object's blob, or an empty folder's
+   * `.keep`), then delete them all in one `POST /delete`. A missing key, a
+   * non-empty folder and a failed lookup are each a recoverable error and a
+   * skip; if the delete request fails, every key in it is.
+   */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        // Resolve every key to its URL, partitioning into found / not-found.
-        const resolved = yield* Effect.promise(async () => {
-          const out: Array<{ key: string, resolved: { url: string, key: string } | null }> = [];
-          for (const k of keys) {
-            const r = await this.resolveKey(k);
-            out.push({
-              key: k,
-              resolved: r ? { url: r.url, key: this.stripExtension(this.relativePath(r.pathname)) } : null,
-            });
+        const found: Array<{ key: string, url: string }> = [];
+        let skipped = 0;
+        for (const key of keys) {
+          const url = yield* Effect.result(this.urlToRemove(key));
+          if (Result.isSuccess(url)) {
+            found.push({ key: stripSlashes(key), url: url.success });
+          } else {
+            yield* emit.recoverableError(url.failure);
+            skipped += 1;
           }
-          return out;
-        });
-
-        const found = resolved.filter(r => r.resolved !== null) as Array<
-          { key: string, resolved: { url: string, key: string } }
-        >;
-        const missing = resolved.filter(r => r.resolved === null);
+        }
 
         // Single POST /delete with every URL — one round-trip regardless of N.
         if (found.length > 0) {
-          yield* liftResult(this.dataSource.deleteByUrls(found.map(r => r.resolved.url)));
+          const deleted = yield* Effect.result(liftResult(this.dataSource.deleteByUrls(found.map(f => f.url))));
+          if (Result.isFailure(deleted)) {
+            yield* emit.recoverableError(deleted.failure);
+            return { removed: 0, skipped: skipped + found.length };
+          }
         }
 
-        for (const f of found) yield* emit.data(f.resolved.key);
-        for (const m of missing) {
-          yield* emit.recoverableError(new NotFoundError(`Vercel Blob object not found: ${m.key}`));
-        }
-
-        return { removed: found.length, skipped: missing.length };
+        for (const f of found) yield* emit.data(f.key);
+        return { removed: found.length, skipped };
       })
     );
   }
@@ -444,7 +482,7 @@ export class VercelBlobStorageRepository extends StorageRepository {
       const allEntries: VercelBlobListEntry[] = [];
       let cursor: string | undefined;
       do {
-        const page = yield* liftResult(this.dataSource.list({ prefix: search, cursor, limit: 1000 }));
+        const page = yield* liftResult(this.dataSource.list({ prefix: search, cursor, limit: LIST_PAGE_SIZE }));
         allEntries.push(...page.blobs);
         cursor = page.hasMore ? page.cursor : undefined;
       } while (cursor);
@@ -497,7 +535,8 @@ export class VercelBlobStorageRepository extends StorageRepository {
       },
       pagination: {
         supported: true,
-        description: 'In-memory slicing over Vercel Blob list pages; native cursor pagination is not surfaced.',
+        description:
+          'Listings follow the list cursor to the end, then slice offset/page in memory; no cursor pagination.',
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
@@ -518,7 +557,3 @@ const contentTypeFor = (extension: string): string => {
   };
   return map[extension] ?? 'application/octet-stream';
 };
-
-// Cap unused imports — InternalError lives here in case future extensions
-// surface non-NotFound failures from resolveKey.
-void InternalError;

@@ -1,12 +1,12 @@
 import * as Result from 'effect/Result';
 
-import type { ContentiaResult } from 'contentia/core';
+import type { ContentiaError, ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
+  ConflictError,
   EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
-  NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
 } from 'contentia/core';
@@ -28,10 +28,12 @@ import {
 //      carry their type in the query text itself: `<str>$path`,
 //      `<array<str>>$paths`, rather than `?`, `$name` or `$1`.
 //
-//   3. **`FOR x IN ... UNION ( query x )` for atomic batching.** Set
+//   3. **`FOR x IN ... UNION ( query x )` for batching.** Set
 //      comprehensions iterate a parameter array, running the same
-//      query against each element. Single statement; one transaction.
-//      `removeAtoms(N)` ships as one such query.
+//      query against each element, in one statement.
+//
+//   4. **One query per request.** The endpoint runs exactly one
+//      statement per request, outside any explicit transaction.
 
 const DEFAULT_BASE_URL = 'http://localhost:5656';
 const DEFAULT_BRANCH = 'main';
@@ -64,6 +66,14 @@ export interface EdgeqlResult<T = unknown> {
   readonly error?: { readonly code?: number, readonly type?: string, readonly message?: string };
 }
 
+type EdgeqlError = NonNullable<EdgeqlResult['error']>;
+
+// Gel error codes (`edb/errors`). Codes are hierarchical: a subclass keeps its parent's leading bytes.
+const CONSTRAINT_VIOLATION_ERROR = 0x05_02_00_01;
+const ACCESS_POLICY_ERROR = 0x05_01_00_03;
+const TRANSACTION_CONFLICT_ERROR = 0x05_03_01_00;
+const AUTHENTICATION_ERROR = 0x07_01_00_00;
+
 const safeText = async (response: Response): Promise<string> => {
   try {
     return await response.text();
@@ -72,51 +82,56 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
-const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
-  let detail = '';
-  try {
-    const parsed = JSON.parse(body) as { error?: { type?: string, message?: string } };
-    if (parsed.error?.message) detail = `: ${parsed.error.message}`;
-  } catch { /* not JSON */ }
+/**
+ * Map a non-2xx response. EdgeQL errors come back as HTTP 200 with an `error` field, so a non-2xx
+ * status is about the request itself: credentials, routing, load. A 404 means the URL, branch or
+ * `edgeql_http` extension is wrong, never that a key is missing.
+ */
+const errorForResponse = (status: number, body: string, context: string): ContentiaError => {
+  const detail = body ? `: ${body.slice(0, 200)}` : '';
   switch (status) {
     case 401:
-      return Result.fail(new AuthenticationError(`Gel authentication failed for ${context}${detail}`));
+      return new AuthenticationError(`Gel authentication failed for ${context}${detail}`);
     case 403:
-      return Result.fail(new ForbiddenError(`Gel access denied for ${context}${detail}`));
+      return new ForbiddenError(`Gel access denied for ${context}${detail}`);
     case 404:
-      return Result.fail(new NotFoundError(`Gel endpoint not found: ${context}`));
+      return new InternalError(
+        `Gel EdgeQL endpoint not found for ${context}; check the url, the branch and the edgeql_http extension`,
+      );
     case 429:
-      return Result.fail(new TooManyRequestsError(`Gel rate-limited request for ${context}`));
-    default:
-      if (status >= 500) {
-        return Result.fail(new ServiceUnavailableError(`Gel returned HTTP ${status} for ${context}`));
-      }
-      return Result.fail(new InternalError(`Gel returned HTTP ${status} for ${context}${detail}`));
+      return new TooManyRequestsError(`Gel rate-limited request for ${context}`);
   }
+  if (status >= 500) return new ServiceUnavailableError(`Gel returned HTTP ${status} for ${context}`);
+  return new InternalError(`Gel returned HTTP ${status} for ${context}${detail}`);
 };
 
 /**
- * Map an EdgeQL-level error (HTTP 200 with `{error}` body, or a thrown
- * exception type tagged with `gel.errors.ConstraintViolationError`) to
- * a typed Contentia error.
+ * Map an EdgeQL error by its exact type name or code. Only an exclusivity violation means "already
+ * exists": `ConstraintViolationError` covers every constraint, so its server-generated message
+ * (`<property> violates exclusivity constraint`) decides. Anything unrecognised is `InternalError`,
+ * so an error is never mistaken for a missing or existing key.
  */
-const errorForEdgeql = (
-  error: { type?: string, message?: string },
-  context: string,
-): NotFoundError | EntryAlreadyExistsError | InternalError => {
+const errorForEdgeql = (error: EdgeqlError, context: string): ContentiaError => {
   const type = error.type ?? '';
+  const code = error.code;
   const message = error.message ?? '';
-  // Constraint violations — the canonical "unique" enforcement.
+  const detail = `Gel ${type || 'EdgeQL error'} for ${context}: ${message}`;
   if (
-    /ConstraintViolationError|ExclusivityViolationError/i.test(type)
-    || /violates exclusivity constraint|constraint violation/i.test(message)
+    (type === 'ConstraintViolationError' || code === CONSTRAINT_VIOLATION_ERROR)
+    && message.includes('violates exclusivity constraint')
   ) {
-    return new EntryAlreadyExistsError(`Gel constraint violation for ${context}: ${message}`);
+    return new EntryAlreadyExistsError(detail);
   }
-  if (/NoDataError|MissingRequiredError/i.test(type)) {
-    return new NotFoundError(`Gel data missing for ${context}: ${message}`);
+  if (
+    code === undefined
+      ? /^Transaction(Conflict|Serialization|Deadlock)Error$/.test(type)
+      : (code & 0xff_ff_ff_00) === TRANSACTION_CONFLICT_ERROR
+  ) {
+    return new ConflictError(detail);
   }
-  return new InternalError(`Gel EdgeQL error for ${context} (${type}): ${message}`);
+  if (type === 'AuthenticationError' || code === AUTHENTICATION_ERROR) return new AuthenticationError(detail);
+  if (type === 'AccessPolicyError' || code === ACCESS_POLICY_ERROR) return new ForbiddenError(detail);
+  return new InternalError(detail);
 };
 
 /**
@@ -126,9 +141,8 @@ const errorForEdgeql = (
  *
  *  - `POST /branch/{branch}/edgeql` — accepts `{query, variables}` in
  *    the JSON body; returns `{data: T[]}` on success or
- *    `{error: {...}}` on EdgeQL-level failure. The whole query runs
- *    as one transaction by default — multi-statement bodies (joined
- *    by `;`) commit atomically.
+ *    `{error: {message, type, code}}` on an EdgeQL-level failure, both
+ *    with HTTP 200. One statement per request.
  */
 export class GelDataSource {
   private readonly fetchImpl: typeof fetch;
@@ -149,9 +163,9 @@ export class GelDataSource {
   }
 
   /**
-   * Fire one EdgeQL query and return its `data` array. Each query runs
-   * as one transaction at the endpoint — multi-statement bodies (joined
-   * by `;`) commit atomically.
+   * Fire one EdgeQL statement and return its `data` array. A failure of any
+   * kind (network, HTTP status, EdgeQL error, unreadable body) comes back
+   * as a typed error.
    *
    * @example
    * ```ts
@@ -166,29 +180,25 @@ export class GelDataSource {
     variables: Record<string, unknown> = {},
   ): Promise<ContentiaResult<T[]>> {
     const url = `${this.apiUrl}/branch/${encodeURIComponent(this.branch)}/edgeql`;
+    const context = query.replace(/\s+/g, ' ').trim().slice(0, 60);
     let response: Response;
     try {
       response = await this.request('POST', url, { query, variables });
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Gel unreachable', { cause }));
     }
-    if (!response.ok) {
-      const text = await safeText(response);
-      // Some Gel error responses come as HTTP 4xx with the `error` field
-      // populated; surface the EdgeQL-level error if recognisable.
-      try {
-        const parsed = JSON.parse(text) as EdgeqlResult<T>;
-        if (parsed.error) {
-          return Result.fail(errorForEdgeql(parsed.error, query.slice(0, 60)));
-        }
-      } catch { /* not JSON */ }
-      return errorForResponse(response.status, text, query.slice(0, 60));
+    if (!response.ok) return Result.fail(errorForResponse(response.status, await safeText(response), context));
+    let envelope: EdgeqlResult<T>;
+    try {
+      envelope = await response.json() as EdgeqlResult<T>;
+    } catch (cause) {
+      return Result.fail(new InternalError(`Gel returned an unreadable response for ${context}`, { cause }));
     }
-    const envelope = await response.json() as EdgeqlResult<T>;
-    if (envelope.error) {
-      return Result.fail(errorForEdgeql(envelope.error, query.slice(0, 60)));
+    if (envelope.error) return Result.fail(errorForEdgeql(envelope.error, context));
+    if (!Array.isArray(envelope.data)) {
+      return Result.fail(new InternalError(`Gel returned a response without a data array for ${context}`));
     }
-    return Result.succeed(envelope.data ?? []);
+    return Result.succeed(envelope.data);
   }
 
   /** Convenience — return the first row of a query, or `null` when empty. */

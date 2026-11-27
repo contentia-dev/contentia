@@ -1,281 +1,35 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
-import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import * as Result from 'effect/Result';
 
-import { bind, type LibSqlArg, LibSqlDataSource, type LibSqlExecuteResult } from './libsql-datasource.js';
+import {
+  AuthenticationError,
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  InvalidData,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
+import type { StorageSerializerRegistry } from 'contentia/storage';
+import { runStorageRepositoryContract } from 'contentia/storage/testing';
+import { beforeEach, describe, expect, it } from 'vitest';
+
+import { bind, type LibSqlBatchStep, LibSqlDataSource } from './libsql-datasource.js';
 import { LibSqlStorageRepository } from './libsql-storage-repository.js';
-import { libSqlContractCase } from './testing/index.js';
+import {
+  createLibSqlFake,
+  LIBSQL_FAKE_TOKEN,
+  LIBSQL_FAKE_URL,
+  libSqlContractCase,
+  type LibSqlFake,
+  makeLibSqlFakeRepository,
+} from './testing/index.js';
 
 runStorageRepositoryContract(libSqlContractCase);
 
-// ---------------------------------------------------------------------------
-// In-memory libSQL hrana mock.
-//
-// Implements `POST /v2/pipeline` over the SQL subset the repository emits:
-//
-//   SELECT … FROM table WHERE Type=? AND Parent=? AND Name=? LIMIT 1
-//   SELECT 1 FROM table LIMIT 1
-//   SELECT 1 FROM table WHERE (Path=? AND Type=?) OR Parent=? LIMIT 1
-//   SELECT … FROM table WHERE Parent=?
-//   INSERT INTO table (…) VALUES (…)
-//   INSERT … ON CONFLICT(Path) DO UPDATE SET Content=excluded.Content, Extension=excluded.Extension
-//   INSERT … ON CONFLICT(Path) DO NOTHING
-//   UPDATE table SET Content=? WHERE Path=?
-//   DELETE FROM table WHERE Path=?
-//
-// The mock unpacks the typed args, dispatches on a SQL fingerprint, and
-// mutates an in-memory map.
-// ---------------------------------------------------------------------------
-
-const BASE = 'https://db.test';
-const TOKEN = 'libsql_test_token';
-
-interface Row {
-  Path: string;
-  Parent: string;
-  Name: string;
-  Type: 'file' | 'folder';
-  Extension?: string | null;
-  Content?: string | null;
-}
-
-let rows: Map<string, Row>;
-let pipelineCount = 0;
-let executeCount = 0;
-let batchCount = 0;
-let lastPipelineBody: { requests?: unknown[] } | null = null;
-let pipelineBodies: Array<{ requests?: unknown[] }>;
-
-// ---- Arg unpacker --------------------------------------------------------
-
-const unwrapArg = (arg: LibSqlArg): unknown => {
-  switch (arg.type) {
-    case 'null':
-      return null;
-    case 'text':
-      return arg.value;
-    case 'integer':
-      return arg.value;
-    case 'float':
-      return arg.value;
-    case 'blob':
-      return arg.base64;
-  }
-};
-
-// ---- Statement dispatcher ------------------------------------------------
-
-const COLS = [
-  { name: 'Path' },
-  { name: 'Parent' },
-  { name: 'Name' },
-  { name: 'Type' },
-  { name: 'Extension' },
-  { name: 'Content' },
-];
-
-const argToText = (arg: LibSqlArg): string | null => {
-  if (arg.type === 'null') return null;
-  if (arg.type === 'text') return arg.value;
-  return String(unwrapArg(arg));
-};
-
-const rowToWire = (row: Row): LibSqlArg[] => [
-  { type: 'text', value: row.Path },
-  { type: 'text', value: row.Parent },
-  { type: 'text', value: row.Name },
-  { type: 'text', value: row.Type },
-  row.Extension ? { type: 'text', value: row.Extension } : { type: 'null' },
-  row.Content !== null && row.Content !== undefined ? { type: 'text', value: row.Content } : { type: 'null' },
-];
-
-const evalStatement = (sql: string, args: LibSqlArg[]): LibSqlExecuteResult => {
-  const s = sql.replace(/\s+/g, ' ').trim();
-
-  // SELECT 1 FROM x LIMIT 1 (root existence)
-  if (/^SELECT 1 FROM \w+ LIMIT 1$/i.test(s)) {
-    return {
-      cols: [{ name: '1' }],
-      rows: rows.size > 0 ? [[{ type: 'integer', value: '1' }]] : [],
-      affected_row_count: 0,
-    };
-  }
-
-  // SELECT 1 FROM x WHERE (Path=? AND Type=?) OR Parent=? LIMIT 1 (folder existence)
-  if (/^SELECT 1 FROM \w+ WHERE \(Path = \? AND Type = \?\) OR Parent = \? LIMIT 1$/i.test(s)) {
-    const [path, type, parent] = [argToText(args[0]!), argToText(args[1]!), argToText(args[2]!)];
-    for (const r of rows.values()) {
-      if ((r.Path === path && r.Type === type) || r.Parent === parent) {
-        return { cols: [{ name: '1' }], rows: [[{ type: 'integer', value: '1' }]], affected_row_count: 0 };
-      }
-    }
-    return { cols: [{ name: '1' }], rows: [], affected_row_count: 0 };
-  }
-
-  // SELECT Path,Parent,Name,Type,Extension,Content FROM x WHERE Type=? AND Parent=? AND Name=? LIMIT 1
-  if (
-    /^SELECT Path, Parent, Name, Type, Extension, Content FROM \w+ WHERE Type = \? AND Parent = \? AND Name = \? LIMIT 1$/i
-      .test(s)
-  ) {
-    const [type, parent, name] = [argToText(args[0]!), argToText(args[1]!), argToText(args[2]!)];
-    for (const r of rows.values()) {
-      if (r.Type === type && r.Parent === parent && r.Name === name) {
-        return { cols: COLS, rows: [rowToWire(r)], affected_row_count: 0 };
-      }
-    }
-    return { cols: COLS, rows: [], affected_row_count: 0 };
-  }
-
-  // SELECT … WHERE Parent=?
-  if (/^SELECT Path, Parent, Name, Type, Extension, Content FROM \w+ WHERE Parent = \?$/i.test(s)) {
-    const parent = argToText(args[0]!);
-    const matched = [...rows.values()].filter(r => r.Parent === parent);
-    return { cols: COLS, rows: matched.map(rowToWire), affected_row_count: 0 };
-  }
-
-  // INSERT INTO x (Path,…) VALUES (?,…)
-  if (/^INSERT INTO \w+ \(Path, Parent, Name, Type, Extension, Content\) VALUES \(\?, \?, \?, \?, \?, \?\)$/i.test(s)) {
-    const [path, parent, name, type, ext, content] = args.map(argToText);
-    if (rows.has(path!)) {
-      // Mimic SQLite's UNIQUE constraint failure.
-      const err = new Error(`UNIQUE constraint failed: contentia_storage.Path: ${path}`);
-      throw err;
-    }
-    rows.set(path!, {
-      Path: path!,
-      Parent: parent!,
-      Name: name!,
-      Type: type as Row['Type'],
-      Extension: ext,
-      Content: content,
-    });
-    return { cols: [], rows: [], affected_row_count: 1, last_insert_rowid: String(rows.size) };
-  }
-
-  // INSERT … ON CONFLICT(Path) DO UPDATE SET Content=excluded.Content, Extension=excluded.Extension
-  if (
-    /^INSERT INTO \w+ \(Path, Parent, Name, Type, Extension, Content\) VALUES \(\?, \?, \?, \?, \?, \?\) ON CONFLICT\(Path\) DO UPDATE SET Content = excluded\.Content, Extension = excluded\.Extension$/i
-      .test(s)
-  ) {
-    const [path, parent, name, type, ext, content] = args.map(argToText);
-    rows.set(path!, {
-      Path: path!,
-      Parent: parent!,
-      Name: name!,
-      Type: type as Row['Type'],
-      Extension: ext,
-      Content: content,
-    });
-    return { cols: [], rows: [], affected_row_count: 1 };
-  }
-
-  // INSERT … ON CONFLICT(Path) DO NOTHING  (createFolder)
-  if (
-    /^INSERT INTO \w+ \(Path, Parent, Name, Type\) VALUES \(\?, \?, \?, \?\) ON CONFLICT\(Path\) DO NOTHING$/i.test(s)
-  ) {
-    const [path, parent, name, type] = args.map(argToText);
-    if (!rows.has(path!)) {
-      rows.set(path!, { Path: path!, Parent: parent!, Name: name!, Type: type as Row['Type'] });
-    }
-    return { cols: [], rows: [], affected_row_count: 1 };
-  }
-
-  // UPDATE x SET Content=? WHERE Path=?
-  if (/^UPDATE \w+ SET Content = \? WHERE Path = \?$/i.test(s)) {
-    const [content, path] = [argToText(args[0]!), argToText(args[1]!)];
-    const r = rows.get(path!);
-    if (r) {
-      rows.set(path!, { ...r, Content: content });
-      return { cols: [], rows: [], affected_row_count: 1 };
-    }
-    return { cols: [], rows: [], affected_row_count: 0 };
-  }
-
-  // DELETE FROM x WHERE Path=?
-  if (/^DELETE FROM \w+ WHERE Path = \?$/i.test(s)) {
-    const path = argToText(args[0]!);
-    const had = rows.delete(path!);
-    return { cols: [], rows: [], affected_row_count: had ? 1 : 0 };
-  }
-
-  throw new Error(`mock: unrecognised SQL: ${s}`);
-};
-
-// ---- Mock fetch ----------------------------------------------------------
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const url = typeof input === 'string' ? input : (input as URL).toString();
-  if (!url.startsWith(BASE)) return new Response('not found', { status: 404 });
-  const path = new URL(url).pathname;
-  if (path !== '/v2/pipeline' || (init?.method ?? 'GET').toUpperCase() !== 'POST') {
-    return new Response('not found', { status: 404 });
-  }
-  const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
-  if (auth !== `Bearer ${TOKEN}`) return new Response('Unauthorized', { status: 401 });
-
-  pipelineCount += 1;
-  const body = JSON.parse(init?.body as string) as {
-    requests: Array<
-      | { type: 'execute', stmt: { sql: string, args?: LibSqlArg[] } }
-      | { type: 'batch', batch: { steps: Array<{ stmt: { sql: string, args?: LibSqlArg[] }, condition?: unknown }> } }
-    >,
-  };
-  lastPipelineBody = body;
-  pipelineBodies.push(body);
-
-  const results: unknown[] = [];
-  for (const req of body.requests) {
-    if (req.type === 'execute') {
-      executeCount += 1;
-      try {
-        const result = evalStatement(req.stmt.sql, req.stmt.args ?? []);
-        results.push({ type: 'ok', response: { type: 'execute', result } });
-      } catch (err) {
-        results.push({ type: 'error', error: { message: (err as Error).message } });
-      }
-    } else if (req.type === 'batch') {
-      batchCount += 1;
-      const stepResults: Array<LibSqlExecuteResult | null> = [];
-      const stepErrors: Array<{ message?: string } | null> = [];
-      let aborted = false;
-      for (let i = 0; i < req.batch.steps.length; i += 1) {
-        const step = req.batch.steps[i]!;
-        // Skip if any prior step failed — the default `condition: ok(prev)`
-        // semantics. (The mock's check is a simplification; real libSQL
-        // evaluates the explicit `condition` expression.)
-        if (aborted) {
-          stepResults.push(null);
-          stepErrors.push(null);
-          continue;
-        }
-        try {
-          const r = evalStatement(step.stmt.sql, step.stmt.args ?? []);
-          stepResults.push(r);
-          stepErrors.push(null);
-        } catch (err) {
-          stepResults.push(null);
-          stepErrors.push({ message: (err as Error).message });
-          aborted = true;
-        }
-      }
-      results.push({
-        type: 'ok',
-        response: { type: 'batch', result: { step_results: stepResults, step_errors: stepErrors } },
-      });
-    }
-  }
-
-  return new Response(JSON.stringify({ results }), {
-    status: 200,
-    headers: { 'content-type': 'application/json' },
-  });
-};
-
-// ---------------------------------------------------------------------------
-// Minimal test serializer registry.
-// ---------------------------------------------------------------------------
-
-const serializerRegistry = {
+const serializerRegistry: StorageSerializerRegistry = {
   md: {
     format: { mediaType: 'text/markdown' } as never,
     serializeDocumentFileContents: async (content: unknown) => String((content as { body?: string }).body ?? ''),
@@ -290,27 +44,29 @@ const serializerRegistry = {
 
 const PAGE = { offset: 0, limit: 100 };
 
-const makeRepo = (): LibSqlStorageRepository => {
-  const ds = new LibSqlDataSource({ url: BASE, auth: { token: TOKEN }, fetch: mockFetch });
-  return new LibSqlStorageRepository({
-    dataSource: ds,
-    serializerRegistry: serializerRegistry as never,
-    defaultFileExtension: 'md',
-  });
-};
+let fake: LibSqlFake;
+let repo: LibSqlStorageRepository;
 
 beforeEach(() => {
-  rows = new Map();
-  pipelineCount = 0;
-  executeCount = 0;
-  batchCount = 0;
-  lastPipelineBody = null;
-  pipelineBodies = [];
+  fake = createLibSqlFake();
+  repo = makeLibSqlFakeRepository(fake, { serializerRegistry, defaultFileExtension: 'md' });
 });
 
-afterEach(() => {
-  rows.clear();
-});
+const create = (key: string, body = key) =>
+  ContentiaTask.runPromise(repo.createObject({ type: 'object', key, content: { body } }));
+
+/** The fatal error a task fails with (a defect rejects instead, failing the test). */
+const failureOf = async <A>(task: ContentiaTask.ContentiaTask<A>) => {
+  const result = await ContentiaTask.runPromiseResult(task);
+  if (Result.isSuccess(result)) throw new Error('expected the task to fail');
+  return result.failure;
+};
+
+type Request = { type: string, stmt?: { sql: string }, batch?: { steps: LibSqlBatchStep[] } };
+const requests = (): Request[] => fake.pipelineBodies.flatMap(b => b.requests as Request[]);
+const batches = () => requests().filter(r => r.type === 'batch').map(r => r.batch!.steps);
+const statementsSent = () =>
+  requests().flatMap(r => r.type === 'execute' ? [r.stmt!.sql] : (r.batch?.steps ?? []).map(s => s.stmt.sql));
 
 describe('bind helper', () => {
   it('converts JS values to libSQL typed args', () => {
@@ -323,17 +79,13 @@ describe('bind helper', () => {
   });
 });
 
-describe('LibSqlStorageRepository', () => {
+describe('LibSqlStorageRepository writes', () => {
   it('createObject + getObject round-trip stores a row with Type/Parent/Name/Extension', async () => {
-    const repo = makeRepo();
-    const created = await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/hello', content: { body: 'hi' } }),
-    );
+    const created = await create('notes/hello', 'hi');
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
 
-    const stored = rows.get('notes/hello.md');
-    expect(stored).toMatchObject({
+    expect(fake.rows.get('notes/hello.md')).toMatchObject({
       Type: 'file',
       Parent: 'notes',
       Name: 'hello',
@@ -345,108 +97,284 @@ describe('LibSqlStorageRepository', () => {
     expect(fetched.content).toEqual({ body: 'hi' });
   });
 
-  it('createObject rejects duplicates via UNIQUE constraint → EntryAlreadyExistsError', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    await expect(
-      ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
-      ),
-    ).rejects.toThrow(/already exists/i);
+  it('createObject rejects duplicates with EntryAlreadyExistsError', async () => {
+    await create('notes/x', 'a');
+    expect(await failureOf(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } })))
+      .toBeInstanceOf(EntryAlreadyExistsError);
   });
 
-  it('removeAtoms ships as ONE batch request with N conditional DELETE steps', async () => {
-    const repo = makeRepo();
-    for (const k of ['a', 'b', 'c']) {
-      await ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
-      );
-    }
-    batchCount = 0;
-    executeCount = 0;
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
-    );
-    expect(removed.done).toEqual({ removed: 3, skipped: 0 });
-    expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
-    // *The* distinctive trait — exactly one `batch` request, never
-    // multiple `execute` calls. The N resolve `execute`s come earlier
-    // (one per key, in separate pipelines for now), but the deletion
-    // itself is a single atomic batch.
-    expect(batchCount).toBe(1);
-    expect(rows.size).toBe(0);
+  it('createObject writes the ancestor folder rows in the same transaction as the object', async () => {
+    await create('a/b/c', 'deep');
+    expect(fake.rows.get('a')).toMatchObject({ Type: 'folder', Parent: '', Name: 'a' });
+    expect(fake.rows.get('a/b')).toMatchObject({ Type: 'folder', Parent: 'a', Name: 'b' });
+    expect(fake.rows.get('a/b/c.md')).toMatchObject({ Type: 'file', Parent: 'a/b', Name: 'c' });
 
-    // Inspect the actual batch shape: N steps, each conditioned on the prior.
-    const batchReq =
-      (lastPipelineBody!.requests as Array<{ type: string, batch?: { steps: Array<{ condition?: unknown }> } }>)
-        .find(r => r.type === 'batch');
-    expect(batchReq).toBeDefined();
-    const steps = batchReq!.batch!.steps;
-    expect(steps).toHaveLength(3);
-    expect(steps[0]!.condition).toBeUndefined();
-    expect(steps[1]!.condition).toEqual({ type: 'ok', step: 0 });
-    expect(steps[2]!.condition).toEqual({ type: 'ok', step: 1 });
+    const [steps] = batches();
+    expect(steps!.map(s => s.stmt.sql.split(' ')[0])).toEqual([
+      'BEGIN',
+      'INSERT',
+      'INSERT',
+      'INSERT',
+      'COMMIT',
+      'ROLLBACK',
+    ]);
   });
 
-  it('removeAtoms reports missing keys as skipped', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
+  it('a create that loses a race leaves no ancestor folder rows behind', async () => {
+    // Another writer creates the key between the lookup and the insert.
+    fake.respond = body => {
+      if (body.requests.some(r => r.type === 'batch')) {
+        fake.rows.set('race/x.json', { Path: 'race/x.json', Parent: 'race', Name: 'x', Type: 'file' });
+      }
+      return undefined;
+    };
+    expect(await failureOf(repo.createObject({ type: 'object', key: 'race/x', content: { body: 'mine' } })))
+      .toBeInstanceOf(EntryAlreadyExistsError);
+    expect(fake.rows.has('race')).toBe(false);
+  });
+
+  it('createFolder writes the folder and every folder above it, idempotently', async () => {
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'x/y/z' }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'x/y/z' }));
+    expect([...fake.rows.values()].map(r => [r.Path, r.Type])).toEqual([
+      ['x', 'folder'],
+      ['x/y', 'folder'],
+      ['x/y/z', 'folder'],
+    ]);
+    const folder = await ContentiaTask.runPromise(repo.getFolder('x'));
+    expect(folder.type).toBe('folder');
+  });
+
+  it('createOrUpdateObject upserts in one statement and changes the revision', async () => {
+    const first = await ContentiaTask.runPromise(
+      repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/nope']),
+    const second = await ContentiaTask.runPromise(
+      repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
     );
-    expect(removed.done).toEqual({ removed: 1, skipped: 1 });
-    expect(removed.recoverableErrors.length).toBe(1);
-    expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+    expect(fake.rows.get('notes/x.md')?.Content).toBe('b');
+    expect(second.metadata?.revisionId).toBeDefined();
+    expect(second.metadata?.revisionId).not.toBe(first.metadata?.revisionId);
   });
 
   it('arguments cross the wire as typed objects, not bare positional values', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    await create('notes/x', 'a');
+    const argLists = requests().flatMap(r =>
+      r.type === 'execute'
+        ? [(r.stmt as { args?: unknown[] }).args ?? []]
+        : (r.batch?.steps ?? []).map(s => s.stmt.args ?? [])
     );
-    // Find the INSERT request across all pipeline bodies — every arg is a typed object.
-    const allRequests = pipelineBodies.flatMap(b =>
-      (b.requests ?? []) as Array<{ type: string, stmt?: { sql: string, args?: LibSqlArg[] } }>
-    );
-    const inserts = allRequests.filter(r => r.type === 'execute' && r.stmt?.sql?.startsWith('INSERT'));
-    expect(inserts.length).toBeGreaterThan(0);
-    for (const ins of inserts) {
-      for (const arg of ins.stmt!.args!) {
-        expect(arg).toHaveProperty('type');
-        // {type: 'text', value: ...} or {type: 'null'} — not a bare string.
-      }
-    }
+    expect(argLists.flat().length).toBeGreaterThan(0);
+    for (const arg of argLists.flat()) expect(arg).toHaveProperty('type');
+  });
+});
+
+describe('LibSqlStorageRepository revisions', () => {
+  it('updateObject with a stale revisionId fails with VersionMismatchError and writes nothing', async () => {
+    const created = await create('notes/x', 'a');
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+
+    const error = await failureOf(repo.updateObject({
+      key: 'notes/x',
+      content: { body: 'stale' },
+      metadata: { revisionId: created.metadata!.revisionId! },
+    }));
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(fake.rows.get('notes/x.md')?.Content).toBe('b');
   });
 
-  it('createOrUpdateObject uses ON CONFLICT DO UPDATE — single statement, idempotent', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    await ContentiaTask.runPromise(
-      repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
-    );
-    expect(rows.get('notes/x.md')?.Content).toBe('b');
+  it('updateObject without content still checks the revisionId', async () => {
+    await create('notes/x', 'a');
+    expect(await failureOf(repo.updateObject({ key: 'notes/x', metadata: { revisionId: 'not-the-revision' } })))
+      .toBeInstanceOf(VersionMismatchError);
   });
 
+  it('updateObject with the current revisionId succeeds and reports a new one', async () => {
+    const created = await create('notes/x', 'a');
+    const updated = await ContentiaTask.runPromise(repo.updateObject({
+      key: 'notes/x',
+      content: { body: 'b' },
+      metadata: { revisionId: created.metadata!.revisionId! },
+    }));
+    expect(updated.content).toEqual({ body: 'b' });
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+  });
+
+  it('the UPDATE is conditional on the revision, so a write between read and update is caught', async () => {
+    const created = await create('notes/x', 'a');
+    fake.respond = body => {
+      const sql = body.requests.map(r => r.type === 'execute' ? r.stmt.sql : '').join(' ');
+      if (sql.startsWith('UPDATE')) fake.rows.set('notes/x.md', { ...fake.rows.get('notes/x.md')!, Revision: 'other' });
+      return undefined;
+    };
+    const error = await failureOf(repo.updateObject({
+      key: 'notes/x',
+      content: { body: 'mine' },
+      metadata: { revisionId: created.metadata!.revisionId! },
+    }));
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(fake.rows.get('notes/x.md')?.Content).toBe('a');
+  });
+});
+
+describe('LibSqlStorageRepository removeAtoms', () => {
+  it('deletes in ONE batch request: BEGIN, one DELETE per key, COMMIT, ROLLBACK', async () => {
+    for (const k of ['a', 'b', 'c']) await create(`notes/${k}`);
+    fake.pipelineBodies.length = 0;
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']));
+    expect(removed.done).toEqual({ removed: 3, skipped: 0 });
+    expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
+    expect([...fake.rows.keys()]).toEqual(['notes']);
+
+    const all = batches();
+    expect(all).toHaveLength(1);
+    const steps = all[0]!;
+    expect(steps.map(s => s.stmt.sql.split(' ')[0])).toEqual([
+      'BEGIN',
+      'DELETE',
+      'DELETE',
+      'DELETE',
+      'COMMIT',
+      'ROLLBACK',
+    ]);
+    expect(steps[1]!.condition).toEqual({ type: 'ok', step: 0 });
+    expect(steps[3]!.condition).toEqual({ type: 'ok', step: 2 });
+    expect(steps[4]!.condition).toEqual({ type: 'ok', step: 3 });
+    expect(steps[5]!.condition).toEqual({ type: 'not', cond: { type: 'ok', step: 4 } });
+  });
+
+  it('is all or nothing: a failing delete rolls back the ones before it', async () => {
+    for (const k of ['a', 'b', 'c']) await create(`notes/${k}`);
+    fake.failStatement = (sql, args) =>
+      sql.startsWith('DELETE') && args[0] === 'notes/b.md' ? 'disk I/O error' : undefined;
+
+    const result = await ContentiaStream.runPromiseResult(repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']));
+    expect(Result.isFailure(result)).toBe(true);
+    expect(Result.isFailure(result) && result.failure).toBeInstanceOf(InternalError);
+    expect([...fake.rows.keys()].sort()).toEqual(['notes', 'notes/a.md', 'notes/b.md', 'notes/c.md']);
+  });
+
+  it('reports missing keys as skipped with a recoverable NotFoundError', async () => {
+    await create('notes/a');
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/nope']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 1 });
+    expect(removed.recoverableErrors).toHaveLength(1);
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+  });
+
+  it('removes an empty folder', async () => {
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(removed.data).toEqual(['empty']);
+    expect(fake.rows.has('empty')).toBe(false);
+  });
+
+  it('skips a non-empty folder with a recoverable ForbiddenError', async () => {
+    await create('notes/a');
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(fake.rows.get('notes')?.Type).toBe('folder');
+    expect(fake.rows.has('notes/a.md')).toBe(true);
+  });
+
+  it('removes a folder together with everything in it when all of it is listed', async () => {
+    await create('notes/sub/a');
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes', 'notes/sub', 'notes/sub/a']));
+    expect(removed.done).toEqual({ removed: 3, skipped: 0 });
+    expect(fake.rows.size).toBe(0);
+  });
+
+  it('a failed lookup is reported for that key, not as NotFoundError, and nothing is deleted', async () => {
+    await create('notes/a');
+    await create('notes/b');
+    fake.failStatement = (sql, args) =>
+      sql.startsWith('SELECT') && args.includes('b') ? 'database is locked' : undefined;
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/b']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(InternalError);
+    expect(fake.rows.has('notes/b.md')).toBe(true);
+  });
+});
+
+describe('LibSqlStorageRepository errors', () => {
+  it('getObject surfaces a 503 as ServiceUnavailableError, not NotFoundError', async () => {
+    await create('notes/a');
+    fake.respond = () => new Response('overloaded', { status: 503 });
+    expect(await failureOf(repo.getObject('notes/a'))).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('getAtom surfaces a 401 as AuthenticationError, not NotFoundError', async () => {
+    fake.respond = () => new Response('Unauthorized', { status: 401 });
+    expect(await failureOf(repo.getAtom('notes/a'))).toBeInstanceOf(AuthenticationError);
+  });
+
+  it('getFolder surfaces a failed probe instead of reporting the folder missing', async () => {
+    fake.failStatement = sql => sql.startsWith('SELECT') ? 'database is locked' : undefined;
+    expect(await failureOf(repo.getFolder('notes'))).toBeInstanceOf(InternalError);
+  });
+
+  it('createObject does not write when the existence check fails', async () => {
+    fake.failStatement = sql => sql.startsWith('SELECT') ? 'database is locked' : undefined;
+    expect(await failureOf(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } })))
+      .toBeInstanceOf(InternalError);
+    expect(statementsSent().some(sql => sql.trim().startsWith('INSERT'))).toBe(false);
+    expect(fake.rows.size).toBe(0);
+  });
+
+  it('a 404 from the pipeline endpoint is a configuration error, not a missing key', async () => {
+    const wrongUrl = new LibSqlStorageRepository({
+      dataSource: new LibSqlDataSource({
+        url: `${LIBSQL_FAKE_URL}/no-such-db`,
+        auth: { token: LIBSQL_FAKE_TOKEN },
+        fetch: fake.fetch,
+      }),
+      serializerRegistry,
+      defaultFileExtension: 'md',
+    });
+    expect(await failureOf(wrongUrl.getObject('notes/a'))).toBeInstanceOf(InternalError);
+  });
+
+  it('an unreadable response body is an InternalError, not a crash', async () => {
+    fake.respond = () => new Response('<html>gateway</html>', { status: 200 });
+    expect(await failureOf(repo.getObject('notes/a'))).toBeInstanceOf(InternalError);
+  });
+
+  it('stored content the serializer cannot parse is InvalidData, not a crash', async () => {
+    fake.rows.set('bad.json', {
+      Path: 'bad.json',
+      Parent: '',
+      Name: 'bad',
+      Type: 'file',
+      Extension: 'json',
+      Content: '{not json',
+    });
+    expect(await failureOf(repo.getObject('bad'))).toBeInstanceOf(InvalidData);
+  });
+
+  it('only a UNIQUE violation is EntryAlreadyExistsError; other constraint failures are not', async () => {
+    fake.failStatement = sql =>
+      sql.startsWith('INSERT') && sql.includes('Content')
+        ? { message: 'SQLite error: NOT NULL constraint failed: contentia_storage.Parent', code: 'SQLITE_CONSTRAINT' }
+        : undefined;
+    expect(await failureOf(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } })))
+      .toBeInstanceOf(InternalError);
+  });
+});
+
+describe('LibSqlStorageRepository listing and folders', () => {
   it('listAtomSummaries returns child files and folders for a parent', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/b', content: { body: 'b' } }));
+    await create('notes/a');
+    await create('notes/b');
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes/sub' }));
 
     const collected = await ContentiaStream.runPromiseCollect(
       repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
     );
-    const types = collected.data.reduce((acc, s) => {
-      acc[s.key] = s.type;
-      return acc;
-    }, {} as Record<string, string>);
-    expect(types).toEqual({
+    expect(Object.fromEntries(collected.data.map(s => [s.key, s.type]))).toEqual({
       'notes/a': 'object-summary',
       'notes/b': 'object-summary',
       'notes/sub': 'folder-summary',
@@ -454,54 +382,31 @@ describe('LibSqlStorageRepository', () => {
   });
 
   it('listAtomSummaries orders results naturally', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: '10', content: { body: 'a' } }));
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: '2', content: { body: 'b' } }));
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: '1', content: { body: 'c' } }));
-
+    for (const k of ['10', '2', '1']) await create(k);
     const collected = await ContentiaStream.runPromiseCollect(
       repo.listAtomSummaries('', { depth: 1, pagination: PAGE }),
     );
     expect(collected.data.map(s => s.key)).toEqual(['1', '2', '10']);
   });
 
-  it('createFolder creates a folder row idempotently (ON CONFLICT DO NOTHING)', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    expect(rows.get('empty')).toMatchObject({ Type: 'folder', Parent: '', Name: 'empty' });
-
-    const folder = await ContentiaTask.runPromise(repo.getFolder('empty'));
+  it('getFolder recognises a folder that has no row of its own through its children', async () => {
+    fake.rows.set('ext/x.md', { Path: 'ext/x.md', Parent: 'ext', Name: 'x', Type: 'file', Extension: 'md' });
+    const folder = await ContentiaTask.runPromise(repo.getFolder('ext'));
     expect(folder.type).toBe('folder');
   });
 
-  it('getFolder also recognises a folder via descendants (implicit)', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'x' } }),
-    );
-    const folder = await ContentiaTask.runPromise(repo.getFolder('notes'));
-    expect(folder.type).toBe('folder');
+  it('getFolder fails with NotFoundError for a missing path', async () => {
+    expect(await failureOf(repo.getFolder('nowhere'))).toBeInstanceOf(NotFoundError);
   });
 
-  it('getFolder fails for a missing path', async () => {
-    const repo = makeRepo();
-    await expect(ContentiaTask.runPromise(repo.getFolder('nowhere'))).rejects.toThrow(/not found/i);
-  });
-
-  it('tableName option is validated against an injection-safe regex', async () => {
-    const ds = new LibSqlDataSource({ url: BASE, auth: { token: TOKEN }, fetch: mockFetch });
+  it('tableName option is validated against an injection-safe regex', () => {
     expect(() =>
       new LibSqlStorageRepository({
-        dataSource: ds,
+        dataSource: new LibSqlDataSource({ url: LIBSQL_FAKE_URL, fetch: fake.fetch }),
         tableName: 'evil; DROP TABLE contentia_storage --',
-        serializerRegistry: serializerRegistry as never,
+        serializerRegistry,
         defaultFileExtension: 'md',
       })
     ).toThrow(/Invalid SQL identifier/);
   });
 });
-
-// Acknowledge unused counters so unused-var lints don't trip.
-void pipelineCount;
-void executeCount;

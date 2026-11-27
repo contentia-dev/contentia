@@ -4,6 +4,7 @@ export type {
   FirestoreDataSourceOptions,
   FirestoreDocument,
   FirestoreFields,
+  FirestorePrecondition,
   FirestoreValue,
 } from './firestore-datasource.js';
 export { FirestoreStorageRepository } from './firestore-storage-repository.js';

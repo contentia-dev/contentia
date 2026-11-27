@@ -1,12 +1,13 @@
 # SurrealDB
 
-`contentia/storage/surrealdb` is a `StorageRepository` on [SurrealDB](https://surrealdb.com/)
-through its HTTP `/sql` endpoint. It only needs `fetch`, so it runs on Node, Bun, Deno, Cloudflare
+`contentia/storage/surrealdb` is a `StorageRepository` on [SurrealDB](https://surrealdb.com/) 3.x
+through its HTTP `/rpc` endpoint. It only needs `fetch`, so it runs on Node, Bun, Deno, Cloudflare
 Workers and in the browser.
 
-Files and folders are records in two tables, with the path as the record id. Every operation is
-SurQL posted to `/sql`; record references are built with `type::thing($table, $path)`, so paths with
-slashes and dots bind as parameters without escaping.
+Files and folders are records in two tables, with the path as the record id. Every operation is a
+SurQL `query` call to `POST /rpc`, with its variables as a JSON object in the request body. Record
+references are built with `type::record($table, $path)`, so paths with slashes and dots bind as
+parameters without escaping. `type::record` is the SurrealDB 3.x name; 2.x called it `type::thing`.
 
 ## Usage
 
@@ -30,14 +31,14 @@ const repo = new SurrealDbStorageRepository({
 
 | Option      | Required | Default                   | Description                                                      |
 | ----------- | -------- | ------------------------- | ---------------------------------------------------------------- |
-| `namespace` | yes      | —                         | Sent as the `NS` header on every request.                        |
-| `database`  | yes      | —                         | Sent as the `DB` header on every request.                        |
+| `namespace` | yes      | —                         | Sent as the `Surreal-NS` header on every request.                |
+| `database`  | yes      | —                         | Sent as the `Surreal-DB` header on every request.                |
 | `url`       | no       | `'http://localhost:8000'` | Base URL. Trailing slashes are stripped.                         |
 | `auth`      | no       | —                         | `SurrealDbAuth`, see below.                                      |
 | `fetch`     | no       | `globalThis.fetch`        | `fetch` implementation, for tests and runtimes without a global. |
 
 Namespace and database travel as headers, not in the URL, so several repositories can share a
-cluster with different `(namespace, database)` pairs.
+cluster with different `(namespace, database)` pairs. The constructor throws if either is empty.
 
 `SurrealDbAuth` takes `tokenProvider: () => jwt` (async, checked first), `token` (a JWT, for example
 from `POST /signin`) or `basic: { username, password }`. Tokens are sent as `Bearer`.
@@ -83,6 +84,7 @@ DEFINE INDEX contentia_folder_path_idx   ON contentia_folder FIELDS path UNIQUE;
   "extension": "md",
   "content":   "...",
   "type":      "file",
+  "revision":  1,
   "createdAt": "2026-…",
   "updatedAt": "2026-…"
 }
@@ -100,46 +102,52 @@ DEFINE INDEX contentia_folder_path_idx   ON contentia_folder FIELDS path UNIQUE;
 
 ## Operation mapping
 
-| Contentia operation               | SurQL                                                                                            |
-| --------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `getObject(key)`                  | `SELECT * FROM contentia_file WHERE type = "file" AND parent = $parent AND name = $name LIMIT 1` |
-| `createObject`                    | probe, then `CREATE type::thing($table, $path) CONTENT $value`                                   |
-| `updateObject`                    | probe, then `UPDATE type::thing($table, $path) MERGE $merge`                                     |
-| `createOrUpdateObject`            | probe, then `UPSERT type::thing($table, $path) CONTENT $value`                                   |
-| `createFolder(key)`               | `UPSERT type::thing($table, $path) CONTENT $value`                                               |
-| `listAtoms` / `listAtomSummaries` | `SELECT * … WHERE parent = $parent` on each table                                                |
-| `removeAtoms(keys)`               | probes per key, then `BEGIN TRANSACTION; DELETE …; …; COMMIT TRANSACTION;` for files             |
+| Contentia operation               | SurQL                                                                                                            |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `getObject(key)`                  | `SELECT * FROM contentia_file WHERE type = "file" AND parent = $parent AND name = $name LIMIT 1`                 |
+| `createObject`                    | probe, one request with a `CREATE` per ancestor folder, then `CREATE type::record($table, $path) CONTENT $value` |
+| `updateObject`                    | probe, then `UPDATE type::record($table, $path) MERGE $merge WHERE revision = $revision`                         |
+| `createOrUpdateObject`            | probe, then as `updateObject` if found, otherwise as `createObject`                                              |
+| `createFolder(key)`               | one request with a `CREATE type::record($table, $path) CONTENT $value` per folder and ancestor                   |
+| `listAtoms` / `listAtomSummaries` | `SELECT * … WHERE parent = $parent` on each table                                                                |
+| `removeAtoms(keys)`               | probes per key, then `BEGIN TRANSACTION; DELETE …; …; COMMIT TRANSACTION;` for files                             |
 
 ## Behaviour notes
 
 - **Transactions.** `removeAtoms` deletes all found files in one
-  `BEGIN TRANSACTION; … COMMIT
-  TRANSACTION;` request. Query variables go in the URL query string
-  and are global to the request, so the data source renames them per statement (`$path` becomes
-  `$path_0`, `$path_1`, …).
-- **Removal.** Empty folders are deleted one by one after the file transaction. A non-empty folder
-  is skipped with a recoverable `ForbiddenError`, a missing key with a recoverable `NotFoundError`.
-- **Folders.** `createFolder` writes a folder record. Creating an object doesn't write folder
-  records for its ancestors. `getFolder` also resolves a folder with no record that has direct
-  children, but a listing only shows a sub-folder once it has a folder record.
+  `BEGIN TRANSACTION; … COMMIT TRANSACTION;` request. Query variables are global to the request, so
+  the data source renames them per statement (`$path` becomes `$path_0`, `$path_1`, …).
+- **Removal.** Empty folders are deleted one by one after the file transaction. A folder with
+  children is skipped with a recoverable `ForbiddenError`, a missing key with a recoverable
+  `NotFoundError`. If a lookup fails, the whole removal fails and nothing is deleted.
+- **Folders.** `createObject` and `createFolder` write a folder record for every ancestor, one
+  `CREATE` per folder in a single request. A record that already exists is left as it is; any other
+  failed `CREATE` fails the call before the object is written. `getFolder` also resolves a folder
+  with no record that has direct children.
 - **Listings.** Listing a folder that doesn't exist completes empty with `total: 0`. The listing
   `SELECT *` reads full records, content included.
-- **`revisionId`.** `metadata.revisionId` is the record id. It stays the same when the object is
-  updated.
+- **Revisions.** Every file record has a `revision` counter, starting at 1, and
+  `metadata.revisionId` is that counter. A content write runs `UPDATE … WHERE revision = $revision`
+  with the revision it read and bumps the counter, so a write that races another one matches nothing
+  and fails with `VersionMismatchError`. Passing a `metadata.revisionId` to `updateObject` that
+  isn't the current one fails the same way.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the `SELECT` results; `LIMIT`
   and `START` are not pushed down. Cursor pagination and `subscribeChanges` are not supported; the
   repository doesn't use `LIVE SELECT`.
 
 ## Errors
 
-| SurrealDB response                                                         | Error                     |
-| -------------------------------------------------------------------------- | ------------------------- |
-| network failure                                                            | `ServiceUnavailableError` |
-| 401                                                                        | `AuthenticationError`     |
-| 403                                                                        | `ForbiddenError`          |
-| 404                                                                        | `NotFoundError`           |
-| 429                                                                        | `TooManyRequestsError`    |
-| 5xx                                                                        | `ServiceUnavailableError` |
-| other non-2xx                                                              | `InternalError`           |
-| statement `status: 'ERR'` mentioning a duplicate or unique-index violation | `EntryAlreadyExistsError` |
-| any other statement `status: 'ERR'`                                        | `InternalError`           |
+| SurrealDB response                                                                       | Error                     |
+| ---------------------------------------------------------------------------------------- | ------------------------- |
+| network failure                                                                          | `ServiceUnavailableError` |
+| 401                                                                                      | `AuthenticationError`     |
+| 403                                                                                      | `ForbiddenError`          |
+| 404                                                                                      | `NotFoundError`           |
+| 429                                                                                      | `TooManyRequestsError`    |
+| 5xx                                                                                      | `ServiceUnavailableError` |
+| other non-2xx, a body that isn't JSON, or an RPC `error`                                 | `InternalError`           |
+| statement `status: 'ERR'` with `kind: 'AlreadyExists'`, or mentioning an existing record | `EntryAlreadyExistsError` |
+| any other statement `status: 'ERR'`                                                      | `InternalError`           |
+| `UPDATE … WHERE revision = $revision` that matches nothing                               | `VersionMismatchError`    |
+
+A failed lookup is never reported as a missing key.

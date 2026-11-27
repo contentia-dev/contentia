@@ -4,6 +4,7 @@ import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
   BadRequestError,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
   NotFoundError,
@@ -67,6 +68,13 @@ export interface FirestoreDocument {
   readonly updateTime?: string;
 }
 
+/**
+ * A write precondition, sent as `currentDocument.*`: `{ exists: false }` makes the write
+ * create-only, `{ exists: true }` update-only, and `{ updateTime }` makes it conditional on the
+ * document still being at that revision.
+ */
+export type FirestorePrecondition = { readonly exists: boolean } | { readonly updateTime: string };
+
 /** Convert a plain JS value to Firestore's typed-value wrapper. */
 export const toFirestoreValue = (value: unknown): FirestoreValue => {
   if (value === null || value === undefined) return { nullValue: null };
@@ -123,12 +131,23 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
-const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
-  let detail = '';
+/** The `status` and message of Google's JSON error body, `{ error: { code, message, status } }`. */
+const parseError = (body: string): { status?: string, detail: string } => {
   try {
-    const parsed = JSON.parse(body) as { error?: { message?: string } };
-    if (parsed.error?.message) detail = `: ${parsed.error.message}`;
-  } catch { /* not JSON */ }
+    const parsed = JSON.parse(body) as { error?: { message?: string, status?: string } };
+    return { status: parsed.error?.status, detail: parsed.error?.message ? `: ${parsed.error.message}` : '' };
+  } catch {
+    return { detail: '' };
+  }
+};
+
+const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
+  const { status: errorStatus, detail } = parseError(body);
+  // 409 is both ALREADY_EXISTS (a create-only write hit an existing document) and ABORTED
+  // (contention with another request); only the body tells them apart.
+  if (errorStatus === 'ALREADY_EXISTS') {
+    return Result.fail(new EntryAlreadyExistsError(`Firestore document already exists: ${context}${detail}`));
+  }
   switch (status) {
     case 401:
       return Result.fail(new AuthenticationError(`Firestore authentication failed for ${context}${detail}`));
@@ -159,6 +178,13 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
 export const validateSegments = (key: string): ContentiaResult<readonly string[]> => {
   const segments = key.replace(/^\/+|\/+$/g, '').split('/').filter(s => s !== '');
   for (const segment of segments) {
+    // Firestore rejects these ids, and `fetch` would resolve them as relative URL segments,
+    // sending the request to a different document.
+    if (segment === '.' || segment === '..') {
+      return Result.fail(
+        new BadRequestError(`Firestore storage keys may not contain "." or ".." segments; got "${key}"`),
+      );
+    }
     if (!SEGMENT_REGEX.test(segment)) {
       return Result.fail(
         new BadRequestError(
@@ -269,20 +295,43 @@ export class FirestoreDataSource {
     return Result.succeed((await response.json()) as FirestoreDocument);
   }
 
-  /** PATCH (create-or-update) a document. */
+  /**
+   * PATCH a document, replacing all its fields. Without a `precondition` this creates or
+   * overwrites. A failed precondition fails with `EntryAlreadyExistsError` (`exists: false`),
+   * `NotFoundError` (`exists: true`) or `VersionMismatchError` (`updateTime`).
+   */
   async putDocument(
     segments: readonly string[],
     fields: FirestoreFields,
+    precondition?: FirestorePrecondition,
   ): Promise<ContentiaResult<FirestoreDocument>> {
+    const url = new URL(this.fullResource(this.documentPath(segments)));
+    if (precondition && 'exists' in precondition) {
+      url.searchParams.set('currentDocument.exists', String(precondition.exists));
+    } else if (precondition) {
+      url.searchParams.set('currentDocument.updateTime', precondition.updateTime);
+    }
     let response: Response;
     try {
       // PATCH with no `updateMask` overwrites the whole document — the
       // behaviour we want for storage objects.
-      response = await this.request('PATCH', this.fullResource(this.documentPath(segments)), { fields });
+      response = await this.request('PATCH', url.toString(), { fields });
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Firestore unreachable', { cause }));
     }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), segments.join('/'));
+    if (!response.ok) {
+      const body = await safeText(response);
+      // FAILED_PRECONDITION is also how Firestore reports unrelated misconfiguration, so it only
+      // means a stale revision when this write carried one.
+      if (precondition && 'updateTime' in precondition && parseError(body).status === 'FAILED_PRECONDITION') {
+        return Result.fail(
+          new VersionMismatchError(
+            `Firestore document ${segments.join('/')} changed since revision ${precondition.updateTime}`,
+          ),
+        );
+      }
+      return errorForResponse(response.status, body, segments.join('/'));
+    }
     return Result.succeed((await response.json()) as FirestoreDocument);
   }
 

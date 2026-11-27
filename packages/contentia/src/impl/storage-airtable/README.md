@@ -88,14 +88,15 @@ three `DELETE` calls (10 + 10 + 5) after resolving the keys.
 | `createObject`               | The file lookup, a folder lookup per ancestor, one POST per missing ancestor and the file. |
 | `updateObject`               | The file lookup, then one PATCH of `Content`.                                              |
 | `createFolder`               | A folder lookup per ancestor, one POST per missing one.                                    |
-| `removeAtoms(N keys)`        | One or two lookups per key, then `⌈N/10⌉` DELETE calls.                                    |
+| `removeAtoms(N keys)`        | Two lookups per key, then `⌈N/10⌉` DELETE calls.                                           |
 
-Every write reads the result back with one more lookup.
+Every write reads the result back with one more lookup. Lookups that need at most one record (an
+object, a folder, whether a folder has children) send `maxRecords=1`, so each is one request.
 
 ## Behaviour notes
 
-- **No optimistic concurrency.** Airtable has no per-record version to condition a write on.
-  `metadata.revisionId` is the record's `createdTime`.
+- **No revisions.** An Airtable record has no version and no modified time, only `createdTime`, so
+  `metadata.revisionId` is not reported and updates are last-writer-wins.
 - **Timestamps.** `createdAt` and `updatedAt` are both the record's `createdTime`, so `updatedAt`
   does not move on update.
 - **Deletes.** `removeAtoms` refuses the root and non-empty folders with a recoverable
@@ -117,4 +118,5 @@ Every write reads the result back with one more lookup.
 | 422                 | `InternalError`, with Airtable's message |
 | 429                 | `TooManyRequestsError`                   |
 | 5xx, or unreachable | `ServiceUnavailableError`                |
+| 2xx that isn't JSON | `InternalError`                          |
 | anything else       | `InternalError`                          |

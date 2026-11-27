@@ -1,251 +1,30 @@
-import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError } from 'contentia/core';
+import {
+  AuthenticationError,
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
-import { type SurqlStatementResult, SurrealDbDataSource } from './surrealdb-datasource.js';
+import { errorForStatement, SurrealDbDataSource } from './surrealdb-datasource.js';
 import { SurrealDbStorageRepository } from './surrealdb-storage-repository.js';
-import { surrealdbContractCase } from './testing/index.js';
+import {
+  createInMemorySurrealDb,
+  type InMemorySurrealDb,
+  SURREAL_API,
+  SURREAL_DB,
+  SURREAL_NS,
+  SURREAL_TOKEN,
+  surrealdbContractCase,
+} from './testing/index.js';
 
 runStorageRepositoryContract(surrealdbContractCase);
-
-// ---------------------------------------------------------------------------
-// In-memory SurrealDB mock.
-//
-// Handles only the SurQL fragments the repository actually emits, dispatched
-// by fingerprint:
-//
-//   BEGIN TRANSACTION
-//   COMMIT TRANSACTION
-//   CREATE  type::thing($table, $path) CONTENT $value
-//   UPSERT  type::thing($table, $path) CONTENT $value
-//   UPDATE  type::thing($table, $path) MERGE $merge
-//   DELETE  type::thing($table, $path)
-//   SELECT  ... FROM <table>  [WHERE parent = $parent | WHERE path = $path | WHERE type = ... AND parent = ... AND name = ... LIMIT 1]
-//   SELECT  id FROM <table> LIMIT 1
-//
-// Per-statement results are returned as `{status, time, result}` envelopes,
-// matching the wire shape of `POST /sql`.
-// ---------------------------------------------------------------------------
-
-const API = 'http://surreal.test:8000';
-const NS = 'cms_ns';
-const DB = 'cms_db';
-const TOKEN = 'surreal_test_jwt';
-
-interface Record_ {
-  id: string; // `<table>:<path>`
-  path: string;
-  parent: string;
-  name: string;
-  extension?: string;
-  content?: string;
-  type: 'file' | 'folder';
-  createdAt: string;
-  updatedAt: string;
-}
-
-let store: Map<string, Record_>; // keyed by full record id `<table>:<path>`
-let sqlPostCount: number;
-let transactionStatementCount: number; // number of CREATE/UPDATE/DELETE inside transactions
-let lastSqlBody: string | null = null;
-let receivedNsHeader: string | null = null;
-let receivedDbHeader: string | null = null;
-let receivedAuthHeader: string | null = null;
-
-const makeId = (table: string, path: string): string => `${table}:${path}`;
-
-// ---- SurQL evaluator -----------------------------------------------------
-
-interface ExecuteCtx {
-  vars: Record<string, unknown>;
-  insideTransaction: boolean;
-}
-
-const result = (status: 'OK' | 'ERR', value: unknown): SurqlStatementResult => ({
-  status,
-  time: '1ms',
-  result: value,
-});
-
-const evalStatement = (stmt: string, ctx: ExecuteCtx): SurqlStatementResult => {
-  const trimmed = stmt.replace(/\s+/g, ' ').trim();
-  if (trimmed === '') return result('OK', null);
-
-  // ---- Transaction control ----------------------------------------------
-  if (/^BEGIN TRANSACTION$/i.test(trimmed)) return result('OK', null);
-  if (/^COMMIT TRANSACTION$/i.test(trimmed)) return result('OK', null);
-
-  // ---- CREATE type::thing($table, $path) CONTENT $value -----------------
-  let m = trimmed.match(/^CREATE type::thing\(\$(\w+), \$(\w+)\) CONTENT \$(\w+)$/i);
-  if (m) {
-    const tableVar = m[1]!, pathVar = m[2]!, valueVar = m[3]!;
-    const table = String(ctx.vars[tableVar]);
-    const path = String(ctx.vars[pathVar]);
-    const value = ctx.vars[valueVar] as Omit<Record_, 'id'>;
-    const id = makeId(table, path);
-    if (store.has(id)) {
-      return result(
-        'ERR',
-        `There was a problem with the database: Database record already exists for ${id} (UNIQUE constraint)`,
-      );
-    }
-    store.set(id, { ...value, id });
-    if (ctx.insideTransaction) transactionStatementCount += 1;
-    return result('OK', [{ ...value, id }]);
-  }
-
-  // ---- UPSERT type::thing($table, $path) CONTENT $value ----------------
-  m = trimmed.match(/^UPSERT type::thing\(\$(\w+), \$(\w+)\) CONTENT \$(\w+)$/i);
-  if (m) {
-    const table = String(ctx.vars[m[1]!]);
-    const path = String(ctx.vars[m[2]!]);
-    const value = ctx.vars[m[3]!] as Omit<Record_, 'id'>;
-    const id = makeId(table, path);
-    store.set(id, { ...value, id });
-    if (ctx.insideTransaction) transactionStatementCount += 1;
-    return result('OK', [{ ...value, id }]);
-  }
-
-  // ---- UPDATE type::thing($table, $path) MERGE $merge -------------------
-  m = trimmed.match(/^UPDATE type::thing\(\$(\w+), \$(\w+)\) MERGE \$(\w+)$/i);
-  if (m) {
-    const table = String(ctx.vars[m[1]!]);
-    const path = String(ctx.vars[m[2]!]);
-    const merge = ctx.vars[m[3]!] as Partial<Record_>;
-    const id = makeId(table, path);
-    const existing = store.get(id);
-    if (!existing) {
-      return result('OK', []);
-    }
-    const merged = { ...existing, ...merge };
-    store.set(id, merged);
-    if (ctx.insideTransaction) transactionStatementCount += 1;
-    return result('OK', [merged]);
-  }
-
-  // ---- DELETE type::thing($table, $path) -------------------------------
-  m = trimmed.match(/^DELETE type::thing\(\$(\w+), \$(\w+)\)$/i);
-  if (m) {
-    const table = String(ctx.vars[m[1]!]);
-    const path = String(ctx.vars[m[2]!]);
-    const id = makeId(table, path);
-    const had = store.delete(id);
-    if (ctx.insideTransaction) transactionStatementCount += 1;
-    return result('OK', had ? [{ id }] : []);
-  }
-
-  // ---- SELECT * FROM <table> WHERE type = "file" AND parent = $... AND name = $... LIMIT 1
-  m = trimmed.match(/^SELECT \* FROM (\w+) WHERE type = "file" AND parent = \$(\w+) AND name = \$(\w+) LIMIT 1$/i);
-  if (m) {
-    const table = m[1]!;
-    const parent = String(ctx.vars[m[2]!]);
-    const name = String(ctx.vars[m[3]!]);
-    const matched = [...store.values()].filter(
-      r => r.id.startsWith(`${table}:`) && r.type === 'file' && r.parent === parent && r.name === name,
-    );
-    return result('OK', matched.slice(0, 1));
-  }
-
-  // ---- SELECT * FROM <table> WHERE parent = $parent --------------------
-  m = trimmed.match(/^SELECT \* FROM (\w+) WHERE parent = \$(\w+)$/i);
-  if (m) {
-    const table = m[1]!;
-    const parent = String(ctx.vars[m[2]!]);
-    const matched = [...store.values()].filter(
-      r => r.id.startsWith(`${table}:`) && r.parent === parent,
-    );
-    return result('OK', matched);
-  }
-
-  // ---- SELECT id FROM <table> WHERE path = $path LIMIT 1 ---------------
-  m = trimmed.match(/^SELECT id FROM (\w+) WHERE path = \$(\w+) LIMIT 1$/i);
-  if (m) {
-    const table = m[1]!;
-    const path = String(ctx.vars[m[2]!]);
-    const matched = [...store.values()].filter(
-      r => r.id.startsWith(`${table}:`) && r.path === path,
-    );
-    return result('OK', matched.slice(0, 1));
-  }
-
-  // ---- SELECT id FROM <table> WHERE parent = $parent LIMIT 1 -----------
-  m = trimmed.match(/^SELECT id FROM (\w+) WHERE parent = \$(\w+) LIMIT 1$/i);
-  if (m) {
-    const table = m[1]!;
-    const parent = String(ctx.vars[m[2]!]);
-    const matched = [...store.values()].filter(
-      r => r.id.startsWith(`${table}:`) && r.parent === parent,
-    );
-    return result('OK', matched.slice(0, 1));
-  }
-
-  // ---- SELECT id FROM <table> LIMIT 1 ----------------------------------
-  m = trimmed.match(/^SELECT id FROM (\w+) LIMIT 1$/i);
-  if (m) {
-    const table = m[1]!;
-    const matched = [...store.values()].filter(r => r.id.startsWith(`${table}:`));
-    return result('OK', matched.slice(0, 1));
-  }
-
-  return result('ERR', `mock: unrecognised SurQL: ${trimmed.slice(0, 100)}`);
-};
-
-// ---- Mock fetch ----------------------------------------------------------
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const url = typeof input === 'string' ? input : (input as URL).toString();
-  if (!url.startsWith(API)) return new Response('not found', { status: 404 });
-  const u = new URL(url);
-  if (u.pathname !== '/sql' || (init?.method ?? 'GET').toUpperCase() !== 'POST') {
-    return new Response('not found', { status: 404 });
-  }
-
-  // Capture headers so tests can assert NS / DB / Authorization were sent.
-  const h = (init?.headers ?? {}) as Record<string, string>;
-  receivedNsHeader = h['NS'] ?? null;
-  receivedDbHeader = h['DB'] ?? null;
-  receivedAuthHeader = h['Authorization'] ?? null;
-  if (receivedAuthHeader !== `Bearer ${TOKEN}`) {
-    return new Response('Unauthorized', { status: 401 });
-  }
-  if (receivedNsHeader !== NS || receivedDbHeader !== DB) {
-    return new Response('Bad request: missing NS/DB', { status: 400 });
-  }
-
-  sqlPostCount += 1;
-  lastSqlBody = init?.body as string;
-
-  // Collect vars from the query string.
-  const vars: Record<string, unknown> = {};
-  for (const [k, v] of u.searchParams) {
-    try {
-      vars[k] = JSON.parse(v);
-    } catch {
-      vars[k] = v;
-    }
-  }
-
-  const surql = init?.body as string;
-  // Split on top-level semicolons.
-  const stmts = surql.split(';').map(s => s.trim()).filter(s => s.length > 0);
-
-  // Track transaction state across statements.
-  let insideTxn = false;
-  const results: SurqlStatementResult[] = [];
-  for (const stmt of stmts) {
-    const isBegin = /^BEGIN TRANSACTION$/i.test(stmt);
-    const isCommit = /^COMMIT TRANSACTION$/i.test(stmt);
-    const ctx = { vars, insideTransaction: insideTxn };
-    results.push(evalStatement(stmt, ctx));
-    if (isBegin) insideTxn = true;
-    if (isCommit) insideTxn = false;
-  }
-
-  return new Response(JSON.stringify(results), {
-    status: 200,
-    headers: { 'content-type': 'application/json' },
-  });
-};
 
 // ---------------------------------------------------------------------------
 // Serializer registry.
@@ -266,12 +45,14 @@ const serializerRegistry = {
 
 const PAGE = { offset: 0, limit: 100 };
 
-const makeRepo = (fetchImpl: typeof fetch = mockFetch): SurrealDbStorageRepository => {
+let surreal: InMemorySurrealDb;
+
+const makeRepo = (fetchImpl: typeof fetch = surreal.fetch): SurrealDbStorageRepository => {
   const ds = new SurrealDbDataSource({
-    url: API,
-    namespace: NS,
-    database: DB,
-    auth: { token: TOKEN },
+    url: SURREAL_API,
+    namespace: SURREAL_NS,
+    database: SURREAL_DB,
+    auth: { token: SURREAL_TOKEN },
     fetch: fetchImpl,
   });
   return new SurrealDbStorageRepository({
@@ -281,18 +62,23 @@ const makeRepo = (fetchImpl: typeof fetch = mockFetch): SurrealDbStorageReposito
   });
 };
 
-beforeEach(() => {
-  store = new Map();
-  sqlPostCount = 0;
-  transactionStatementCount = 0;
-  lastSqlBody = null;
-  receivedNsHeader = null;
-  receivedDbHeader = null;
-  receivedAuthHeader = null;
-});
+const surqlOf = (init?: RequestInit): string => (JSON.parse(init?.body as string) as { params: [string] }).params[0];
 
-afterEach(() => {
-  store.clear();
+/** The fake, except that queries matching `when` get `response` instead. */
+const answering = (when: (surql: string) => boolean, response: () => Response): typeof fetch => async (input, init) =>
+  when(surqlOf(init)) ? response() : surreal.fetch(input, init);
+
+const failureOf = async (task: PromiseLike<unknown>): Promise<unknown> => {
+  try {
+    await task;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected the task to fail, and it succeeded');
+};
+
+beforeEach(() => {
+  surreal = createInMemorySurrealDb();
 });
 
 describe('SurrealDbStorageRepository', () => {
@@ -303,37 +89,55 @@ describe('SurrealDbStorageRepository', () => {
     );
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
-    // revisionId is the SurrealDB record id — `contentia_file:<path>`.
-    expect(created.metadata?.revisionId).toBe('contentia_file:notes/hello.md');
+    expect(created.metadata?.revisionId).toBe('1');
 
     // Verify the on-wire record id and stored value.
-    const stored = store.get('contentia_file:notes/hello.md');
+    const stored = surreal.store.get('contentia_file:notes/hello.md');
     expect(stored).toMatchObject({
-      id: 'contentia_file:notes/hello.md',
       path: 'notes/hello.md',
       parent: 'notes',
       name: 'hello',
       extension: 'md',
       content: 'hi',
       type: 'file',
+      revision: 1,
     });
 
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
     expect(fetched.content).toEqual({ body: 'hi' });
   });
 
-  it('every request carries the NS and DB headers and Bearer auth', async () => {
+  it('every request goes to /rpc with the Surreal-NS and Surreal-DB headers and Bearer auth', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    // The mock fetch records the most-recent headers; verify it picked them up.
-    expect(receivedNsHeader).toBe(NS);
-    expect(receivedDbHeader).toBe(DB);
-    expect(receivedAuthHeader).toBe(`Bearer ${TOKEN}`);
+    expect(surreal.requests.length).toBeGreaterThan(0);
+    for (const request of surreal.requests) {
+      expect(request.headers['surreal-ns']).toBe(SURREAL_NS);
+      expect(request.headers['surreal-db']).toBe(SURREAL_DB);
+      expect(request.headers['authorization']).toBe(`Bearer ${SURREAL_TOKEN}`);
+    }
   });
 
-  it('createObject rejects duplicates via UNIQUE constraint → EntryAlreadyExistsError', async () => {
+  it('variables travel as typed JSON, so a record value arrives as an object', async () => {
+    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'x', content: { body: 'x' } }));
+    const create = surreal.requests.find(r => r.surql.startsWith('CREATE') && r.vars['table'] === 'contentia_file');
+    expect(create?.vars['value']).toMatchObject({ path: 'x.md', revision: 1 });
+  });
+
+  it('the data source requires a namespace and a database', () => {
+    const options = { url: SURREAL_API, auth: { token: SURREAL_TOKEN }, fetch: surreal.fetch };
+    expect(() => new SurrealDbDataSource({ ...options, namespace: '', database: SURREAL_DB })).toThrow(/namespace/);
+    expect(() => new SurrealDbDataSource({ ...options, namespace: SURREAL_NS, database: '' })).toThrow(/database/);
+  });
+
+  it('an ERR statement of kind AlreadyExists maps to EntryAlreadyExistsError, whatever its message', () => {
+    const error = errorForStatement({ status: 'ERR', time: '1ms', kind: 'AlreadyExists', result: 'Record taken' }, 'x');
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+  });
+
+  it('createObject rejects duplicates via AlreadyExists → EntryAlreadyExistsError', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
@@ -345,19 +149,140 @@ describe('SurrealDbStorageRepository', () => {
     ).rejects.toThrow(/already exists/i);
   });
 
+  it('createObject writes the missing ancestor folder records in one request', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/leaf', content: { body: 'x' } }));
+    expect(surreal.store.get('contentia_folder:a')).toMatchObject({ type: 'folder', parent: '', name: 'a' });
+    expect(surreal.store.get('contentia_folder:a/b')).toMatchObject({ type: 'folder', parent: 'a', name: 'b' });
+    expect(surreal.requests.filter(r => r.surql.includes('CREATE') && r.vars['table_0'] === 'contentia_folder'))
+      .toHaveLength(1);
+
+    // A second object under the same folders finds them already there.
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/other', content: { body: 'y' } }));
+    expect([...surreal.store.values()].filter(r => r.type === 'folder')).toHaveLength(2);
+  });
+
+  it('createObject fails, and writes no file, when a folder record cannot be written', async () => {
+    const refusing = answering(
+      surql => surql.includes('CREATE') && surql.includes('$table_0'),
+      () =>
+        new Response(
+          JSON.stringify({
+            id: 1,
+            result: [{ status: 'ERR', time: '1ms', kind: 'NotAllowed', result: 'Not enough permissions' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    const error = await failureOf(ContentiaTask.runPromise(
+      makeRepo(refusing).createObject({ type: 'object', key: 'locked/x', content: { body: 'x' } }),
+    ));
+    expect(error).toBeInstanceOf(InternalError);
+    expect(surreal.store.has('contentia_file:locked/x.md')).toBe(false);
+  });
+
   it('updateObject uses UPDATE MERGE — partial patch keeps unchanged fields', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    const originalCreatedAt = store.get('contentia_file:notes/x.md')?.createdAt;
-    await ContentiaTask.runPromise(
+    const originalCreatedAt = surreal.store.get('contentia_file:notes/x.md')?.createdAt;
+    const updated = await ContentiaTask.runPromise(
       repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
     );
-    const updated = store.get('contentia_file:notes/x.md');
-    expect(updated?.content).toBe('b');
+    const stored = surreal.store.get('contentia_file:notes/x.md');
+    expect(stored?.content).toBe('b');
     // createdAt preserved across the MERGE.
-    expect(updated?.createdAt).toBe(originalCreatedAt);
+    expect(stored?.createdAt).toBe(originalCreatedAt);
+    expect(updated.metadata?.revisionId).toBe('2');
+  });
+
+  it('updateObject with a stale metadata.revisionId fails with VersionMismatchError', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+
+    const error = await failureOf(ContentiaTask.runPromise(
+      repo.updateObject({ key: 'notes/x', content: { body: 'c' }, metadata: created.metadata }),
+    ));
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(surreal.store.get('contentia_file:notes/x.md')?.content).toBe('b');
+  });
+
+  it('updateObject fails with VersionMismatchError when a write lands between its read and its UPDATE', async () => {
+    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    const racing: typeof fetch = async (input, init) => {
+      const response = await surreal.fetch(input, init);
+      if (surqlOf(init).startsWith('SELECT *')) {
+        const current = surreal.store.get('contentia_file:notes/x.md')!;
+        surreal.store.set('contentia_file:notes/x.md', { ...current, content: 'theirs', revision: 7 });
+      }
+      return response;
+    };
+    const error = await failureOf(ContentiaTask.runPromise(
+      makeRepo(racing).updateObject({ key: 'notes/x', content: { body: 'mine' } }),
+    ));
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(surreal.store.get('contentia_file:notes/x.md')?.content).toBe('theirs');
+  });
+
+  it('updateObject updates a file record that has no revision field and starts its counter', async () => {
+    surreal.store.set('contentia_file:legacy.md', {
+      id: 'contentia_file:legacy.md',
+      path: 'legacy.md',
+      parent: '',
+      name: 'legacy',
+      extension: 'md',
+      content: 'a',
+      type: 'file',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+    const updated = await ContentiaTask.runPromise(makeRepo().updateObject({ key: 'legacy', content: { body: 'b' } }));
+    expect(updated.content).toEqual({ body: 'b' });
+    expect(updated.metadata?.revisionId).toBe('1');
+  });
+
+  it('createOrUpdateObject bumps the revision of an existing object', async () => {
+    const repo = makeRepo();
+    const first = await ContentiaTask.runPromise(
+      repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    const second = await ContentiaTask.runPromise(
+      repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
+    );
+    expect(first.metadata?.revisionId).toBe('1');
+    expect(second.metadata?.revisionId).toBe('2');
+    expect(second.content).toEqual({ body: 'b' });
+  });
+
+  it('a failed lookup is never reported as a missing key', async () => {
+    const down = makeRepo(answering(surql => surql.startsWith('SELECT'), () => new Response('oops', { status: 502 })));
+    expect(await failureOf(ContentiaTask.runPromise(down.getObject('notes/x')))).toBeInstanceOf(
+      ServiceUnavailableError,
+    );
+    expect(await failureOf(ContentiaTask.runPromise(down.getAtom('notes/x')))).toBeInstanceOf(ServiceUnavailableError);
+    expect(await failureOf(ContentiaTask.runPromise(down.getFolder('notes')))).toBeInstanceOf(ServiceUnavailableError);
+
+    const unauthorized = makeRepo(async () => new Response('Unauthorized', { status: 401 }));
+    expect(await failureOf(ContentiaTask.runPromise(unauthorized.getAtom('notes/x'))))
+      .toBeInstanceOf(AuthenticationError);
+  });
+
+  it('createObject fails, and writes nothing, when its existence probe fails', async () => {
+    const down = makeRepo(answering(surql => surql.startsWith('SELECT'), () => new Response('oops', { status: 500 })));
+    const error = await failureOf(ContentiaTask.runPromise(
+      down.createObject({ type: 'object', key: 'notes/x', content: { body: 'x' } }),
+    ));
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+    expect(surreal.store.size).toBe(0);
+  });
+
+  it('a response body that is not JSON fails with InternalError', async () => {
+    const garbled = makeRepo(async () => new Response('<html>proxy error</html>', { status: 200 }));
+    expect(await failureOf(ContentiaTask.runPromise(garbled.getObject('notes/x')))).toBeInstanceOf(InternalError);
   });
 
   it('removeAtoms ships as ONE BEGIN/COMMIT transaction with N DELETE statements', async () => {
@@ -367,26 +292,46 @@ describe('SurrealDbStorageRepository', () => {
         repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
       );
     }
-    sqlPostCount = 0;
-    transactionStatementCount = 0;
+    surreal.stats.transactionWrites = 0;
     const removed = await ContentiaStream.runPromiseCollect(
       repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
     );
     expect(removed.done).toEqual({ removed: 3, skipped: 0 });
     expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
 
-    // The body of the LAST POST /sql is the transaction itself — verify it
-    // wraps the 3 DELETEs in BEGIN/COMMIT.
-    expect(lastSqlBody).toMatch(/BEGIN TRANSACTION/);
-    expect(lastSqlBody).toMatch(/COMMIT TRANSACTION/);
-    expect(transactionStatementCount).toBe(3);
-    expect(store.size).toBe(0);
+    // The last request is the transaction itself — it wraps the 3 DELETEs
+    // in BEGIN/COMMIT.
+    const last = surreal.requests.at(-1)!.surql;
+    expect(last).toMatch(/BEGIN TRANSACTION/);
+    expect(last).toMatch(/COMMIT TRANSACTION/);
+    expect(surreal.stats.transactionWrites).toBe(3);
+    // Only the `notes` folder record is left.
+    expect([...surreal.store.keys()]).toEqual(['contentia_folder:notes']);
+  });
+
+  it('removeAtoms fails, and the transaction deletes nothing, when one of its DELETEs fails', async () => {
+    const repo = makeRepo();
+    for (const k of ['a', 'b']) {
+      await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: k, content: { body: k } }));
+    }
+    // Break the second DELETE so the server rejects that statement.
+    const breaking: typeof fetch = async (input, init) => {
+      const body = JSON.parse(init?.body as string) as { params: [string, Record<string, unknown>] };
+      if (body.params[0].startsWith('BEGIN')) {
+        body.params[0] = body.params[0].replace('DELETE type::record($table_1', 'DELETE type::nothing($table_1');
+      }
+      return surreal.fetch(input, { ...init, body: JSON.stringify(body) });
+    };
+    const error = await failureOf(ContentiaStream.runPromiseCollect(makeRepo(breaking).removeAtoms(['a', 'b'])));
+    expect(error).toBeInstanceOf(InternalError);
+    expect(surreal.store.has('contentia_file:a.md')).toBe(true);
+    expect(surreal.store.has('contentia_file:b.md')).toBe(true);
   });
 
   it('transaction renames vars to avoid collision between statements', async () => {
     // When two statements use $table and $path, the data source must
     // namespace them ($table_0, $path_0, $table_1, $path_1, …) so the
-    // single set of query-string vars doesn't get clobbered.
+    // single set of variables doesn't get clobbered.
     const repo = makeRepo();
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'a', content: { body: 'a' } }),
@@ -395,11 +340,12 @@ describe('SurrealDbStorageRepository', () => {
       repo.createObject({ type: 'object', key: 'b', content: { body: 'b' } }),
     );
     await ContentiaStream.runPromiseCollect(repo.removeAtoms(['a', 'b']));
-    expect(lastSqlBody).toContain('$table_0');
-    expect(lastSqlBody).toContain('$path_0');
-    expect(lastSqlBody).toContain('$table_1');
-    expect(lastSqlBody).toContain('$path_1');
-    expect(store.size).toBe(0);
+    const last = surreal.requests.at(-1)!.surql;
+    expect(last).toContain('$table_0');
+    expect(last).toContain('$path_0');
+    expect(last).toContain('$table_1');
+    expect(last).toContain('$path_1');
+    expect(surreal.store.size).toBe(0);
   });
 
   it('removeAtoms reports missing keys as skipped without aborting', async () => {
@@ -417,13 +363,13 @@ describe('SurrealDbStorageRepository', () => {
   it('removeAtoms deletes an explicit empty folder and emits the key', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty-folder' }));
-    expect(store.has('contentia_folder:empty-folder')).toBe(true);
+    expect(surreal.store.has('contentia_folder:empty-folder')).toBe(true);
 
     const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty-folder']));
     expect(result.done).toEqual({ removed: 1, skipped: 0 });
     expect(result.data).toEqual(['empty-folder']);
     expect(result.recoverableErrors).toHaveLength(0);
-    expect(store.has('contentia_folder:empty-folder')).toBe(false);
+    expect(surreal.store.has('contentia_folder:empty-folder')).toBe(false);
   });
 
   it('removeAtoms returns ForbiddenError for a non-empty folder (has file children)', async () => {
@@ -438,7 +384,7 @@ describe('SurrealDbStorageRepository', () => {
     expect(result.data).toHaveLength(0);
     expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
     // Folder record must still exist — we must not delete a non-empty folder.
-    expect(store.has('contentia_folder:docs')).toBe(true);
+    expect(surreal.store.has('contentia_folder:docs')).toBe(true);
   });
 
   it('removeAtoms returns ForbiddenError for a non-empty folder (has sub-folder children)', async () => {
@@ -449,7 +395,34 @@ describe('SurrealDbStorageRepository', () => {
     const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['parent']));
     expect(result.done).toEqual({ removed: 0, skipped: 1 });
     expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
-    expect(store.has('contentia_folder:parent')).toBe(true);
+    expect(surreal.store.has('contentia_folder:parent')).toBe(true);
+  });
+
+  it('removeAtoms returns ForbiddenError for a folder that has children but no record', async () => {
+    surreal.store.set('contentia_file:bare/child.md', {
+      id: 'contentia_file:bare/child.md',
+      path: 'bare/child.md',
+      parent: 'bare',
+      name: 'child',
+      type: 'file',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+    const result = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['bare']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+  });
+
+  it('removeAtoms fails, and deletes nothing, when a child probe fails', async () => {
+    await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'docs/readme', content: { body: 'x' } }),
+    );
+    const down = makeRepo(
+      answering(surql => surql.includes('WHERE parent'), () => new Response('oops', { status: 503 })),
+    );
+    const error = await failureOf(ContentiaStream.runPromiseCollect(down.removeAtoms(['docs'])));
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+    expect(surreal.store.has('contentia_folder:docs')).toBe(true);
   });
 
   it('removeAtoms returns NotFoundError for a key that is neither a file nor a folder', async () => {
@@ -502,9 +475,8 @@ describe('SurrealDbStorageRepository', () => {
   it('createFolder writes a record to the folder table; getFolder finds it', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    const stored = store.get('contentia_folder:empty');
+    const stored = surreal.store.get('contentia_folder:empty');
     expect(stored).toMatchObject({
-      id: 'contentia_folder:empty',
       type: 'folder',
       path: 'empty',
       name: 'empty',
@@ -513,19 +485,24 @@ describe('SurrealDbStorageRepository', () => {
     expect(folder.type).toBe('folder');
   });
 
-  it('createFolder is idempotent (UPSERT)', async () => {
+  it('createFolder writes its ancestors too, and is idempotent', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'twice' }));
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'twice' }));
-    expect(store.size).toBe(1);
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'x/y' }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'x/y' }));
+    expect([...surreal.store.keys()].sort()).toEqual(['contentia_folder:x', 'contentia_folder:x/y']);
   });
 
-  it('getFolder recognises an implicit folder via descendants', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'x' } }),
-    );
-    const folder = await ContentiaTask.runPromise(repo.getFolder('notes'));
+  it('getFolder recognises a folder that has children but no record', async () => {
+    surreal.store.set('contentia_file:notes/x.md', {
+      id: 'contentia_file:notes/x.md',
+      path: 'notes/x.md',
+      parent: 'notes',
+      name: 'x',
+      type: 'file',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+    const folder = await ContentiaTask.runPromise(makeRepo().getFolder('notes'));
     expect(folder.type).toBe('folder');
   });
 
@@ -534,27 +511,23 @@ describe('SurrealDbStorageRepository', () => {
     await expect(ContentiaTask.runPromise(repo.getFolder('nowhere'))).rejects.toThrow(/not found/i);
   });
 
-  it('SurQL uses type::thing() for safe id construction (sniffed)', async () => {
-    const repo = makeRepo();
+  it('record references are built with type::record()', async () => {
     await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/hello', content: { body: 'hi' } }),
+      makeRepo().createObject({ type: 'object', key: 'notes/hello', content: { body: 'hi' } }),
     );
-    // Find the CREATE statement in the recent SQL traffic. lastSqlBody is
-    // the LAST request — which was the SELECT for the read-back. Verify by
-    // searching all POSTs.
-    expect(sqlPostCount).toBeGreaterThan(0);
-    // The repository must have used `type::thing(...)` at some point.
-    // Easiest assertion: there's a stored record whose id is `<table>:<path>`.
-    expect(store.has('contentia_file:notes/hello.md')).toBe(true);
+    const writes = surreal.requests.filter(r => /^(CREATE|UPDATE|DELETE)/.test(r.surql));
+    expect(writes.length).toBeGreaterThan(0);
+    for (const write of writes) expect(write.surql).toContain('type::record(');
+    expect(surreal.store.has('contentia_file:notes/hello.md')).toBe(true);
   });
 
   it('table name option is validated against an injection-safe regex', async () => {
     const ds = new SurrealDbDataSource({
-      url: API,
-      namespace: NS,
-      database: DB,
-      auth: { token: TOKEN },
-      fetch: mockFetch,
+      url: SURREAL_API,
+      namespace: SURREAL_NS,
+      database: SURREAL_DB,
+      auth: { token: SURREAL_TOKEN },
+      fetch: surreal.fetch,
     });
     expect(() =>
       new SurrealDbStorageRepository({

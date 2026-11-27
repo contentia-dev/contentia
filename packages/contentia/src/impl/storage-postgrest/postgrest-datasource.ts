@@ -3,9 +3,10 @@ import * as Result from 'effect/Result';
 import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
+  ConflictError,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
-  NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
 } from 'contentia/core';
@@ -41,15 +42,58 @@ export interface PostgrestDataSourceOptions {
 /** A row returned by PostgREST — flat field-name to value map. */
 export type PostgrestRow = Record<string, unknown>;
 
+/** A comparison operator with a single operand. */
+export type PostgrestOperator = 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte' | 'like' | 'ilike';
+
 /**
- * Encode a literal value for inclusion in a PostgREST URL filter. PostgREST
- * uses `*` as the wildcard inside `like` / `ilike` (instead of SQL `%`)
- * and treats backslash as escaping. Special characters in `in.(…)` lists
- * need their commas escaped.
+ * One filter condition. The data source quotes values where PostgREST needs
+ * it, so pass them raw.
+ */
+export type PostgrestFilter =
+  | { readonly column: string, readonly operator: PostgrestOperator, readonly value: string }
+  | { readonly column: string, readonly operator: 'in', readonly values: readonly string[] };
+
+/** Options for {@link PostgrestDataSource.list} and {@link PostgrestDataSource.listAll}. */
+export interface PostgrestListOptions {
+  /** Conditions joined with `OR`, sent as one `or` parameter and combined with `filters` by `AND`. */
+  readonly or?: readonly PostgrestFilter[];
+  /** Columns to return, sent as `select`. Default: all columns. */
+  readonly select?: readonly string[];
+  /** Sent as `order`, e.g. `Path.asc`. */
+  readonly order?: string;
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+/** Rows requested per page by {@link PostgrestDataSource.listAll}. Supabase's default "Max rows" is 1000. */
+const PAGE_SIZE = 1000;
+
+/**
+ * Quote a value for use inside `in.(…)` or an `or=(…)` group: wrap it in
+ * double quotes and backslash-escape `"` and `\`. PostgREST needs this for
+ * any value containing one of its reserved characters (`,`, `.`, `:`, `*`,
+ * `(`, `)`); quoting every value is always safe there.
+ *
+ * Don't quote the value of a top-level filter such as `Name=eq.<value>`:
+ * PostgREST reads everything after the operator as the value, quotes
+ * included.
  *
  * Exported for callers building their own filters.
  */
-export const encodePostgrestValue = (value: string): string => encodeURIComponent(value);
+export const quotePostgrestValue = (value: string): string => `"${value.replace(/[\\"]/g, '\\$&')}"`;
+
+/** `column=in.(…)` / `column.eq.value` operand, quoted for a list or logic group. */
+const listOperand = (values: readonly string[]): string => `(${values.map(quotePostgrestValue).join(',')})`;
+
+/** Render a filter as a top-level query parameter value (`eq.raw`, `in.("a","b")`). */
+const topLevelFilterValue = (filter: PostgrestFilter): string =>
+  filter.operator === 'in' ? `in.${listOperand(filter.values)}` : `${filter.operator}.${filter.value}`;
+
+/** Render a filter as one condition inside an `or=(…)` group (`Name.eq."raw"`). */
+const logicCondition = (filter: PostgrestFilter): string =>
+  filter.operator === 'in'
+    ? `${filter.column}.in.${listOperand(filter.values)}`
+    : `${filter.column}.${filter.operator}.${quotePostgrestValue(filter.value)}`;
 
 const safeText = async (response: Response): Promise<string> => {
   try {
@@ -61,9 +105,11 @@ const safeText = async (response: Response): Promise<string> => {
 
 const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
   let detail = '';
+  let pgCode: string | undefined;
   try {
-    const parsed = JSON.parse(body) as { message?: string, hint?: string };
+    const parsed = JSON.parse(body) as { message?: string, code?: string };
     if (parsed.message) detail = `: ${parsed.message}`;
+    if (typeof parsed.code === 'string') pgCode = parsed.code;
   } catch { /* not JSON */ }
   switch (status) {
     case 401:
@@ -71,7 +117,17 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
     case 403:
       return Result.fail(new ForbiddenError(`PostgREST access denied for ${context}${detail}`));
     case 404:
-      return Result.fail(new NotFoundError(`PostgREST resource not found: ${context}`));
+      // The key is never in the URL: a 404 means the table or endpoint is
+      // missing (42P01, PGRST125, PGRST205), not the row.
+      return Result.fail(
+        new InternalError(`PostgREST table or endpoint not found for ${context}; check url and tableName${detail}`),
+      );
+    case 409:
+      // 23505 is Postgres' unique_violation; other 409s are e.g. foreign keys.
+      if (pgCode === '23505') {
+        return Result.fail(new EntryAlreadyExistsError(`PostgREST unique constraint failed for ${context}${detail}`));
+      }
+      return Result.fail(new ConflictError(`PostgREST conflict for ${context}${detail}`));
     case 429:
       return Result.fail(new TooManyRequestsError(`PostgREST rate-limited request for ${context}`));
     case 503:
@@ -84,25 +140,44 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
   }
 };
 
+const readRows = async <F>(response: Response, context: string): Promise<ContentiaResult<F[]>> => {
+  const text = await safeText(response);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (cause) {
+    return Result.fail(new InternalError(`PostgREST returned a non-JSON body for ${context}`, { cause }));
+  }
+  if (!Array.isArray(parsed)) {
+    return Result.fail(new InternalError(`PostgREST returned a non-array body for ${context}`));
+  }
+  return Result.succeed(parsed as F[]);
+};
+
+/** The total from a `Content-Range: 0-24/3573` header; `undefined` when absent or `*`. */
+const totalFromContentRange = (header: string | null): number | undefined => {
+  const match = header?.match(/\/(\d+)$/);
+  return match ? Number(match[1]) : undefined;
+};
+
 /**
  * Talks the [PostgREST API](https://docs.postgrest.org/en/stable/) over
  * `fetch`. Supabase exposes PostgREST automatically on every project, so
  * this is the same data source that hits a self-hosted PostgREST instance —
  * the only Supabase-specific knob is the `apikey` header.
  *
- * PostgREST's query DSL is the interesting bit — operator-suffix filters
- * tacked onto URL query parameters:
+ * Filters are `{column, operator, value}` conditions sent as PostgREST's
+ * operator-suffix query parameters:
  *
  *     ?Parent=eq.notes                          column equals
  *     ?Path=in.("a","b","c")                    column IN (list)
- *     ?or=(Name.eq.a.md,Name.eq.a.json)         logical OR
+ *     ?or=(Name.eq."a.md",Name.eq."a.json")     logical OR
  *     ?Path=eq.foo&Type=eq.folder               implicit AND
  *
- * Every filter shape this data source emits is built here; consumers
- * supply field name + operator + value tuples and the data source
- * URL-encodes them. PostgREST is strict about formatting — values
- * containing commas, dots, or parens inside `in.()` and `or=()` have to be
- * double-quoted.
+ * Values inside `in.(…)` and `or=(…)` are quoted with {@link quotePostgrestValue}.
+ *
+ * No method rejects: every failure, including a network error or an
+ * unparseable body, comes back as a failed `ContentiaResult`.
  */
 export class PostgrestDataSource {
   private readonly fetchImpl: typeof fetch;
@@ -125,21 +200,31 @@ export class PostgrestDataSource {
     this.schema = options.schema ?? 'public';
   }
 
-  private tableUrl(): string {
-    return `${this.url}/${encodeURIComponent(this.tableName)}`;
-  }
-
-  private async apikey(): Promise<string> {
-    if (this.auth.tokenProvider) return await this.auth.tokenProvider();
-    return this.auth.anonKey as string;
+  private tableUrl(filters: readonly PostgrestFilter[], options: PostgrestListOptions = {}): URL {
+    const url = new URL(`${this.url}/${encodeURIComponent(this.tableName)}`);
+    for (const f of filters) url.searchParams.append(f.column, topLevelFilterValue(f));
+    if (options.or && options.or.length > 0) {
+      url.searchParams.append('or', `(${options.or.map(logicCondition).join(',')})`);
+    }
+    if (options.select) url.searchParams.append('select', options.select.join(','));
+    if (options.order) url.searchParams.append('order', options.order);
+    if (options.limit !== undefined) url.searchParams.append('limit', String(options.limit));
+    if (options.offset !== undefined) url.searchParams.append('offset', String(options.offset));
+    return url;
   }
 
   private async request(
     method: string,
-    url: string,
-    init?: { body?: unknown, headers?: Record<string, string> },
-  ): Promise<Response> {
-    const apikey = await this.apikey();
+    url: URL,
+    context: string,
+    init?: { body?: unknown, headers?: Record<string, string>, passStatus?: number },
+  ): Promise<ContentiaResult<Response>> {
+    let apikey: string;
+    try {
+      apikey = this.auth.tokenProvider ? await this.auth.tokenProvider() : this.auth.anonKey as string;
+    } catch (cause) {
+      return Result.fail(new AuthenticationError(`PostgREST token provider failed for ${context}`, { cause }));
+    }
     const bearer = this.auth.userJwt ?? apikey;
     const headers: Record<string, string> = {
       apikey,
@@ -150,99 +235,102 @@ export class PostgrestDataSource {
       ...(this.auth.headers ?? {}),
       ...(init?.headers ?? {}),
     };
-    return this.fetchImpl(url, {
-      method,
-      headers,
-      body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
-    });
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url.toString(), {
+        method,
+        headers,
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+      });
+    } catch (cause) {
+      return Result.fail(new ServiceUnavailableError('PostgREST unreachable', { cause }));
+    }
+    if (!response.ok && response.status !== init?.passStatus) {
+      return errorForResponse(response.status, await safeText(response), context);
+    }
+    return Result.succeed(response);
   }
 
   /**
-   * Run a SELECT against the configured table. `filters` is a list of
-   * `{column, operator, value}` triples that get joined into PostgREST's
-   * URL form. Optional `or` clause is composed verbatim into `or=(…)`.
+   * One `GET` against the configured table. The server's row cap
+   * (`db-max-rows`, Supabase's "Max rows") can return fewer rows than asked
+   * for; use {@link listAll} to read every matching row.
    */
   async list<F extends PostgrestRow = PostgrestRow>(
-    filters: Array<
-      { column: string, operator: 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte' | 'like' | 'ilike' | 'in', value: string }
-    >,
-    options: { or?: string, limit?: number, order?: string } = {},
+    filters: readonly PostgrestFilter[],
+    options: PostgrestListOptions = {},
   ): Promise<ContentiaResult<F[]>> {
-    const url = new URL(this.tableUrl());
-    for (const f of filters) {
-      url.searchParams.append(f.column, `${f.operator}.${f.value}`);
-    }
-    if (options.or) url.searchParams.append('or', `(${options.or})`);
-    if (options.limit !== undefined) url.searchParams.append('limit', String(options.limit));
-    if (options.order) url.searchParams.append('order', options.order);
-
-    let response: Response;
-    try {
-      response = await this.request('GET', url.toString());
-    } catch (cause) {
-      return Result.fail(new ServiceUnavailableError('PostgREST unreachable', { cause }));
-    }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), 'list');
-    return Result.succeed((await response.json()) as F[]);
-  }
-
-  /** Insert one or more rows. Returns the inserted rows when `Prefer: return=representation` is set. */
-  async insert<F extends PostgrestRow>(rows: ReadonlyArray<F>): Promise<ContentiaResult<F[]>> {
-    let response: Response;
-    try {
-      response = await this.request('POST', this.tableUrl(), {
-        body: rows,
-        headers: { Prefer: 'return=representation' },
-      });
-    } catch (cause) {
-      return Result.fail(new ServiceUnavailableError('PostgREST unreachable', { cause }));
-    }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), 'insert');
-    return Result.succeed((await response.json()) as F[]);
+    const response = await this.request('GET', this.tableUrl(filters, options), 'list');
+    if (Result.isFailure(response)) return Result.fail(response.failure);
+    return readRows<F>(response.success, 'list');
   }
 
   /**
-   * Patch rows matching `filters`. Returns the updated rows when
-   * `Prefer: return=representation` is set.
+   * Every row matching `filters`, read in pages with `limit`/`offset` and
+   * `Prefer: count=exact`. It keeps going until it has read the total from
+   * `Content-Range`, so a server row cap smaller than the page size doesn't
+   * cut the result short. `options.order` should name a unique column so
+   * pages don't overlap; `limit` and `offset` are ignored.
    */
-  async update<F extends PostgrestRow>(
-    filters: Array<{ column: string, operator: 'eq' | 'in', value: string }>,
-    patch: Partial<F>,
+  async listAll<F extends PostgrestRow = PostgrestRow>(
+    filters: readonly PostgrestFilter[],
+    options: Omit<PostgrestListOptions, 'limit' | 'offset'> = {},
   ): Promise<ContentiaResult<F[]>> {
-    const url = new URL(this.tableUrl());
-    for (const f of filters) {
-      url.searchParams.append(f.column, `${f.operator}.${f.value}`);
-    }
-    let response: Response;
-    try {
-      response = await this.request('PATCH', url.toString(), {
-        body: patch,
-        headers: { Prefer: 'return=representation' },
+    const out: F[] = [];
+    for (;;) {
+      const url = this.tableUrl(filters, { ...options, limit: PAGE_SIZE, offset: out.length });
+      const response = await this.request('GET', url, 'list', {
+        headers: { Prefer: 'count=exact' },
+        passStatus: out.length > 0 ? 416 : undefined,
       });
-    } catch (cause) {
-      return Result.fail(new ServiceUnavailableError('PostgREST unreachable', { cause }));
+      if (Result.isFailure(response)) return Result.fail(response.failure);
+      // 416: the offset is past the total because rows went away between pages.
+      if (response.success.status === 416) return Result.succeed(out);
+      const rows = await readRows<F>(response.success, 'list');
+      if (Result.isFailure(rows)) return Result.fail(rows.failure);
+      out.push(...rows.success);
+      const total = totalFromContentRange(response.success.headers.get('Content-Range'));
+      if (rows.success.length === 0 || (total !== undefined && out.length >= total)) return Result.succeed(out);
     }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), 'update');
-    return Result.succeed((await response.json()) as F[]);
   }
 
-  /** Delete rows matching `filters`. Returns the deleted rows when `Prefer: return=representation` is set. */
-  async delete<F extends PostgrestRow>(
-    filters: Array<{ column: string, operator: 'eq' | 'in', value: string }>,
+  /** Insert rows with `Prefer: return=representation`; returns the inserted rows. */
+  async insert<F extends PostgrestRow>(rows: ReadonlyArray<F>): Promise<ContentiaResult<F[]>> {
+    const response = await this.request('POST', this.tableUrl([]), 'insert', {
+      body: rows,
+      headers: { Prefer: 'return=representation' },
+    });
+    if (Result.isFailure(response)) return Result.fail(response.failure);
+    return readRows<F>(response.success, 'insert');
+  }
+
+  /**
+   * Patch rows matching `filters` with `Prefer: return=representation`;
+   * returns the rows that were updated. Row-level security skips rows
+   * silently, so an empty result doesn't mean the rows don't exist.
+   */
+  async update<F extends PostgrestRow>(
+    filters: readonly PostgrestFilter[],
+    patch: Partial<F>,
   ): Promise<ContentiaResult<F[]>> {
-    const url = new URL(this.tableUrl());
-    for (const f of filters) {
-      url.searchParams.append(f.column, `${f.operator}.${f.value}`);
-    }
-    let response: Response;
-    try {
-      response = await this.request('DELETE', url.toString(), {
-        headers: { Prefer: 'return=representation' },
-      });
-    } catch (cause) {
-      return Result.fail(new ServiceUnavailableError('PostgREST unreachable', { cause }));
-    }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), 'delete');
-    return Result.succeed((await response.json()) as F[]);
+    const response = await this.request('PATCH', this.tableUrl(filters), 'update', {
+      body: patch,
+      headers: { Prefer: 'return=representation' },
+    });
+    if (Result.isFailure(response)) return Result.fail(response.failure);
+    return readRows<F>(response.success, 'update');
+  }
+
+  /**
+   * Delete rows matching `filters` with `Prefer: return=representation`;
+   * returns the rows that were deleted. Row-level security skips rows
+   * silently, so a row missing from the result may still exist.
+   */
+  async delete<F extends PostgrestRow>(filters: readonly PostgrestFilter[]): Promise<ContentiaResult<F[]>> {
+    const response = await this.request('DELETE', this.tableUrl(filters), 'delete', {
+      headers: { Prefer: 'return=representation' },
+    });
+    if (Result.isFailure(response)) return Result.fail(response.failure);
+    return readRows<F>(response.success, 'delete');
   }
 }

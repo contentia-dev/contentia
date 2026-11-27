@@ -72,6 +72,7 @@ One document per file or folder:
   "name":      "hello",
   "extension": "md",
   "content":   "...",
+  "revision":  1,
   "createdAt": "2026-…",
   "updatedAt": "2026-…"
 }
@@ -92,10 +93,10 @@ One document per file or folder:
 | Contentia operation               | MongoDB call(s)                                                                             |
 | --------------------------------- | ------------------------------------------------------------------------------------------- |
 | `getObject(key)`                  | `findOne({ type: 'file', parent, name })`                                                   |
-| `createObject`                    | `findOne` probe, then `insertOne` (duplicate key → `EntryAlreadyExistsError`)               |
-| `updateObject`                    | `findOne`, then `replaceOne({ _id }, …, { upsert: true })`                                  |
-| `createOrUpdateObject`            | `findOne`, then `replaceOne({ _id }, …, { upsert: true })`                                  |
-| `createFolder(key)`               | `findOne({ _id: key })`, then `insertOne` if missing                                        |
+| `createObject`                    | `findOne` probe, `insertOne` per ancestor folder, then `insertOne` for the file             |
+| `updateObject`                    | `findOne`, then `replaceOne({ _id, revision }, …)`                                          |
+| `createOrUpdateObject`            | `findOne`, then as `updateObject` if found, otherwise as `createObject`                     |
+| `createFolder(key)`               | `insertOne` for the folder and each ancestor                                                |
 | `getFolder(key)`                  | `findOne({ _id: key })`, then `countDocuments({ parent: key })`                             |
 | `listAtoms` / `listAtomSummaries` | `aggregate([{ $match: { parent } }, { $sort: { name: 1 } }, { $project: { content: 0 } }])` |
 | `removeAtoms(keys)`               | one `findOne` per key in parallel, then one `deleteMany({ _id: { $in } })`                  |
@@ -105,12 +106,17 @@ One document per file or folder:
 - **Listings.** The `$project: { content: 0 }` stage keeps document bodies out of listing results,
   so listing a large folder doesn't transfer its content. `listAtoms` then reads each object with
   `getObject`. Listing a folder that doesn't exist completes empty with `total: 0`.
-- **Folders.** `createFolder` writes a folder document. Creating an object doesn't write folder
-  documents for its ancestors. `getFolder` also resolves a folder that has no document but has
-  direct children, but a listing only shows a sub-folder once it has a folder document.
+- **Folders.** `createObject` and `createFolder` insert a folder document for every ancestor that
+  has none; a duplicate key means the folder is already there. `getFolder` also resolves a folder
+  that has no document but has direct children.
+- **Revisions.** Every file document has a `revision` counter, starting at 1, and
+  `metadata.revisionId` is that counter. A content write replaces the document with
+  `replaceOne({ _id, revision })` and bumps the counter, so a write that races another one fails
+  with `VersionMismatchError` instead of overwriting it. Passing a `metadata.revisionId` to
+  `updateObject` that isn't the current one fails the same way.
 - **Removal.** `removeAtoms` deletes all found files in one `deleteMany`. Empty folders are deleted
-  too. A non-empty folder is skipped with a recoverable `ForbiddenError`, a missing key with a
-  recoverable `NotFoundError`.
+  too. A folder with children is skipped with a recoverable `ForbiddenError`, a missing key with a
+  recoverable `NotFoundError`. If a lookup fails, the whole removal fails and nothing is deleted.
 - **No transactions.** Every write is a single-document operation. Cross-key consistency, such as
   moving a subtree, is up to the caller.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the pipeline output; `$skip`
@@ -123,3 +129,5 @@ One document per file or folder:
 | duplicate key (`11000`, `DuplicateKey`)          | `EntryAlreadyExistsError` |
 | `MongoNetworkError`, `MongoServerSelectionError` | `ServiceUnavailableError` |
 | anything else                                    | `InternalError`           |
+
+A conditional `replaceOne` that matches nothing (the revision moved on) is a `VersionMismatchError`.

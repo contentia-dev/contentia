@@ -109,32 +109,33 @@ records directly.
 
 ## Operation mapping
 
-| Contentia operation         | AT Protocol call(s)                                                                                                                                                                                                |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `getObject(key)`            | One `getRecord` per registered extension, in parallel.                                                                                                                                                             |
-| `createObject(key, …)`      | `getRecord` probes, then `createRecord`.                                                                                                                                                                           |
-| `updateObject(key, …)`      | `getRecord` probes, then `putRecord` with `swapRecord` set to the CID it read.                                                                                                                                     |
-| `createOrUpdateObject`      | `getRecord` probes, then `putRecord` without `swapRecord`.                                                                                                                                                         |
-| `createFolder(key)`         | `getRecord` on the folder collection, then `putRecord` if it is missing.                                                                                                                                           |
-| `removeAtoms([k₁…kₙ])`      | Each key is resolved in turn: file probes, then, on a miss, a folder `getRecord` and a `listRecords` probe for children. Then **one `applyWrites`** with a `#delete` action for every file and empty folder found. |
-| `listAtomSummaries(folder)` | Two `listRecords` calls per folder level, one per collection, bounded by `rkeyStart`/`rkeyEnd`.                                                                                                                    |
-| `getCapabilities()`         | No I/O.                                                                                                                                                                                                            |
+| Contentia operation         | AT Protocol call(s)                                                                                                                                                                                                                                   |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getObject(key)`            | One `getRecord` per registered extension, in parallel.                                                                                                                                                                                                |
+| `createObject(key, …)`      | `getRecord` probes, then `putRecord` with `swapRecord: null`, which only writes if the rkey is still free.                                                                                                                                            |
+| `updateObject(key, …)`      | `getRecord` probes, then `putRecord` with `swapRecord` set to the CID it read.                                                                                                                                                                        |
+| `createOrUpdateObject`      | `getRecord` probes, then `putRecord` without `swapRecord`.                                                                                                                                                                                            |
+| `createFolder(key)`         | `getRecord` on the folder collection, then `putRecord` if it is missing.                                                                                                                                                                              |
+| `getFolder(key)`            | `getRecord` on the folder collection; on a miss, a full read of both collections to look for anything under the key.                                                                                                                                  |
+| `removeAtoms([k₁…kₙ])`      | Each key is resolved in turn: file probes, then, on a miss, a folder `getRecord` and (once per call) a full read of both collections to check for children. Then **one `applyWrites`** with a `#delete` action for every file and empty folder found. |
+| `listAtomSummaries(folder)` | A full read of both collections, then the tree is built in memory.                                                                                                                                                                                    |
+| `listAtoms(folder)`         | The same read; objects are built from the records it returned, with no further requests.                                                                                                                                                              |
+| `getCapabilities()`         | No I/O.                                                                                                                                                                                                                                               |
 
-`applyWrites` commits the whole batch or none of it. A non-empty folder is not deleted and is
-reported as a recoverable `ForbiddenError`; a key that is neither a file nor a folder is reported as
-a recoverable `NotFoundError`.
+`applyWrites` commits the whole batch or none of it. A non-empty folder (one with files or
+sub-folders under it) is not deleted and is reported as a recoverable `ForbiddenError`; a key that
+is neither a file nor a folder is reported as a recoverable `NotFoundError`.
 
-## rkey range scans
+## Listings
 
-`listRecords` takes `rkeyStart` and `rkeyEnd`, and the repository uses them to scan one folder:
+`com.atproto.repo.listRecords` takes only `collection`, `limit` (at most 100), `cursor` and
+`reverse`; it has no key-range filter. A "full read" is therefore `listRecords` on each collection,
+100 records at a time, following `cursor` until the PDS returns an empty page. The repository picks
+out a folder's direct children by each record's `path`. A folder with no folder record of its own
+appears as soon as anything exists under it. Listing a folder that doesn't exist completes empty,
+with no warning.
 
-```
-rkeyStart = 'notes:'
-rkeyEnd   = 'notes;'   // `;` is the next ASCII character after `:`
-```
-
-The direct children are then picked out by each record's `parent` field. Folders that have no folder
-record of their own appear as soon as a file exists under them.
+The cost of a listing grows with the size of the whole repo, not of the folder.
 
 ## Caveats
 
@@ -142,12 +143,16 @@ record of their own appear as soon as a file exists under them.
   PDS.
 - **Unknown lexicons.** `dev.contentia.*` is not a published lexicon, so the PDS stores these
   records without validating them against a schema.
-- **Concurrency.** Only `updateObject` sends `swapRecord`; `createOrUpdateObject` is last write
-  wins. A swap that loses the race is rejected by the PDS (`InvalidSwap`) and currently surfaces as
-  an `InternalError`.
-- **Listing size.** Each folder level reads one `listRecords` page of up to 100 records per
-  collection; further pages are not fetched. Pagination is in-memory offset/page slicing over that
-  result. Cursor pagination and `subscribeChanges` are not supported.
-- **Errors.** HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, 404 → `NotFoundError`, 409
-  or `RecordAlreadyExists` → `EntryAlreadyExistsError`, 429 → `TooManyRequestsError`, 5xx →
-  `ServiceUnavailableError`, anything else → `InternalError`.
+- **Concurrency.** `updateObject` writes with `swapRecord` set to the CID it read, and checks a
+  `metadata.revisionId` you pass against that CID first. A stale revision, or a concurrent write
+  that lands between the read and the write (`InvalidSwap`), fails with `VersionMismatchError`.
+  `createObject` writes with `swapRecord: null`, so losing a race for the key fails with
+  `EntryAlreadyExistsError`. `createOrUpdateObject` is last write wins.
+- **Capabilities.** Pagination is in-memory offset/page slicing over the full read. Cursor
+  pagination and `subscribeChanges` are not supported.
+- **Errors.** The lexicon error name wins over the status: `RecordNotFound` → `NotFoundError` (from
+  `getRecord`, a miss), `InvalidSwap` → `VersionMismatchError`. Otherwise HTTP 401 →
+  `AuthenticationError`, 403 → `ForbiddenError`, 404 → `NotFoundError`, 409 →
+  `EntryAlreadyExistsError`, 429 → `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, a body
+  that isn't JSON or anything else → `InternalError`. A failed probe is never read as "not found":
+  `getObject`, `createObject`, `removeAtoms` and the rest fail with the probe's error.

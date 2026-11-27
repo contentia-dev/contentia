@@ -190,10 +190,12 @@ export class Neo4jDataSource {
       return Result.fail(new ServiceUnavailableError('Neo4j unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), 'tx/commit');
-    const envelope = await response.json() as {
-      results?: CypherResult[],
-      errors?: Array<{ code?: string, message?: string }>,
-    };
+    let envelope: { results?: CypherResult[], errors?: Array<{ code?: string, message?: string }> };
+    try {
+      envelope = await response.json() as typeof envelope;
+    } catch (cause) {
+      return Result.fail(new InternalError('Neo4j returned a body that is not JSON', { cause }));
+    }
     if (envelope.errors && envelope.errors.length > 0) {
       // The first Cypher-level error is the most informative; surface it.
       const err = envelope.errors[0]!;

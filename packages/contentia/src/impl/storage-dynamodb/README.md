@@ -87,13 +87,30 @@ ETag      = opaque per-write tag             exposed as metadata.revisionId
 - **Consistency.** Every `GetItem` and `Query` is sent with `ConsistentRead: true`, so a read always
   sees the write before it. A strongly consistent read costs twice the read capacity of an
   eventually consistent one.
-- **Deletes.** `removeAtoms` refuses a folder that still has children and reports a key that doesn't
-  exist as skipped. Both come back as recoverable errors, not failures.
+- **Deletes.** `removeAtoms` refuses a folder that still has children with a `ForbiddenError` and
+  reports a key that doesn't exist as skipped with a `NotFoundError`. Both come back as recoverable
+  errors, not failures.
 - **Item size.** DynamoDB items are at most 400 KB, which bounds the size of one serialized object.
   Keep large binaries in an assets repository.
 - **Capabilities.** Listings follow `LastEvaluatedKey` to the end of the partition, then apply
   offset/page pagination in memory. Cursor pagination and change signals (`getSyncToken`,
   `listChanges`, `subscribeChanges`) are not supported.
+
+## Errors
+
+DynamoDB reports a missing item as an empty result, so no DynamoDB error becomes a `NotFoundError`.
+
+| DynamoDB error                                                                                                                                             | Error                     |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| `ResourceNotFoundException` (the table doesn't exist, or is still being created)                                                                           | `InternalError`           |
+| `UnrecognizedClientException`, `MissingAuthenticationTokenException`, `IncompleteSignatureException`, `InvalidSignatureException`, `ExpiredTokenException` | `AuthenticationError`     |
+| `AccessDeniedException`                                                                                                                                    | `ForbiddenError`          |
+| `ProvisionedThroughputExceededException`, `ThrottlingException`, `RequestLimitExceeded`                                                                    | `TooManyRequestsError`    |
+| `InternalServerError`, `ServiceUnavailable`, any 5xx                                                                                                       | `ServiceUnavailableError` |
+| anything else                                                                                                                                              | `InternalError`           |
+
+A write first reads the rows it depends on (the existing object, the folder chain). If that read
+fails, the write fails with the same error and nothing is written.
 
 ## Testing
 

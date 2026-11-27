@@ -9,14 +9,16 @@ unpublished drafts, and revision history.
 
 ```ts
 import { DrizzleDocumentsRepository } from 'contentia/documents/drizzle';
-import { and, count, eq, inArray, like, lte, ne } from 'drizzle-orm';
+import { and, count, eq, inArray, lte, ne, sql } from 'drizzle-orm';
 
 import { db, documentsTable, revisionsTable } from './db';
 
 const repo = new DrizzleDocumentsRepository({
   documentQueryBuilders: {
     keyEquals: v => eq(documentsTable.key, v),
-    keyStartsWith: p => like(documentsTable.key, `${p}%`),
+    // Escape LIKE wildcards, so the key `my_post` doesn't match `myXpost`.
+    keyStartsWith: p =>
+      sql`${documentsTable.key} LIKE ${p.replace(/[!%_]/g, '!$&') + '%'} ESCAPE '!'`,
     statusEquals: v => eq(documentsTable.status, v),
     statusNotEquals: v => ne(documentsTable.status, v),
     statusIn: vs => inArray(documentsTable.status, vs),

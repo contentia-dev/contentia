@@ -19,3 +19,7 @@ wrap a vendor SDK (DynamoDB, S3 assets, Azure Blob, MongoDB, LDAP) take the call
 a structural interface. Every storage adapter runs the shared `StorageRepository` contract tests
 against an in-memory fake of its service, advertises `changes: unsupportedChanges`, and forwards
 recoverable warnings from the reads it makes after a write.
+
+Service requirements, each in the adapter's README: SurrealDB 3.x, ClickHouse 24.4 or later, a
+`revision` property on Gel's `ContentiaFile`, a `Revision` column in the libSQL table, the adapter's
+reference functions deployed to Convex, and the `browse` ACL on the Algolia key.

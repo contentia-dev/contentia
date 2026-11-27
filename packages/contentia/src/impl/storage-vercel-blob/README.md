@@ -35,8 +35,9 @@ await repo.createObject({ type: 'object', key: 'notes/hello', content: { title: 
 | `apiUrl`             | no       | `'https://blob.vercel-storage.com'` | API base URL.                                                                     |
 | `fetch`              | no       | `globalThis.fetch`                  | `fetch` implementation, for tests and runtimes without a global.                  |
 
-The token is sent as `Authorization: Bearer …` on API requests. Reads fetch the blob's public URL
-without it. The constructor throws if neither `auth.token` nor `auth.tokenProvider` is set.
+The token is sent as `Authorization: Bearer …` on API requests, with `x-api-version: 13`, the API
+version the `@vercel/blob` 2.9 SDK sends. Reads fetch the blob's public URL without the token. The
+constructor throws if neither `auth.token` nor `auth.tokenProvider` is set.
 
 ### `VercelBlobStorageRepository` options
 
@@ -51,23 +52,26 @@ without it. The constructor throws if neither `auth.token` nor `auth.tokenProvid
 
 ## Operation mapping
 
-| Operation                   | Vercel Blob call(s)                                               |
-| --------------------------- | ----------------------------------------------------------------- |
-| `getObject(key)`            | `GET /?prefix=<key>.`, then GET of the blob URL                   |
-| `createObject`              | `GET /?prefix=<key>.`, then `PUT /<key>.<ext>?addRandomSuffix=0`  |
-| `updateObject`              | `GET /?prefix=<key>.`, then `PUT` to the resolved pathname        |
-| `createOrUpdateObject`      | `GET /?prefix=<key>.`, then `PUT` to the existing or new pathname |
-| `createFolder(key)`         | `PUT /<key>/.keep`                                                |
-| `removeAtoms([k₁…kₙ])`      | n × `GET /?prefix=…`, then one `POST /delete` with every URL      |
-| `listAtomSummaries(folder)` | `GET /?prefix=<folder>/&cursor=…` until `hasMore` is false        |
+| Operation                   | Vercel Blob call(s)                                                                    |
+| --------------------------- | -------------------------------------------------------------------------------------- |
+| `getObject(key)`            | `GET /?prefix=<key>.`, then GET of the blob URL                                        |
+| `createObject`              | `GET /?prefix=<key>.`, then `PUT /?pathname=<key>.<ext>` with `x-allow-overwrite: 0`   |
+| `updateObject`              | `GET /?prefix=<key>.`, then `PUT` to the resolved pathname with `x-allow-overwrite: 1` |
+| `createOrUpdateObject`      | `GET /?prefix=<key>.`, then `PUT` to the existing or new pathname, overwrite allowed   |
+| `createFolder(key)`         | `PUT /?pathname=<key>/.keep`                                                           |
+| `removeAtoms([k₁…kₙ])`      | n × `GET /?prefix=…`, then one `POST /delete` with every URL                           |
+| `listAtomSummaries(folder)` | `GET /?prefix=<folder>/&cursor=…` until `hasMore` is false                             |
 
-Every write re-reads the object afterwards, which adds another list and blob GET.
+The `GET /?prefix=<key>.` probe pages through the cursor until it finds `<key>.<extension>` for a
+registered extension. If it fails, the operation fails with that error; a failed probe never counts
+as a missing key. Every write re-reads the object afterwards, which adds another list and blob GET.
 
 ## Behaviour notes
 
-- **No random suffix.** Vercel Blob appends a random suffix to uploaded pathnames by default. The
-  data source sends `addRandomSuffix=0` on every upload so a key always maps to the same pathname
-  and overwrites replace the blob.
+- **Uploads.** Uploads send their options as headers, as the SDK does: `x-add-random-suffix: 0`, so
+  a key always maps to the same pathname, and `x-vercel-blob-access: public`. Creates send
+  `x-allow-overwrite: 0`, so a create that races another fails with `EntryAlreadyExistsError`
+  instead of replacing the blob; updates send `x-allow-overwrite: 1`.
 - **Folders.** Vercel Blob has no folders. `createFolder` writes an empty `.keep` blob, and a folder
   exists while anything is stored under its prefix. Listing a folder that doesn't exist completes
   empty, with no warning.
@@ -76,10 +80,14 @@ Every write re-reads the object afterwards, which adds another list and blob GET
 - **Extensions.** Pathnames are `<key>.<ext>`. `createObject` fails with `EntryAlreadyExistsError`
   if the key exists under any registered extension.
 - **Deletes.** `POST /delete` takes URLs, not pathnames, so `removeAtoms` resolves each key to its
-  URL first, then deletes them all in one request. Only objects are resolved: a missing key, and a
-  folder key, are reported as skipped with a recoverable `NotFoundError`.
-- **Metadata.** `revisionId` is the blob URL, which doesn't change on overwrite, so there is no
-  optimistic concurrency. `createdAt` and `updatedAt` are the time of the read.
+  URL first, then deletes them all in one request. A folder key deletes the folder's `.keep` when
+  that is all it holds; a folder with anything else in it is skipped with a recoverable
+  `ForbiddenError`. A missing key is skipped with a recoverable `NotFoundError`.
+- **Metadata.** `revisionId` is the blob's ETag, which changes on every write. `createdAt` and
+  `updatedAt` are both the blob's `uploadedAt`, which an overwrite moves.
+- **Caching.** Reads go through Vercel's CDN, which can serve the previous content for up to 60
+  seconds after an overwrite or delete. The `revisionId` comes from the list API and is current, so
+  in that window it can be newer than the content it comes with.
 - **Access.** Blobs are readable by anyone with the URL. For private content, serve reads through
   your own function.
 - **Capabilities.** Pagination is in-memory offset/page slicing. Cursor pagination and
@@ -87,15 +95,19 @@ Every write re-reads the object afterwards, which adds another list and blob GET
 
 ## Errors
 
-| Vercel Blob response | Error                     |
-| -------------------- | ------------------------- |
-| network failure      | `ServiceUnavailableError` |
-| 401                  | `AuthenticationError`     |
-| 403                  | `ForbiddenError`          |
-| 404                  | `NotFoundError`           |
-| 429                  | `TooManyRequestsError`    |
-| 5xx                  | `ServiceUnavailableError` |
-| other non-2xx        | `InternalError`           |
+The API's error body carries a code, which decides the error, as it does in the SDK:
 
-Key resolution treats a failed list request as "not found", so `getObject`, `updateObject` and
-`removeAtoms` report `NotFoundError` rather than the error above when that request fails.
+| Vercel Blob response                 | Error                                                                                         |
+| ------------------------------------ | --------------------------------------------------------------------------------------------- |
+| network failure                      | `ServiceUnavailableError`                                                                     |
+| `not_found`                          | `NotFoundError`                                                                               |
+| `store_not_found`                    | `InternalError`                                                                               |
+| `forbidden`                          | `ForbiddenError`                                                                              |
+| `bad_request` saying the blob exists | `EntryAlreadyExistsError`                                                                     |
+| `precondition_failed`                | `ConflictError`                                                                               |
+| `rate_limited`                       | `TooManyRequestsError`                                                                        |
+| `service_unavailable`                | `ServiceUnavailableError`                                                                     |
+| no code: 401 / 403 / 429 / 5xx       | `AuthenticationError` / `ForbiddenError` / `TooManyRequestsError` / `ServiceUnavailableError` |
+| anything else, including a bare 404  | `InternalError`                                                                               |
+
+A blob URL that answers 404 on read is a `NotFoundError`.

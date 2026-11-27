@@ -1,239 +1,48 @@
-import { ContentiaStream, ContentiaTask, NotFoundError, VersionMismatchError } from 'contentia/core';
+import {
+  BadRequestError,
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import { ContentfulStorageRepository } from './contentful-storage-repository.js';
-import { contentfulContractCase } from './testing/index.js';
+import {
+  ACCESS_TOKEN,
+  API_URL,
+  contentfulContractCase,
+  createMockContentful,
+  ENV_ID,
+  SPACE_ID,
+} from './testing/index.js';
 
 runStorageRepositoryContract(contentfulContractCase);
-
-// ---------------------------------------------------------------------------
-// Tiny in-memory Contentful CMA mock — handles the subset the repository
-// touches: content_types CRUD, content_types/{id}/published activation,
-// entries CRUD with X-Contentful-Version OCC and X-Contentful-Content-Type.
-// ---------------------------------------------------------------------------
-
-interface MockContentType {
-  id: string;
-  name: string;
-  version: number;
-  publishedVersion?: number;
-  createdAt: string;
-  updatedAt: string;
-}
-
-interface MockEntry {
-  id: string;
-  contentTypeId: string;
-  version: number;
-  fields: Record<string, Record<string, unknown>>;
-  createdAt: string;
-  updatedAt: string;
-}
-
-const SPACE = 'demo-space';
-const ENV = 'master';
-const API_URL = 'https://mock.cma.contentful.test';
-
-const headerOf = (init: RequestInit | undefined, name: string): string | undefined => {
-  if (!init?.headers) return undefined;
-  const h = init.headers as Record<string, string>;
-  return h[name] ?? h[name.toLowerCase()];
-};
-
-const createMockCma = () => {
-  const contentTypes = new Map<string, MockContentType>();
-  const entries = new Map<string, MockEntry>();
-
-  const ctEnvelope = (ct: MockContentType, fields: Array<Record<string, unknown>>) => ({
-    sys: {
-      id: ct.id,
-      type: 'ContentType',
-      version: ct.version,
-      publishedVersion: ct.publishedVersion,
-      createdAt: ct.createdAt,
-      updatedAt: ct.updatedAt,
-    },
-    name: ct.name,
-    fields,
-  });
-
-  const entryEnvelope = (entry: MockEntry) => ({
-    sys: {
-      id: entry.id,
-      type: 'Entry',
-      version: entry.version,
-      contentType: { sys: { id: entry.contentTypeId } },
-      createdAt: entry.createdAt,
-      updatedAt: entry.updatedAt,
-    },
-    fields: entry.fields,
-  });
-
-  const json = (body: unknown, init?: ResponseInit) =>
-    new Response(JSON.stringify(body), { ...init, headers: { 'Content-Type': 'application/json' } });
-
-  const fetchImpl: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input.toString());
-    const method = (init?.method ?? 'GET').toUpperCase();
-    const envPrefix = `/spaces/${SPACE}/environments/${ENV}`;
-    const path = url.pathname.startsWith(envPrefix) ? url.pathname.slice(envPrefix.length) : url.pathname;
-
-    // ---- Content types -------------------------------------------------
-    if (path === '/content_types' && method === 'GET') {
-      const items = [...contentTypes.values()].map(ct => ctEnvelope(ct, []));
-      return json({ items, total: items.length });
-    }
-    const ctMatch = path.match(/^\/content_types\/([^/]+)$/);
-    const ctPublishedMatch = path.match(/^\/content_types\/([^/]+)\/published$/);
-
-    if (ctMatch && method === 'GET') {
-      const id = decodeURIComponent(ctMatch[1]);
-      const ct = contentTypes.get(id);
-      if (!ct) return json({ message: 'not found' }, { status: 404 });
-      return json(ctEnvelope(ct, []));
-    }
-    if (ctMatch && method === 'PUT') {
-      const id = decodeURIComponent(ctMatch[1]);
-      const body = JSON.parse((init?.body as string) ?? '{}') as { name: string, fields: unknown[] };
-      const now = new Date().toISOString();
-      const existing = contentTypes.get(id);
-      const ct: MockContentType = existing
-        ? { ...existing, name: body.name, version: existing.version + 1, updatedAt: now }
-        : { id, name: body.name, version: 1, createdAt: now, updatedAt: now };
-      contentTypes.set(id, ct);
-      return json(ctEnvelope(ct, body.fields as Array<Record<string, unknown>>));
-    }
-    if (ctPublishedMatch && method === 'PUT') {
-      const id = decodeURIComponent(ctPublishedMatch[1]);
-      const ct = contentTypes.get(id);
-      if (!ct) return json({ message: 'not found' }, { status: 404 });
-      const v = Number(headerOf(init, 'X-Contentful-Version') ?? 0);
-      if (v !== ct.version) return json({ message: 'version mismatch' }, { status: 409 });
-      const now = new Date().toISOString();
-      const next: MockContentType = {
-        ...ct,
-        publishedVersion: ct.version,
-        version: ct.version + 1,
-        updatedAt: now,
-      };
-      contentTypes.set(id, next);
-      return json(ctEnvelope(next, []));
-    }
-
-    // ---- Entries -------------------------------------------------------
-    if (path === '/entries' && method === 'GET') {
-      const contentTypeId = url.searchParams.get('content_type');
-      const matched = [...entries.values()].filter(e => !contentTypeId || e.contentTypeId === contentTypeId);
-      return json({ items: matched.map(entryEnvelope), total: matched.length });
-    }
-    const entryMatch = path.match(/^\/entries\/([^/]+)$/);
-    if (entryMatch && method === 'GET') {
-      const id = decodeURIComponent(entryMatch[1]);
-      const entry = entries.get(id);
-      if (!entry) return json({ message: 'not found' }, { status: 404 });
-      return json(entryEnvelope(entry));
-    }
-    if (entryMatch && method === 'PUT') {
-      const id = decodeURIComponent(entryMatch[1]);
-      const body = JSON.parse((init?.body as string) ?? '{}') as {
-        fields: Record<string, Record<string, unknown>>,
-      };
-      const contentTypeHdr = headerOf(init, 'X-Contentful-Content-Type');
-      const versionHdr = headerOf(init, 'X-Contentful-Version');
-      const existing = entries.get(id);
-      const now = new Date().toISOString();
-
-      if (!existing) {
-        if (!contentTypeHdr) {
-          return json({ message: 'X-Contentful-Content-Type required for create' }, { status: 422 });
-        }
-        const entry: MockEntry = {
-          id,
-          contentTypeId: contentTypeHdr,
-          version: 1,
-          fields: body.fields,
-          createdAt: now,
-          updatedAt: now,
-        };
-        entries.set(id, entry);
-        return json(entryEnvelope(entry));
-      }
-      // Update path
-      if (versionHdr === undefined) {
-        return json({ message: 'X-Contentful-Version required for update' }, { status: 409 });
-      }
-      if (Number(versionHdr) !== existing.version) {
-        return json({ message: 'version mismatch' }, { status: 409 });
-      }
-      const updated: MockEntry = {
-        ...existing,
-        fields: body.fields,
-        version: existing.version + 1,
-        updatedAt: now,
-      };
-      entries.set(id, updated);
-      return json(entryEnvelope(updated));
-    }
-    if (entryMatch && method === 'DELETE') {
-      const id = decodeURIComponent(entryMatch[1]);
-      const entry = entries.get(id);
-      if (!entry) return json({ message: 'not found' }, { status: 404 });
-      const versionHdr = headerOf(init, 'X-Contentful-Version');
-      if (versionHdr === undefined || Number(versionHdr) !== entry.version) {
-        return json({ message: 'version mismatch' }, { status: 409 });
-      }
-      entries.delete(id);
-      return new Response(null, { status: 204 });
-    }
-
-    return new Response(`{"unhandled":"${method} ${url.pathname}"}`, { status: 501 });
-  };
-
-  return { contentTypes, entries, fetch: fetchImpl };
-};
 
 // ---------------------------------------------------------------------------
 // Test fixtures
 // ---------------------------------------------------------------------------
 
-let cma: ReturnType<typeof createMockCma>;
+let cma: ReturnType<typeof createMockContentful>;
 
 beforeEach(() => {
-  cma = createMockCma();
-});
-afterEach(() => {
-  cma.contentTypes.clear();
-  cma.entries.clear();
+  cma = createMockContentful();
 });
 
 const makeRepo = () =>
   new ContentfulStorageRepository({
-    spaceId: SPACE,
-    environmentId: ENV,
-    auth: { accessToken: 'CFPAT-test' },
+    spaceId: SPACE_ID,
+    environmentId: ENV_ID,
+    auth: { accessToken: ACCESS_TOKEN },
     apiUrl: API_URL,
     fetch: cma.fetch,
   });
 
-const seedContentType = (id: string) => {
-  const now = new Date('2026-01-01').toISOString();
-  cma.contentTypes.set(id, { id, name: id, version: 2, publishedVersion: 1, createdAt: now, updatedAt: now });
-};
-
-const seedEntry = (id: string, contentTypeId: string, fields: Record<string, unknown>) => {
-  const now = new Date('2026-01-01').toISOString();
-  cma.entries.set(id, {
-    id,
-    contentTypeId,
-    version: 1,
-    fields: Object.fromEntries(
-      Object.entries(fields).map(([k, v]) => [k, { 'en-US': v }]),
-    ),
-    createdAt: now,
-    updatedAt: now,
-  });
-};
+const seedContentType = (id: string) => cma.seedContentType(id);
+const seedEntry = (id: string, contentTypeId: string, fields: Record<string, unknown>) =>
+  cma.seedEntry(id, contentTypeId, fields);
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -373,5 +182,35 @@ describe('ContentfulStorageRepository optimistic concurrency', () => {
         }),
       ),
     ).rejects.toThrow(VersionMismatchError);
+  });
+});
+
+describe('ContentfulStorageRepository options', () => {
+  it('takes no serializerRegistry: field values map onto content directly', () => {
+    const repo = new ContentfulStorageRepository({
+      spaceId: SPACE_ID,
+      auth: { accessToken: ACCESS_TOKEN },
+      apiUrl: API_URL,
+      fetch: cma.fetch,
+      // @ts-expect-error -- not an option; Contentful content needs no serializer
+      serializerRegistry: {},
+    });
+    expect(repo).toBeInstanceOf(ContentfulStorageRepository);
+  });
+});
+
+describe('ContentfulStorageRepository removeAtoms key validation', () => {
+  it('refuses the storage root without asking Contentful', async () => {
+    const result = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(cma.requests).toHaveLength(0);
+  });
+
+  it('refuses keys deeper than two segments without asking Contentful', async () => {
+    const result = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['blog/a/b']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors[0]).toBeInstanceOf(BadRequestError);
+    expect(cma.requests).toHaveLength(0);
   });
 });

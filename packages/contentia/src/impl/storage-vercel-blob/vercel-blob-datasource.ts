@@ -3,6 +3,8 @@ import * as Result from 'effect/Result';
 import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
+  ConflictError,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
   NotFoundError,
@@ -14,14 +16,14 @@ import {
  * The public Vercel Blob API surface.
  *
  * Vercel Blob is a hosted blob store that fronts the upstream object store
- * over `https://blob.vercel-storage.com`. The wire shape is unusual for two
- * reasons:
+ * over `https://blob.vercel-storage.com`. The requests below are the ones the
+ * official `@vercel/blob` SDK (2.9) sends:
  *
- *   1. **Uploads add a random suffix by default.** `PUT /<pathname>` returns
- *      a URL like `https://<token-id>.public.blob.vercel-storage.com/<pathname>-<8-char-suffix>`
- *      unless `?addRandomSuffix=0` is set. We always disable the suffix —
- *      Contentia owns the key, and a non-deterministic URL would force a read
- *      lookup before every overwrite.
+ *   1. **Upload options are headers.** `PUT /?pathname=<pathname>` takes
+ *      `x-add-random-suffix`, `x-allow-overwrite`, `x-content-type` and
+ *      `x-vercel-blob-access`. We always send `x-add-random-suffix: 0`, since
+ *      Contentia owns the key, and choose `x-allow-overwrite` per call: a
+ *      create must not replace an existing blob, an update must.
  *
  *   2. **Deletes go through `POST /delete` with URLs in the body.** Not a
  *      `DELETE /<pathname>` like every other blob store. The single endpoint
@@ -29,6 +31,9 @@ import {
  *      effort; Vercel does not document atomicity).
  */
 const DEFAULT_API_URL = 'https://blob.vercel-storage.com';
+
+/** The Blob API version the `@vercel/blob` SDK (2.9) sends as `x-api-version`; the response shapes below are its. */
+const API_VERSION = '13';
 
 export interface VercelBlobAuth {
   /** Read/write token from the Vercel dashboard (`BLOB_READ_WRITE_TOKEN`). */
@@ -47,22 +52,29 @@ export interface VercelBlobDataSourceOptions {
   readonly fetch?: typeof fetch;
 }
 
-/** Shape returned by `PUT /<pathname>`. */
+/** Shape returned by `PUT /?pathname=<pathname>`. */
 export interface VercelBlobUploadResult {
   /** Final public URL (with or without random suffix). */
   readonly url: string;
+  readonly downloadUrl?: string;
   /** Path the upload was stored under (matches the request pathname). */
   readonly pathname: string;
   readonly contentType?: string;
   readonly contentDisposition?: string;
+  /** The blob's ETag; changes on every write. */
+  readonly etag?: string;
 }
 
 /** Shape of an entry returned by `GET /` (list). */
 export interface VercelBlobListEntry {
   readonly url: string;
+  readonly downloadUrl?: string;
   readonly pathname: string;
   readonly size: number;
+  /** When the current content was written; an overwrite moves it. */
   readonly uploadedAt: string;
+  /** The blob's ETag; changes on every write. */
+  readonly etag?: string;
 }
 
 export interface VercelBlobListPage {
@@ -79,15 +91,48 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
+/**
+ * Map a Blob API error. The API answers `{error: {code, message}}`, and the
+ * code decides the error, as in the SDK: only `not_found` (a blob that
+ * doesn't exist) is a `NotFoundError`. `store_not_found` means the token
+ * points at a store that doesn't exist, a configuration error. Without a
+ * code, the status decides; a bare 404 means a wrong API URL.
+ */
 const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
-  const detail = body ? `: ${body.slice(0, 200)}` : '';
+  let code: string | undefined;
+  let message: string | undefined;
+  try {
+    const parsed = JSON.parse(body) as { error?: { code?: string, message?: string } };
+    code = parsed.error?.code;
+    message = parsed.error?.message;
+  } catch { /* not JSON */ }
+  const detail = message ? `: ${message}` : body ? `: ${body.slice(0, 200)}` : '';
+  switch (code) {
+    case 'not_found':
+      return Result.fail(new NotFoundError(`Vercel Blob not found: ${context}`));
+    case 'store_not_found':
+      return Result.fail(new InternalError(`Vercel Blob store not found for ${context}; check the token${detail}`));
+    case 'forbidden':
+      return Result.fail(new ForbiddenError(`Vercel Blob access denied for ${context}${detail}`));
+    case 'precondition_failed':
+      return Result.fail(new ConflictError(`Vercel Blob changed concurrently: ${context}${detail}`));
+    case 'rate_limited':
+      return Result.fail(new TooManyRequestsError(`Vercel Blob rate-limited request for ${context}`));
+    case 'service_unavailable':
+      return Result.fail(new ServiceUnavailableError(`Vercel Blob service unavailable for ${context}`));
+    case 'bad_request':
+      if (message && /already exists/i.test(message)) {
+        return Result.fail(new EntryAlreadyExistsError(`Vercel Blob already exists: ${context}`));
+      }
+      return Result.fail(new InternalError(`Vercel Blob rejected ${context}${detail}`));
+  }
   switch (status) {
     case 401:
       return Result.fail(new AuthenticationError(`Vercel Blob authentication failed for ${context}${detail}`));
     case 403:
       return Result.fail(new ForbiddenError(`Vercel Blob access denied for ${context}${detail}`));
     case 404:
-      return Result.fail(new NotFoundError(`Vercel Blob not found: ${context}`));
+      return Result.fail(new InternalError(`Vercel Blob endpoint not found for ${context}; check the API URL`));
     case 429:
       return Result.fail(new TooManyRequestsError(`Vercel Blob rate-limited request for ${context}`));
     case 503:
@@ -103,9 +148,9 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
 /**
  * Talks the Vercel Blob HTTP API over `fetch`. Three endpoints carry the work:
  *
- * - `PUT /<pathname>?addRandomSuffix=0` — upload binary content; returns the
- *   public URL. We always disable the random suffix so the key→URL mapping is
- *   deterministic.
+ * - `PUT /?pathname=<pathname>` with `x-add-random-suffix: 0` — upload binary
+ *   content; returns the public URL and ETag. We always disable the random
+ *   suffix so the key→URL mapping is deterministic.
  * - `HEAD/GET <url>` — fetch by URL (not by pathname). Vercel routes blob
  *   reads through a separate CDN host, not through `blob.vercel-storage.com`.
  * - `POST /delete` body `{urls: [...]}` — bulk delete by URL, not by
@@ -139,17 +184,21 @@ export class VercelBlobDataSource {
   }
 
   /**
-   * Upload binary content at `pathname`. The Vercel default of appending a
-   * random suffix is disabled — the caller (i.e. the repository) owns the
-   * key, and a random suffix would break deterministic overwrite.
+   * Upload binary content at `pathname` as a public blob. The random suffix
+   * is always off — the caller (i.e. the repository) owns the key. With
+   * `allowOverwrite: false` (the default) an existing blob is not replaced
+   * and the upload fails with `EntryAlreadyExistsError`.
    */
   async put(
     pathname: string,
     content: Uint8Array | ArrayBuffer | string,
-    options: { contentType?: string } = {},
+    options: { contentType?: string, allowOverwrite?: boolean } = {},
   ): Promise<ContentiaResult<VercelBlobUploadResult>> {
-    const url = `${this.apiUrl}/${encodePathname(pathname)}?addRandomSuffix=0`;
+    const url = `${this.apiUrl}/?${new URLSearchParams({ pathname })}`;
     const headers: Record<string, string> = {
+      'x-vercel-blob-access': 'public',
+      'x-add-random-suffix': '0',
+      'x-allow-overwrite': options.allowOverwrite ? '1' : '0',
       // x-content-type is the Vercel-specific header — Content-Type alone
       // gets stripped by Vercel's upload proxy.
       'x-content-type': options.contentType ?? 'application/octet-stream',
@@ -241,6 +290,7 @@ export class VercelBlobDataSource {
       method,
       headers: {
         Authorization: `Bearer ${token}`,
+        'x-api-version': API_VERSION,
         ...(this.auth.headers ?? {}),
         ...(init?.headers ?? {}),
       },
@@ -248,10 +298,3 @@ export class VercelBlobDataSource {
     });
   }
 }
-
-/**
- * Percent-encode each path segment but keep `/` as a literal separator —
- * Vercel uses `/` as the in-key delimiter (not a folder, just a string),
- * and re-encoding it would land the blob at a URL nobody can browse.
- */
-const encodePathname = (pathname: string): string => pathname.split('/').map(encodeURIComponent).join('/');

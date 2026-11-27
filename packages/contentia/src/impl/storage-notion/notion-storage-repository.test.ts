@@ -1,190 +1,10 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import { ContentiaStream, ContentiaTask, InternalError, InvalidData, NotFoundError } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
+import * as Result from 'effect/Result';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { notionContractCase } from './testing/index.js';
-
 import { NotionStorageRepository } from './notion-storage-repository.js';
-
-// ---------------------------------------------------------------------------
-// Tiny in-memory Notion — pages have id/title/parent/archived, plus an ordered
-// list of paragraph blocks. Child-page relationships are modelled as
-// `child_page` blocks in the parent's children list, mirroring the wire shape.
-// ---------------------------------------------------------------------------
-
-interface MockPage {
-  id: string;
-  parentId: string | null;
-  title: string;
-  archived: boolean;
-  createdAt: string;
-  updatedAt: string;
-  paragraphs: Array<{ id: string, text: string, archived: boolean }>;
-}
-
-const ROOT_ID = 'root-page';
-const API_URL = 'https://mock.notion.test';
-
-const createMockNotion = () => {
-  const pages = new Map<string, MockPage>();
-  let idCounter = 0;
-  const newId = (): string => `page-${++idCounter}`;
-  const newBlockId = (): string => `block-${++idCounter}`;
-
-  // Seed the root.
-  pages.set(ROOT_ID, {
-    id: ROOT_ID,
-    parentId: null,
-    title: 'Root',
-    archived: false,
-    createdAt: '2026-01-01T00:00:00Z',
-    updatedAt: '2026-01-01T00:00:00Z',
-    paragraphs: [],
-  });
-
-  const childrenOf = (parentId: string): MockPage[] =>
-    [...pages.values()].filter(p => p.parentId === parentId && !p.archived);
-
-  const blockListOf = (parentId: string) => {
-    const page = pages.get(parentId);
-    if (!page) return [];
-    const blocks: Array<Record<string, unknown>> = [];
-    for (const paragraph of page.paragraphs) {
-      if (paragraph.archived) continue;
-      blocks.push({
-        id: paragraph.id,
-        type: 'paragraph',
-        has_children: false,
-        archived: false,
-        paragraph: { rich_text: [{ plain_text: paragraph.text }] },
-      });
-    }
-    for (const child of childrenOf(parentId)) {
-      blocks.push({
-        id: child.id,
-        type: 'child_page',
-        has_children: childrenOf(child.id).length > 0,
-        archived: false,
-        child_page: { title: child.title },
-      });
-    }
-    return blocks;
-  };
-
-  const pageEnvelope = (page: MockPage) => ({
-    id: page.id,
-    archived: page.archived,
-    created_time: page.createdAt,
-    last_edited_time: page.updatedAt,
-    properties: {
-      title: { type: 'title', title: [{ plain_text: page.title }] },
-    },
-  });
-
-  const json = (body: unknown, init?: ResponseInit) =>
-    new Response(JSON.stringify(body), { ...init, headers: { 'Content-Type': 'application/json' } });
-
-  const fetchImpl: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input.toString());
-    const method = (init?.method ?? 'GET').toUpperCase();
-    const path = url.pathname;
-
-    // ---- GET /pages/{id} -----------------------------------------------
-    const pageMatch = path.match(/^\/pages\/([^/]+)$/);
-    if (pageMatch && method === 'GET') {
-      const id = decodeURIComponent(pageMatch[1]);
-      const page = pages.get(id);
-      if (!page || page.archived) return json({ message: 'Not found' }, { status: 404 });
-      return json(pageEnvelope(page));
-    }
-    if (pageMatch && method === 'PATCH') {
-      const id = decodeURIComponent(pageMatch[1]);
-      const page = pages.get(id);
-      if (!page) return json({ message: 'Not found' }, { status: 404 });
-      const body = JSON.parse((init?.body as string) ?? '{}') as { archived?: boolean };
-      if (body.archived === true) page.archived = true;
-      page.updatedAt = new Date().toISOString();
-      return json(pageEnvelope(page));
-    }
-
-    // ---- POST /pages -------------------------------------------------
-    if (path === '/pages' && method === 'POST') {
-      const body = JSON.parse((init?.body as string) ?? '{}') as {
-        parent: { page_id: string },
-        properties: { title: { title: Array<{ text: { content: string } }> } },
-        children?: Array<{ type: 'paragraph', paragraph: { rich_text: Array<{ text: { content: string } }> } }>,
-      };
-      const id = newId();
-      const now = new Date().toISOString();
-      const title = body.properties.title.title.map(rt => rt.text.content).join('');
-      const page: MockPage = {
-        id,
-        parentId: body.parent.page_id,
-        title,
-        archived: false,
-        createdAt: now,
-        updatedAt: now,
-        paragraphs: (body.children ?? []).map(c => ({
-          id: newBlockId(),
-          text: (c.paragraph?.rich_text ?? []).map(rt => rt.text.content).join(''),
-          archived: false,
-        })),
-      };
-      pages.set(id, page);
-      return json(pageEnvelope(page));
-    }
-
-    // ---- GET /blocks/{id}/children -----------------------------------
-    const blocksChildrenMatch = path.match(/^\/blocks\/([^/]+)\/children$/);
-    if (blocksChildrenMatch && method === 'GET') {
-      const id = decodeURIComponent(blocksChildrenMatch[1]);
-      if (!pages.has(id)) return json({ message: 'Not found' }, { status: 404 });
-      return json({ results: blockListOf(id), next_cursor: null });
-    }
-    if (blocksChildrenMatch && method === 'PATCH') {
-      const id = decodeURIComponent(blocksChildrenMatch[1]);
-      const page = pages.get(id);
-      if (!page) return json({ message: 'Not found' }, { status: 404 });
-      const body = JSON.parse((init?.body as string) ?? '{}') as {
-        children: Array<{ type: 'paragraph', paragraph: { rich_text: Array<{ text: { content: string } }> } }>,
-      };
-      for (const child of body.children) {
-        if (child.type !== 'paragraph') continue;
-        page.paragraphs.push({
-          id: newBlockId(),
-          text: child.paragraph.rich_text.map(rt => rt.text.content).join(''),
-          archived: false,
-        });
-      }
-      page.updatedAt = new Date().toISOString();
-      return json({ results: [] });
-    }
-
-    // ---- DELETE /blocks/{id} (archive) ------------------------------
-    const blockMatch = path.match(/^\/blocks\/([^/]+)$/);
-    if (blockMatch && method === 'DELETE') {
-      const id = decodeURIComponent(blockMatch[1]);
-      // Could be a paragraph or a child_page (= page).
-      for (const page of pages.values()) {
-        const p = page.paragraphs.find(par => par.id === id);
-        if (p) {
-          p.archived = true;
-          return new Response(null, { status: 200 });
-        }
-      }
-      const page = pages.get(id);
-      if (page) {
-        page.archived = true;
-        return new Response(null, { status: 200 });
-      }
-      return json({ message: 'Not found' }, { status: 404 });
-    }
-
-    return new Response(`{"unhandled":"${method} ${path}"}`, { status: 501 });
-  };
-
-  return { pages, fetch: fetchImpl };
-};
+import { API_URL, createMockNotion, notionContractCase, ROOT_ID } from './testing/index.js';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -199,13 +19,15 @@ afterEach(() => {
   mock.pages.clear();
 });
 
-const makeRepo = () =>
+const makeRepo = (fetchImpl: typeof fetch = mock.fetch) =>
   new NotionStorageRepository({
     auth: { accessToken: 'secret_test' },
     apiUrl: API_URL,
     rootPageId: ROOT_ID,
-    fetch: mock.fetch,
+    fetch: fetchImpl,
   });
+
+const pageTitled = (title: string) => [...mock.pages.values()].find(p => p.title === title && !p.archived);
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -245,7 +67,7 @@ describe('NotionStorageRepository CRUD', () => {
 
     // The body lives on the leaf page only.
     const c = all.find(p => p.title === 'c')!;
-    expect(c.paragraphs.map(p => p.text).filter(t => t)).toEqual(['deep']);
+    expect(c.paragraphs.map(p => p.richText.join('')).filter(t => t)).toEqual(['deep']);
   });
 
   it('rejects a duplicate createObject for the same key', async () => {
@@ -258,6 +80,93 @@ describe('NotionStorageRepository CRUD', () => {
         repo.createObject({ type: 'object', key: 'hello', content: { body: 'two' } }),
       ),
     ).rejects.toThrow(/already exists/i);
+  });
+});
+
+describe('NotionStorageRepository body limits', () => {
+  it('splits a line over 2000 characters into several rich text items and reads it back whole', async () => {
+    const repo = makeRepo();
+    const body = 'a'.repeat(4500);
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'long', content: { body } }));
+
+    const paragraphs = pageTitled('long')!.paragraphs.filter(p => !p.archived);
+    expect(paragraphs.map(p => p.richText.map(t => t.length))).toEqual([[2000, 2000, 500]]);
+    expect((await ContentiaTask.runPromise(repo.getObject('long'))).content).toEqual({ body });
+  });
+
+  it('never splits a surrogate pair across rich text items', async () => {
+    const repo = makeRepo();
+    // 1999 ASCII characters, then an emoji whose two UTF-16 halves would
+    // straddle the 2000-character boundary.
+    const body = 'a'.repeat(1999) + '😀' + 'b'.repeat(10);
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'emoji', content: { body } }));
+
+    const items = pageTitled('emoji')!.paragraphs[0]!.richText;
+    expect(items.every(t => t.length <= 2000)).toBe(true);
+    expect(items[1]!.startsWith('😀')).toBe(true);
+    expect((await ContentiaTask.runPromise(repo.getObject('emoji'))).content).toEqual({ body });
+  });
+
+  it('writes a body over the per-request limits in several requests, on create and on update', async () => {
+    const repo = makeRepo();
+    // About 1.2M characters over 12,000 lines: more than 100 rich text
+    // items per paragraph and more than 500KB per request allow.
+    const line = (i: number) => `${String(i).padStart(5, '0')} ${'x'.repeat(93)}`;
+    const body = Array.from({ length: 12_000 }, (_, i) => line(i)).join('\n');
+
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'big', content: { body } }));
+    expect((await ContentiaTask.runPromise(repo.getObject('big'))).content).toEqual({ body });
+    expect(mock.requests.filter(r => r.method === 'PATCH' && r.path.endsWith('/children')).length)
+      .toBeGreaterThan(0);
+
+    const before = mock.requests.length;
+    const edited = body.replace(/x/g, 'y');
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'big', content: { body: edited } }));
+    expect((await ContentiaTask.runPromise(repo.getObject('big'))).content).toEqual({ body: edited });
+    const appends = mock.requests.slice(before).filter(r => r.method === 'PATCH' && r.path.endsWith('/children'));
+    expect(appends.length).toBeGreaterThan(1);
+  });
+
+  it('rejects a single line too long for one paragraph with InvalidData, before writing any page', async () => {
+    const repo = makeRepo();
+    const result = await ContentiaTask.runPromiseResult(
+      repo.createObject({ type: 'object', key: 'notes/huge', content: { body: 'x'.repeat(250_000) } }),
+    );
+    expect(Result.isFailure(result) && result.failure).toBeInstanceOf(InvalidData);
+    expect(pageTitled('notes')).toBeUndefined();
+    expect(pageTitled('huge')).toBeUndefined();
+  });
+
+  it('rejects such a line on update without archiving the current body', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'kept', content: { body: 'old' } }));
+    const result = await ContentiaTask.runPromiseResult(
+      repo.updateObject({ key: 'kept', content: { body: 'x'.repeat(250_000) } }),
+    );
+    expect(Result.isFailure(result) && result.failure).toBeInstanceOf(InvalidData);
+    expect((await ContentiaTask.runPromise(repo.getObject('kept'))).content).toEqual({ body: 'old' });
+  });
+});
+
+describe('NotionStorageRepository revisions', () => {
+  it('reports no revisionId: Notion pages carry no version, and timestamps are rounded to the minute', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'two' } }));
+    expect(created.metadata?.revisionId).toBeUndefined();
+    expect(updated.metadata?.revisionId).toBeUndefined();
+  });
+});
+
+describe('NotionStorageRepository response parsing', () => {
+  it('fails a lookup whose response is not JSON with InternalError, not a defect or NotFoundError', async () => {
+    const repo = makeRepo(async () => new Response('<html>proxy</html>', { status: 200 }));
+    const result = await ContentiaTask.runPromiseResult(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'x' } }),
+    );
+    expect(Result.isFailure(result) && result.failure.code).toBe(InternalError.CODE);
   });
 });
 

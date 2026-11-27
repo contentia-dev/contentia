@@ -71,8 +71,9 @@ Keys that contain `__` themselves fail with `BadRequestError`, so the encoding s
 `encodeGistFilename` and `decodeGistFilename` are exported for working with raw filenames.
 
 Folders are encoded prefixes. A folder exists while any file starts with its prefix, and
-`createFolder` writes an empty `.keep` file (`notes__.keep`) so an empty folder can still be listed.
-`.keep` files never appear in listings.
+`createFolder` writes a `.keep` file (`notes__.keep`) so an empty folder can still be listed. GitHub
+treats a blank file as missing, so the `.keep` holds a one-line placeholder. `.keep` files never
+appear in listings.
 
 ## Operation cost
 
@@ -85,23 +86,34 @@ Folders are encoded prefixes. A folder exists while any file starts with its pre
 | `removeAtoms(keys)`                           | one `GET` (resolve every key) + one `PATCH` (delete them all)               |
 | `createFolder`                                | one `PATCH` (writes a `.keep`)                                              |
 
-`getObject` fetches the file's `raw_url` as well when GitHub returns its content truncated.
+GitHub returns at most 1 MB of each file in the gist response. For a file flagged `truncated`,
+`getObject` also fetches its `raw_url`. That URL is on `gist.githubusercontent.com` and readable
+without auth (secret gists included), so the request carries no token and none of `auth.headers`.
+GitHub serves files over 10 MB only through `git clone`, so reading one fails with
+`FileTooLargeError`.
 
 ## Behaviour notes
 
-- **One gist per repository.** GitHub's API returns at most 300 files per gist, so files beyond that
-  are invisible to the repository, and file contents over 1 MB come back truncated. Use several
-  gists, or another adapter, for larger stores.
-- **No optimistic concurrency.** The gist PATCH endpoint takes no `If-Match` or version, so the last
-  writer wins.
+- **One gist per repository, at most 300 files.** GitHub lists at most 300 files per gist and flags
+  the gist `truncated` past that. In a truncated gist, a lookup that finds nothing fails with
+  `NotImplementedError` rather than `NotFoundError`, `createObject` is refused (the key may be among
+  the unlisted files), `removeAtoms` skips keys it can't find with the same error, and listings
+  return the listed files plus a recoverable `NotImplementedError`. Use several gists, or another
+  adapter, for larger stores.
+- **Revisions.** `metadata.revisionId` is the latest entry in the gist's `history`, shared by every
+  file in the gist. Pass it back on `updateObject` and the update fails with `VersionMismatchError`
+  if the gist has moved on, including when a different file changed. The PATCH endpoint takes no
+  precondition, so the check runs on the read just before the PATCH; a write landing between the two
+  still wins.
+- **Blank content.** GitHub treats a file with empty or whitespace-only content as missing (an
+  update to blank deletes the file), so `createObject` and `updateObject` refuse content that
+  serializes to blank with `BadRequestError`.
 - **Timestamps** are the gist's `created_at` and `updated_at`, shared by every file in it.
-- **`metadata.revisionId`** is the latest entry in the gist's `history`. It is informational and not
-  checked on write.
 - **Visibility.** The repository never changes a gist's visibility. Public gists are world-readable,
   and secret gists are unlisted but readable by anyone with the URL, so treat both as public.
-- **Deletes.** `removeAtoms` refuses to delete a folder that holds anything besides `.keep` files,
-  reporting it as a recoverable `ForbiddenError`. Missing keys are reported as skipped with a
-  recoverable `NotFoundError`.
+- **Deletes.** `removeAtoms` refuses to delete a folder that holds anything besides its own `.keep`
+  (a subfolder counts), reporting it as a recoverable `ForbiddenError`. Missing keys are reported as
+  skipped with a recoverable `NotFoundError`.
 - **Missing folders.** Listing a folder with nothing under it returns `total: 0` with a recoverable
   `NotFoundError`.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the gist's file map. Cursor
@@ -116,4 +128,5 @@ Folders are encoded prefixes. A folder exists while any file starts with its pre
 | 404                  | `NotFoundError`           |
 | 429                  | `TooManyRequestsError`    |
 | 5xx, network failure | `ServiceUnavailableError` |
+| Unreadable response  | `InternalError`           |
 | Other                | `InternalError`           |

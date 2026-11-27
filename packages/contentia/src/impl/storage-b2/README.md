@@ -76,45 +76,56 @@ Many B2 calls take the `bucketId`, while downloads use the `bucketName`, so both
   caches the upload URL for 23 hours and fetches a new one when an upload returns 503 (retried
   once).
 - **Versions.** Every upload creates a new version of the file name. Listings and reads see the
-  latest version, and a delete needs the `(fileName, fileId)` pair of one version.
+  latest version. A delete removes one `(fileName, fileId)` pair, so `removeAtoms` lists every
+  version of the file and deletes each one.
 - **SHA-1 on every upload.** Uploads carry an `X-Bz-Content-Sha1` header, which B2 checks against
   the body. The data source computes it with Web Crypto; `computeSha1Hex` is exported.
 - **Bare `Authorization` header.** The token is sent as is, with no `Bearer` or `Basic` prefix,
   which matters if a proxy rewrites auth headers.
 - **POST for metadata.** Listing and deleting are POSTs with a JSON body. Downloading content is the
   only GET.
+- **Encoded file names.** File names are percent-encoded in download URLs and the `X-Bz-File-Name`
+  header, with `/` left as is: B2 doesn't accept `%2F` in a URL path.
 
 ## Operation mapping
 
-| Contentia operation         | Backblaze B2 native call(s)                                                       |
-| --------------------------- | --------------------------------------------------------------------------------- |
-| `getObject(key)`            | `b2_list_file_names` (extension probe), then `GET /file/{bucketName}/{fileName}`  |
-| `createObject(key, …)`      | Probe, then upload (`b2_get_upload_url` when not cached, then `POST <uploadUrl>`) |
-| `updateObject(key, …)`      | Probe, then upload, which creates a new version                                   |
-| `createOrUpdateObject`      | Probe, then upload                                                                |
-| `createFolder(key)`         | Upload of an empty `.keep` file                                                   |
-| `removeAtoms([k₁…kₙ])`      | Per key, in parallel: probe, then `b2_delete_file_version`                        |
-| `listAtomSummaries(folder)` | One `b2_list_file_names` with `delimiter: '/'` per folder level                   |
-| `getCapabilities()`         | No I/O.                                                                           |
+| Contentia operation         | Backblaze B2 native call(s)                                                                                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `getObject(key)`            | `b2_list_file_names` (extension probe), then `GET /file/{bucketName}/{fileName}`                             |
+| `createObject(key, …)`      | Probe, then upload (`b2_get_upload_url` when not cached, then `POST <uploadUrl>`)                            |
+| `updateObject(key, …)`      | Probe, then upload, which creates a new version                                                              |
+| `createOrUpdateObject`      | Probe, then upload                                                                                           |
+| `createFolder(key)`         | Upload of an empty `.keep` file                                                                              |
+| `removeAtoms([k₁…kₙ])`      | Per key, in parallel: probe, `b2_list_file_versions`, then one `b2_delete_file_version` per version          |
+| `listAtomSummaries(folder)` | `b2_list_file_names` with `delimiter: '/'` per folder level, 1000 entries per call, following `nextFileName` |
+| `getCapabilities()`         | No I/O.                                                                                                      |
+
+The extension probe is a `b2_list_file_names` for `<key>.` with `delimiter: '/'`, paged until it
+finds `<key>.<extension>` for a registered extension. If the probe fails, the operation fails with
+that error; a failed probe never counts as a missing key.
 
 `b2_authorize_account` runs on the first call, and its token is cached for the lifetime of the data
 source.
 
 ## Caveats
 
-- **Deleting removes one version.** `removeAtoms` deletes the latest version of a file. If the file
-  has older versions, the previous one becomes the latest and the key is still readable, with its
-  older content. The repository never removes old versions itself; prune them with a B2 lifecycle
-  rule.
-- **No batch delete.** B2 has no bulk-delete endpoint, so `removeAtoms` is one call per key and not
-  atomic. Missing keys are reported as skipped, with a recoverable `NotFoundError`.
+- **Deleting removes every version.** `removeAtoms` deletes all versions of a file, oldest first, so
+  an older version never becomes current. If a delete fails part-way, the newest versions are still
+  there and the key reads as before. Unfinished large files are left alone. Updates still leave old
+  versions behind until the key is removed; prune them with a B2 lifecycle rule.
+- **No batch delete.** B2 has no bulk-delete endpoint, so `removeAtoms` makes one call per version
+  and is not atomic. Missing keys are reported as skipped, with a recoverable `NotFoundError`. A
+  folder key removes the folder's `.keep` when that is all it holds; a folder with anything else in
+  it is skipped with a recoverable `ForbiddenError`.
 - **Account-token expiry.** The account token from `b2_authorize_account` lasts about 24 hours. The
   data source doesn't refresh it on a 401; call `dataSource.invalidateAccountAuth()` to make the
   next call authorize again.
 - **Timestamps.** `createdAt` and `updatedAt` are both the upload time of the latest version, so
   `createdAt` moves on every write. `metadata.revisionId` is that version's `fileId`.
-- **Listing size.** Each folder level is one `b2_list_file_names` call of up to 1000 entries;
-  `nextFileName` is not followed. Pagination is in-memory offset/page slicing over that result.
-  Cursor pagination and `subscribeChanges` are not supported.
-- **Errors.** HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, 404 → `NotFoundError`, 429 →
-  `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, anything else → `InternalError`.
+- **Listing size.** Each folder level is read in full, 1000 entries per `b2_list_file_names` call,
+  following `nextFileName` to the last page. Pagination is in-memory offset/page slicing over that
+  result. Cursor pagination and `subscribeChanges` are not supported.
+- **Errors.** HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, 429 →
+  `TooManyRequestsError`, 5xx → `ServiceUnavailableError`. A 404 on a download, and B2's
+  `file_not_present` on a delete, are `NotFoundError`; a 404 from any other call means a wrong API
+  URL and is an `InternalError`, as is anything else.

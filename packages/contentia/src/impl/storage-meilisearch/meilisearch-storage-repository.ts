@@ -8,6 +8,7 @@ import {
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  ForbiddenError,
   NotFoundError,
 } from 'contentia/core';
 import type {
@@ -36,7 +37,7 @@ import {
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
 
-import { andFilter, eqFilter, type MeiliDataSource, type MeiliDocument } from './meilisearch-datasource.js';
+import { eqFilter, type MeiliDataSource, type MeiliDocument } from './meilisearch-datasource.js';
 
 export interface MeiliStorageRepositoryOptions {
   readonly dataSource: MeiliDataSource;
@@ -62,6 +63,19 @@ const DEFAULT_IGNORE_LIST = [
 const TYPE_FILE = 'file';
 const TYPE_FOLDER = 'folder';
 
+/**
+ * The `parent` of documents at the root. Meilisearch's docs don't cover
+ * filtering on an empty string, so the root gets a value no trimmed folder
+ * path can take.
+ */
+const ROOT_PARENT = '/';
+
+/** Documents per `documents/fetch` page. */
+const FETCH_PAGE_SIZE = 1000;
+
+/** Meilisearch rejects primary key values longer than this. */
+const MAX_ID_BYTES = 511;
+
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
 
@@ -74,6 +88,28 @@ const splitPath = (key: string): { parent: string, name: string } => {
   return { parent: k.slice(0, last), name: k.slice(last + 1) };
 };
 
+/** The `parent` value stored for children of `folder` (`''` is the root). */
+const parentValue = (folder: string): string => (folder === '' ? ROOT_PARENT : folder);
+
+/** Every folder above `key`: `a/b/leaf` → `['a', 'a/b']`. */
+const ancestorsOf = (key: string): string[] => {
+  const segments = stripSlashes(key).split('/');
+  return segments.slice(0, -1).map((_, i) => segments.slice(0, i + 1).join('/'));
+};
+
+/** UTF-8 → unpadded base64url, whose alphabet (`A-Z a-z 0-9 - _`) is a valid Meilisearch id. */
+const base64Url = (s: string): string => {
+  let binary = '';
+  for (const byte of new TextEncoder().encode(s)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+
+/** An opaque token, fresh on every write. `crypto.randomUUID` is available on Node, Workers, Bun and Deno. */
+const newRevision = (): string => {
+  if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+};
+
 const validateIndexUid = (name: string): void => {
   if (!/^[A-Za-z0-9_-]+$/.test(name)) {
     throw new BadRequestError(`Invalid MeiliSearch index UID: ${name}`);
@@ -84,34 +120,46 @@ const validateIndexUid = (name: string): void => {
  * A {@link StorageRepository} backed by a single MeiliSearch index.
  * Documents have:
  *
- *     id: <type>:<path>       (the primary key — `file:notes/hello.md` or `folder:notes`)
+ *     id: f_<base64url(path)> | d_<base64url(path)>   (the primary key)
  *     type: 'file' | 'folder'
- *     parent: <parent-path>
+ *     parent: <parent-path>   ("/" for the root)
  *     name: <leaf-name>
+ *     path: <full path>       (files include the extension)
  *     extension?: string
  *     content?: string
+ *     revision?: string       (files: a random token, new on every write)
  *     createdAt, updatedAt
  *
- * Five MeiliSearch-specific behaviours shape the wire format:
+ * Meilisearch ids may only hold `A-Z a-z 0-9 - _`, so the path is
+ * base64url-encoded into the id.
+ *
+ * Six MeiliSearch-specific behaviours shape the wire format:
  *
  *  - **Tasks API**. Every write returns a task uid; the data source
  *    auto-polls until success. The repository's contract methods
  *    `await` as usual, but the async-by-default model lives inside
  *    `mutateAndAwait` at the data-source layer.
  *
+ *  - **Lookups by primary key**. `getObject` GETs the document for each
+ *    registered extension in parallel; folders are one GET.
+ *
  *  - **Bulk delete via primary-key array**. `removeAtoms(N)` ships as
  *    one POST to `/documents/delete-batch` with `[id1, id2, …, idN]`
  *    body.
  *
- *  - **SQL-like filter DSL** — `parent = "notes" AND type = "file"`.
- *    The `eqFilter` / `andFilter` helpers build these.
+ *  - **Listings via documents fetch** — `POST /indexes/{name}/documents/fetch`
+ *    with `{filter: 'parent = "notes"', offset, limit}`, paged to the end.
+ *    Search would stop at `maxTotalHits`.
  *
- *  - **Search via POST body** — `POST /indexes/{name}/search` with
- *    `{filter, limit}`.
+ *  - **Case-insensitive filters** — `=` on strings ignores case, so a
+ *    listing keeps only exact `parent` matches.
  *
  *  - **Index initialisation up front** — the repository's first call
  *    issues `POST /indexes` with the primary key + filterable attrs.
  *    Subsequent calls skip this via cached state.
+ *
+ * Creating an object or folder also writes a folder document for every
+ * missing ancestor, so `a/b/leaf` makes `a` and `a/b` show up in listings.
  */
 export class MeiliStorageRepository extends StorageRepository {
   private readonly dataSource: MeiliDataSource;
@@ -206,12 +254,12 @@ export class MeiliStorageRepository extends StorageRepository {
     return Result.succeed(undefined);
   }
 
-  private fileId(path: string): string {
-    return `file:${path}`;
-  }
-
-  private folderId(path: string): string {
-    return `folder:${path}`;
+  private documentId(type: 'file' | 'folder', path: string): ContentiaResult<string> {
+    const id = `${type === TYPE_FILE ? 'f' : 'd'}_${base64Url(path)}`;
+    if (new TextEncoder().encode(id).byteLength > MAX_ID_BYTES) {
+      return Result.fail(new BadRequestError(`Path is too long for a MeiliSearch document id: ${path}`));
+    }
+    return Result.succeed(id);
   }
 
   private filePath(key: string, extension: string): string {
@@ -219,23 +267,113 @@ export class MeiliStorageRepository extends StorageRepository {
     return `${stripped}.${extension}`;
   }
 
+  /** GET one document by type and path; `null` when it doesn't exist. */
+  private async getDocument(type: 'file' | 'folder', path: string): Promise<ContentiaResult<MeiliDocument | null>> {
+    const id = this.documentId(type, path);
+    if (Result.isFailure(id)) return Result.fail(id.failure);
+    const doc = await this.dataSource.getDocument(this.indexUid, id.success);
+    if (Result.isFailure(doc)) return Result.fail(doc.failure);
+    return Result.succeed(doc.success?.type === type ? doc.success : null);
+  }
+
   /**
-   * Resolve an extension-free key to its file document via search with a
-   * SQL-like filter:
-   *
-   *     POST /indexes/{uid}/search  { filter: 'type = "file" AND parent = "notes" AND name = "hello"', limit: 1 }
+   * Resolve an extension-free key to its file document: one GET per
+   * registered extension, in parallel. `null` means the key doesn't exist;
+   * a failed lookup is returned as its error.
    */
-  private async findFileDoc(key: string): Promise<MeiliDocument | null> {
-    await this.ensureIndex();
-    const { parent, name } = splitPath(this.stripExtension(key));
-    const filter = andFilter(
-      eqFilter('type', TYPE_FILE),
-      eqFilter('parent', parent),
-      eqFilter('name', name),
+  private async findFileDoc(key: string): Promise<ContentiaResult<MeiliDocument | null>> {
+    const ensured = await this.ensureIndex();
+    if (Result.isFailure(ensured)) return Result.fail(ensured.failure);
+    const probes = await Promise.all(
+      this.availableExtensions.map(ext => this.getDocument(TYPE_FILE, this.filePath(key, ext))),
     );
-    const r = await this.dataSource.search(this.indexUid, { filter, limit: 1 });
-    if (Result.isFailure(r)) return null;
-    return r.success.hits[0] ?? null;
+    for (const probe of probes) {
+      if (Result.isFailure(probe)) return Result.fail(probe.failure);
+      if (probe.success) return Result.succeed(probe.success);
+    }
+    return Result.succeed(null);
+  }
+
+  /**
+   * The direct children of `folder`, read with `documents/fetch` and paged
+   * until a page comes back short. Filters on strings are case-insensitive,
+   * so only exact `parent` matches are kept. Stops early once `limit`
+   * matches are found.
+   */
+  private async listChildren(folder: string, limit = Infinity): Promise<ContentiaResult<MeiliDocument[]>> {
+    const ensured = await this.ensureIndex();
+    if (Result.isFailure(ensured)) return Result.fail(ensured.failure);
+    const parent = parentValue(folder);
+    const children: MeiliDocument[] = [];
+    for (let offset = 0;; offset += FETCH_PAGE_SIZE) {
+      const page = await this.dataSource.fetchDocuments(this.indexUid, {
+        filter: eqFilter('parent', parent),
+        offset,
+        limit: FETCH_PAGE_SIZE,
+      });
+      if (Result.isFailure(page)) return Result.fail(page.failure);
+      for (const doc of page.success.results) {
+        if (doc.parent !== parent) continue;
+        children.push(doc);
+        if (children.length >= limit) return Result.succeed(children);
+      }
+      if (page.success.results.length < FETCH_PAGE_SIZE) return Result.succeed(children);
+    }
+  }
+
+  private async buildFolderDoc(path: string, now: string): Promise<ContentiaResult<MeiliDocument>> {
+    const id = this.documentId(TYPE_FOLDER, path);
+    if (Result.isFailure(id)) return Result.fail(id.failure);
+    const { parent, name } = splitPath(path);
+    return Result.succeed({
+      id: id.success,
+      type: TYPE_FOLDER,
+      parent: parentValue(parent),
+      name,
+      path,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  /** Folder documents for each of `paths` that has none yet. Idempotent. */
+  private async missingFolderDocs(paths: readonly string[]): Promise<ContentiaResult<MeiliDocument[]>> {
+    const existing = await Promise.all(paths.map(p => this.getDocument(TYPE_FOLDER, p)));
+    const now = new Date().toISOString();
+    const docs: MeiliDocument[] = [];
+    for (let i = 0; i < paths.length; i++) {
+      const probe = existing[i]!;
+      if (Result.isFailure(probe)) return Result.fail(probe.failure);
+      if (probe.success) continue;
+      const doc = await this.buildFolderDoc(paths[i]!, now);
+      if (Result.isFailure(doc)) return Result.fail(doc.failure);
+      docs.push(doc.success);
+    }
+    return Result.succeed(docs);
+  }
+
+  private buildFileDoc(
+    key: string,
+    extension: string,
+    serialized: string,
+    createdAt: string,
+  ): ContentiaResult<MeiliDocument> {
+    const path = this.filePath(key, extension);
+    const id = this.documentId(TYPE_FILE, path);
+    if (Result.isFailure(id)) return Result.fail(id.failure);
+    const { parent, name } = splitPath(this.stripExtension(key));
+    return Result.succeed({
+      id: id.success,
+      type: TYPE_FILE,
+      parent: parentValue(parent),
+      name,
+      path,
+      extension,
+      content: serialized,
+      revision: newRevision(),
+      createdAt,
+      updatedAt: new Date().toISOString(),
+    });
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -243,7 +381,7 @@ export class MeiliStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const doc = yield* Effect.promise(() => this.findFileDoc(key));
+        const doc = yield* liftResult(this.findFileDoc(key));
         if (!doc) {
           return yield* Effect.fail(new NotFoundError(`MeiliSearch file not found: ${key}`));
         }
@@ -255,9 +393,7 @@ export class MeiliStorageRepository extends StorageRepository {
           createdAt: doc.createdAt ?? new Date(0).toISOString(),
           updatedAt: doc.updatedAt ?? new Date(0).toISOString(),
           content,
-          // Primary key IS the revision identifier here — it stays stable
-          // across content updates, but the timestamp changes.
-          metadata: { extension, revisionId: doc.updatedAt ?? doc.id },
+          metadata: { extension, ...(doc.revision ? { revisionId: doc.revision } : {}) },
         } satisfies StorageObject;
       })
     );
@@ -269,18 +405,14 @@ export class MeiliStorageRepository extends StorageRepository {
         yield* liftResult(this.ensureIndex());
         const k = stripSlashes(key);
         if (k === '') {
-          const probe = yield* liftResult(this.dataSource.search(this.indexUid, { limit: 1 }));
-          if (probe.hits.length === 0) {
+          const probe = yield* liftResult(this.dataSource.fetchDocuments(this.indexUid, { limit: 1 }));
+          if (probe.results.length === 0) {
             return yield* Effect.fail(new NotFoundError('MeiliSearch root folder is empty'));
           }
           const now = new Date().toISOString();
           return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
         }
-        // Explicit folder doc?
-        const explicit = yield* liftResult(this.dataSource.getDocument(
-          this.indexUid,
-          this.folderId(k),
-        ));
+        const explicit = yield* liftResult(this.getDocument(TYPE_FOLDER, k));
         if (explicit) {
           return {
             type: 'folder',
@@ -289,12 +421,9 @@ export class MeiliStorageRepository extends StorageRepository {
             updatedAt: explicit.updatedAt ?? new Date(0).toISOString(),
           } satisfies Folder;
         }
-        // Implicit folder — any descendant?
-        const childProbe = yield* liftResult(this.dataSource.search(this.indexUid, {
-          filter: eqFilter('parent', k),
-          limit: 1,
-        }));
-        if (childProbe.hits.length > 0) {
+        // Implicit folder — any child without a folder document above it?
+        const children = yield* liftResult(this.listChildren(k, 1));
+        if (children.length > 0) {
           const now = new Date().toISOString();
           return { type: 'folder', key: k, createdAt: now, updatedAt: now } satisfies Folder;
         }
@@ -306,11 +435,11 @@ export class MeiliStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.findFileDoc(key));
+        const file = yield* liftResult(this.findFileDoc(key));
         if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        // getFolder fails with NotFoundError when nothing is there, and with
+        // the mapped error when a lookup fails.
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -321,8 +450,7 @@ export class MeiliStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        yield* liftResult(this.ensureIndex());
-        const existing = yield* Effect.promise(() => this.findFileDoc(create.key));
+        const existing = yield* liftResult(this.findFileDoc(create.key));
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -334,19 +462,11 @@ export class MeiliStorageRepository extends StorageRepository {
         }
         const extension = this.resolveExtension(create.key, create.metadata);
         const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
-        const { parent, name } = splitPath(this.stripExtension(create.key));
-        const fullPath = this.filePath(create.key, extension);
-        const now = new Date().toISOString();
-        yield* liftResult(this.dataSource.upsertDocuments(this.indexUid, [{
-          id: this.fileId(fullPath),
-          type: TYPE_FILE,
-          parent,
-          name,
-          extension,
-          content: serialized,
-          createdAt: now,
-          updatedAt: now,
-        }]));
+        const file = yield* Effect.fromResult(
+          this.buildFileDoc(create.key, extension, serialized, new Date().toISOString()),
+        );
+        const folders = yield* liftResult(this.missingFolderDocs(ancestorsOf(this.stripExtension(create.key))));
+        yield* liftResult(this.dataSource.upsertDocuments(this.indexUid, [...folders, file]));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -355,17 +475,19 @@ export class MeiliStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileDoc(update.key));
+        const existing = yield* liftResult(this.findFileDoc(update.key));
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`MeiliSearch file not found: ${update.key}`));
         }
         if (update.content) {
-          const extension = existing.extension ?? this.defaultFileExtension;
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
+          const serialized = yield* Effect.promise(() =>
+            this.serialize(existing.extension ?? this.defaultFileExtension, update.content!)
+          );
           // PUT documents upserts by primary key.
           yield* liftResult(this.dataSource.upsertDocuments(this.indexUid, [{
             ...existing,
             content: serialized,
+            revision: newRevision(),
             updatedAt: new Date().toISOString(),
           }]));
         }
@@ -377,27 +499,18 @@ export class MeiliStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        yield* liftResult(this.ensureIndex());
-        const existing = yield* Effect.promise(() => this.findFileDoc(create.key));
+        const existing = yield* liftResult(this.findFileDoc(create.key));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
           ? yield* Effect.promise(() => this.serialize(extension, create.content!))
           : '';
-        const { parent, name } = splitPath(this.stripExtension(create.key));
-        const fullPath = existing
-          ? (existing.id.startsWith('file:') ? existing.id.slice(5) : this.filePath(create.key, extension))
-          : this.filePath(create.key, extension);
-        const now = new Date().toISOString();
-        yield* liftResult(this.dataSource.upsertDocuments(this.indexUid, [{
-          id: this.fileId(fullPath),
-          type: TYPE_FILE,
-          parent,
-          name,
-          extension,
-          content: serialized,
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-        }]));
+        const file = yield* Effect.fromResult(
+          this.buildFileDoc(create.key, extension, serialized, existing?.createdAt ?? new Date().toISOString()),
+        );
+        const folders = existing
+          ? []
+          : yield* liftResult(this.missingFolderDocs(ancestorsOf(this.stripExtension(create.key))));
+        yield* liftResult(this.dataSource.upsertDocuments(this.indexUid, [...folders, file]));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -409,17 +522,10 @@ export class MeiliStorageRepository extends StorageRepository {
         yield* liftResult(this.ensureIndex());
         const k = stripSlashes(folderCreate.key);
         if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
-        const { parent, name } = splitPath(k);
-        const now = new Date().toISOString();
-        // Upsert — idempotent.
-        yield* liftResult(this.dataSource.upsertDocuments(this.indexUid, [{
-          id: this.folderId(k),
-          type: TYPE_FOLDER,
-          parent,
-          name,
-          createdAt: now,
-          updatedAt: now,
-        }]));
+        // Idempotent: only folders without a document get one, so an
+        // existing folder keeps its timestamps.
+        const folders = yield* liftResult(this.missingFolderDocs([...ancestorsOf(k), k]));
+        yield* liftResult(this.dataSource.upsertDocuments(this.indexUid, folders));
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
     );
@@ -429,7 +535,7 @@ export class MeiliStorageRepository extends StorageRepository {
    * `removeAtoms(N)` ships as ONE POST to
    * `/indexes/{uid}/documents/delete-batch` with the full primary-key
    * array. Returns one task uid; the data source polls until the task
-   * finishes.
+   * finishes. A folder is deleted only when it has no children.
    */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
@@ -443,31 +549,41 @@ export class MeiliStorageRepository extends StorageRepository {
           return { removed: 0, skipped: skipped0 };
         }
 
-        // ── Round-trip 1: resolve every key to its document.
-        const resolved = yield* Effect.promise(async () => {
-          const out: Array<{ key: string, resolved: MeiliDocument | null }> = [];
-          for (const k of cleanKeys) {
-            out.push({ key: k, resolved: await this.findFileDoc(k) });
-          }
-          return out;
-        });
+        type Resolved = { key: string, id: string } | { key: string, error: ContentiaError };
 
-        const found = resolved.filter(r => r.resolved !== null) as Array<{ key: string, resolved: MeiliDocument }>;
-        const missing = resolved.filter(r => r.resolved === null);
+        // ── Round-trip 1: resolve every key to a document id, or to why it can't be deleted.
+        const resolved = yield* Effect.promise(() =>
+          Promise.all(cleanKeys.map(async (k): Promise<Resolved> => {
+            const file = await this.findFileDoc(k);
+            if (Result.isFailure(file)) return { key: k, error: file.failure };
+            if (file.success) return { key: k, id: file.success.id };
+            const [folder, children] = await Promise.all([
+              this.getDocument(TYPE_FOLDER, k),
+              this.listChildren(k, 1),
+            ]);
+            if (Result.isFailure(folder)) return { key: k, error: folder.failure };
+            if (Result.isFailure(children)) return { key: k, error: children.failure };
+            if (children.success.length > 0) {
+              return { key: k, error: new ForbiddenError(`Refusing to delete non-empty folder "${k}"`) };
+            }
+            if (folder.success) return { key: k, id: folder.success.id };
+            return { key: k, error: new NotFoundError(`MeiliSearch file not found: ${k}`) };
+          }))
+        );
+
+        const found = resolved.filter((r): r is { key: string, id: string } => 'id' in r);
+        const failed = resolved.filter((r): r is { key: string, error: ContentiaError } => 'error' in r);
 
         // ── Round-trip 2: ONE bulk-delete POST with the ID array.
         // The data source's `mutateAndAwait` blocks on the task uid
         // until the batch succeeds.
         if (found.length > 0) {
-          const ids = found.map(f => f.resolved.id);
-          yield* liftResult(this.dataSource.deleteDocumentsBatch(this.indexUid, ids));
+          yield* liftResult(this.dataSource.deleteDocumentsBatch(this.indexUid, found.map(f => f.id)));
         }
 
         for (const f of found) yield* emit.data(f.key);
-        for (const m of missing) {
-          yield* emit.recoverableError(new NotFoundError(`MeiliSearch file not found: ${m.key}`));
-        }
-        return { removed: found.length, skipped: skipped0 + missing.length };
+        for (const f of failed) yield* emit.recoverableError(f.error);
+        return { removed: found.length, skipped: skipped0 + failed.length };
       })
     );
   }
@@ -505,7 +621,7 @@ export class MeiliStorageRepository extends StorageRepository {
     );
   }
 
-  /** Single search call with filter on `parent`. */
+  /** One paged `documents/fetch` per folder level, filtered on `parent`. */
   private collectFilteredSummaries(
     folderKey: string,
     options: ListAtomsOptions,
@@ -522,21 +638,15 @@ export class MeiliStorageRepository extends StorageRepository {
     folderKey: string,
   ): Effect.Effect<AtomSummary[], ContentiaError> {
     return Effect.gen({ self: this }, function*() {
-      yield* liftResult(this.ensureIndex());
       const parent = stripSlashes(folderKey);
-      const result = yield* liftResult(this.dataSource.search(this.indexUid, {
-        filter: eqFilter('parent', parent),
-        limit: 1000,
-      }));
+      const children = yield* liftResult(this.listChildren(parent));
       const callerPrefix = parent === '' ? '' : `${parent}/`;
-      const summaries: AtomSummary[] = result.hits.map(hit => {
-        const isFile = hit.type === TYPE_FILE;
-        return isFile
-          ? { type: 'object-summary', key: callerPrefix + hit.name }
-          : { type: 'folder-summary', key: callerPrefix + hit.name };
-      });
-      const filtered = summaries.filter(s => !this.isIgnored(s.key));
-      return filtered;
+      const summaries: AtomSummary[] = children.map(doc =>
+        doc.type === TYPE_FILE
+          ? { type: 'object-summary', key: callerPrefix + doc.name }
+          : { type: 'folder-summary', key: callerPrefix + doc.name }
+      );
+      return summaries.filter(s => !this.isIgnored(s.key));
     });
   }
 
@@ -550,7 +660,8 @@ export class MeiliStorageRepository extends StorageRepository {
       },
       pagination: {
         supported: true,
-        description: 'In-memory slicing over search results; MeiliSearch native offset/limit not yet pushed down.',
+        description:
+          'In-memory slicing over every document in the folder; MeiliSearch offset/limit not yet pushed down.',
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,

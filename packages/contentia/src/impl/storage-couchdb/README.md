@@ -75,10 +75,10 @@ is the last path segment without extension.
 | Contentia operation         | CouchDB call(s)                                                                                                                                |
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `getObject(key)`            | `POST /_find {selector: {type, parent, name}}`                                                                                                 |
-| `createObject(key, …)`      | `POST /_find` (probe), then `PUT /{id}`                                                                                                        |
-| `updateObject(key, …)`      | `POST /_find` (reads `_rev`), then `PUT /{id}` with that `_rev`                                                                                |
+| `createObject(key, …)`      | `POST /_find` (probe), `POST /_bulk_docs` with the ancestor folder documents, then `PUT /{id}`                                                 |
+| `updateObject(key, …)`      | `POST /_find` (reads `_rev`), then `PUT /{id}` with that `_rev`, or with `metadata.revisionId` when the caller passes one                      |
 | `createOrUpdateObject`      | The same as `updateObject` when the probe finds a document, otherwise as `createObject`                                                        |
-| `createFolder(key)`         | `HEAD /{id}`, then `PUT /{id}` if missing                                                                                                      |
+| `createFolder(key)`         | `POST /_bulk_docs` with the folder document and its ancestors                                                                                  |
 | `removeAtoms([k₁…kₙ])`      | One `POST /_find` for all file keys, two more `POST /_find` per key that isn't a file (folder document, children), then one `POST /_bulk_docs` |
 | `listAtomSummaries(folder)` | `POST /_find {selector: {parent: folder}}` per folder level                                                                                    |
 | `getCapabilities()`         | No I/O.                                                                                                                                        |
@@ -87,8 +87,9 @@ is the last path segment without extension.
 because CouchDB reads a raw `/` as `/{doc}/{attachment}`.
 
 `removeAtoms` deletes all resolved files and empty folders in one `_bulk_docs` request with
-`_deleted: true` markers. A non-empty folder is reported as a recoverable `ForbiddenError` and a
-missing key as a recoverable `NotFoundError`.
+`_deleted: true` markers. A non-empty folder is reported as a recoverable `ForbiddenError`, a
+missing key as a recoverable `NotFoundError`, and a document that changed after it was read as a
+recoverable `VersionMismatchError`.
 
 ## Auth
 
@@ -115,16 +116,21 @@ At least one is required. `headerProvider` replaces all the others when present.
   curl -X POST $BASE/_index -d '{"index": {"fields": ["parent"]}}'
   curl -X POST $BASE/_index -d '{"index": {"fields": ["type", "parent", "name"]}}'
   ```
-- **Folders.** Listings show only folders that have a folder document, made by `createFolder`.
-  Writing `notes/hello` does not create a `notes` folder document. `getFolder` does find a folder
-  that has no document but has children.
-- **Revisions.** `updateObject` writes with the `_rev` it has just read, so a concurrent write in
-  between makes CouchDB answer 409, which surfaces as `EntryAlreadyExistsError`.
+- **Folders.** `createObject` and `createFolder` write a folder document for every ancestor in one
+  `_bulk_docs`; a conflict there means the folder already exists, and any other per-document error
+  fails the call before the object is written. `getFolder` also finds a folder that has no document
+  but has children.
+- **Revisions.** `updateObject` writes with the `_rev` it has just read, or with the caller's
+  `metadata.revisionId`. If the document moved on in between, CouchDB answers 409 and the update
+  fails with `VersionMismatchError`. A 409 on create means the key is taken:
+  `EntryAlreadyExistsError`.
 - **`_bulk_docs` is atomic per document, not per batch.** One document can be deleted while another
   conflicts. Conflicts are reported as recoverable errors and counted as skipped.
 - **Listing size.** Each folder level is one `_find` with `limit: 1000`; bookmarks are not followed.
   Pagination is in-memory offset/page slicing over that result. Cursor pagination and
   `subscribeChanges` are not supported.
-- **Errors.** HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, 404 → `NotFoundError`, 409 →
-  `EntryAlreadyExistsError`, 429 → `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, anything
-  else → `InternalError`.
+- **Errors.** HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, 404 on a document →
+  `NotFoundError`, 409 → `EntryAlreadyExistsError` (create) or `VersionMismatchError` (update), 429
+  → `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, anything else → `InternalError`. A 404
+  from `_find` or `_bulk_docs` means the database doesn't exist, so it is an `InternalError`, and so
+  is a response body that isn't JSON. A failed lookup is never reported as a missing key.

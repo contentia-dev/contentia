@@ -8,6 +8,7 @@ import {
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  ForbiddenError,
   NotFoundError,
 } from 'contentia/core';
 import type {
@@ -37,7 +38,13 @@ import {
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
 
-import type { B2DataSource, B2FileVersion } from './b2-datasource.js';
+import type { B2DataSource, B2FileVersion, B2FileVersionsPage } from './b2-datasource.js';
+
+/** Entries per `b2_list_file_names` / `b2_list_file_versions` call: one Class C transaction each. */
+const LIST_PAGE_SIZE = 1000;
+
+/** A folder entry from a delimited listing. */
+const isFolderEntry = (file: B2FileVersion): boolean => file.action === 'folder' || file.fileName.endsWith('/');
 
 export interface B2StorageRepositoryOptions {
   readonly dataSource: B2DataSource;
@@ -75,9 +82,9 @@ const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
  *
  *  - **File versioning**: every upload creates a new file version. The
  *    repository's read path uses the latest version (the most recent
- *    upload for that file name); the delete path needs the
- *    `(fileName, fileId)` tuple. Deleting by path removes only the
- *    latest version; older versions are left in place.
+ *    upload for that file name). `removeAtoms` lists every version with
+ *    `b2_list_file_versions` and deletes each `(fileName, fileId)` tuple,
+ *    so an older version never resurfaces as the current one.
  *
  *  - **Mandatory SHA-1 verification**: every upload includes a
  *    `X-Bz-Content-Sha1` header. B2 rejects mismatches at the storage
@@ -92,8 +99,8 @@ const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
  *    POST with a JSON body.
  *
  * Empty folders use `.keep` placeholders (S3/R2/Vercel Blob convention).
- * `removeAtoms(N)` does N parallel `b2_delete_file_version` calls — B2
- * has no bulk-delete endpoint, so it is not atomic.
+ * B2 has no bulk-delete endpoint, so `removeAtoms` deletes version by
+ * version and is not atomic.
  */
 export class B2StorageRepository extends StorageRepository {
   private readonly dataSource: B2DataSource;
@@ -182,27 +189,125 @@ export class B2StorageRepository extends StorageRepository {
   }
 
   /**
-   * Resolve an extension-free key to its latest B2 file version. Walks
-   * the registered extensions via `b2_list_file_names` with `prefix =
-   * <key>.` — one list call gives us every matching version across
-   * extensions.
+   * Resolve an extension-free key to its latest B2 file version: a
+   * `b2_list_file_names` with `prefix = <key>.` and `delimiter = '/'`,
+   * paged until a name `<key>.<registered extension>` turns up. Folders
+   * such as `<key>.v2/` come back as single entries and are skipped. A
+   * failed listing fails the probe: it is not a missing key.
    */
-  private async resolveFile(key: string): Promise<{ file: B2FileVersion, extension: string } | null> {
-    const base = this.stripExtension(stripSlashes(key));
-    const absoluteBase = this.absolutePath(base);
-    const result = await this.dataSource.listFileNames({
-      prefix: `${absoluteBase}.`,
-      maxFileCount: 100,
+  private resolveFile(
+    key: string,
+  ): Effect.Effect<{ file: B2FileVersion & { fileId: string }, extension: string } | null, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const base = this.stripExtension(stripSlashes(key));
+      const absoluteBase = this.absolutePath(base);
+      let startFileName: string | undefined;
+      do {
+        const page = yield* liftResult(this.dataSource.listFileNames({
+          prefix: `${absoluteBase}.`,
+          delimiter: '/',
+          maxFileCount: LIST_PAGE_SIZE,
+          startFileName,
+        }));
+        for (const file of page.files) {
+          if (isFolderEntry(file) || file.fileId === null) continue;
+          const tail = file.fileName.slice(absoluteBase.length + 1);
+          if (this.availableExtensions.includes(tail)) {
+            return { file: { ...file, fileId: file.fileId }, extension: tail };
+          }
+        }
+        startFileName = page.nextFileName ?? undefined;
+      } while (startFileName !== undefined);
+      return null;
     });
-    if (Result.isFailure(result)) return null;
-    for (const file of result.success.files) {
-      const tail = file.fileName.slice(absoluteBase.length + 1);
-      if (tail.includes('/')) continue; // subfolder file, not the key
-      if (this.availableExtensions.includes(tail)) {
-        return { file, extension: tail };
+  }
+
+  /**
+   * Every file name under `prefix`, following `nextFileName` to the last
+   * page. With a `delimiter`, subfolders come back as folder entries.
+   */
+  private listAllFileNames(prefix: string, delimiter?: string): Effect.Effect<B2FileVersion[], ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const files: B2FileVersion[] = [];
+      let startFileName: string | undefined;
+      do {
+        const page = yield* liftResult(this.dataSource.listFileNames({
+          prefix,
+          delimiter,
+          maxFileCount: LIST_PAGE_SIZE,
+          startFileName,
+        }));
+        files.push(...page.files);
+        startFileName = page.nextFileName ?? undefined;
+      } while (startFileName !== undefined);
+      return files;
+    });
+  }
+
+  /**
+   * Delete every version of `fileName`, oldest first, so a failure part-way
+   * leaves the current content in place rather than an older one. Versions
+   * come from `b2_list_file_versions`, paged by `(nextFileName, nextFileId)`;
+   * listing stops at the first page that moves past `fileName`. Unfinished
+   * large files (`action: 'start'`) are left alone. A version that is
+   * already gone counts as deleted; a name with no versions left fails with
+   * `NotFoundError`.
+   */
+  private deleteAllVersions(fileName: string): Effect.Effect<void, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const versions: Array<{ fileId: string }> = [];
+      let startFileName: string | undefined = fileName;
+      let startFileId: string | undefined;
+      do {
+        const page: B2FileVersionsPage = yield* liftResult(this.dataSource.listFileVersions({
+          prefix: fileName,
+          startFileName,
+          startFileId,
+          maxFileCount: LIST_PAGE_SIZE,
+        }));
+        for (const version of page.files) {
+          if (version.fileName !== fileName || version.fileId === null) continue;
+          if (version.action === 'start' || version.action === 'folder') continue;
+          versions.push({ fileId: version.fileId });
+        }
+        const more: boolean = page.nextFileName === fileName && page.nextFileId !== null;
+        startFileName = more ? fileName : undefined;
+        startFileId = more ? page.nextFileId ?? undefined : undefined;
+      } while (startFileName !== undefined);
+      if (versions.length === 0) {
+        return yield* Effect.fail(new NotFoundError(`Backblaze B2 file not found: ${this.relativisePath(fileName)}`));
       }
-    }
-    return null;
+
+      for (const version of versions.reverse()) {
+        const deleted = yield* Effect.result(liftResult(this.dataSource.deleteFileVersion(fileName, version.fileId)));
+        if (Result.isFailure(deleted) && !(deleted.failure instanceof NotFoundError)) {
+          return yield* Effect.fail(deleted.failure);
+        }
+      }
+    });
+  }
+
+  /**
+   * Remove one key: every version of its file, or the `.keep` of an empty
+   * folder. A folder holding anything besides its `.keep` is refused with
+   * a `ForbiddenError`; a key that is neither fails with `NotFoundError`.
+   */
+  private removeKey(key: string): Effect.Effect<void, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const resolved = yield* this.resolveFile(key);
+      if (resolved) return yield* this.deleteAllVersions(resolved.file.fileName);
+
+      const folder = this.absolutePath(key);
+      const page = yield* liftResult(this.dataSource.listFileNames({ prefix: `${folder}/`, maxFileCount: 2 }));
+      const placeholder = `${folder}/.keep`;
+      if (page.files.some(file => file.fileName !== placeholder)) {
+        return yield* Effect.fail(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
+      }
+      if (page.files.length === 0) {
+        return yield* Effect.fail(new NotFoundError(`Backblaze B2 file not found: ${key}`));
+      }
+      yield* this.deleteAllVersions(placeholder);
+    });
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -210,7 +315,7 @@ export class B2StorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const resolved = yield* Effect.promise(() => this.resolveFile(key));
+        const resolved = yield* this.resolveFile(key);
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`Backblaze B2 file not found: ${key}`));
         }
@@ -253,11 +358,9 @@ export class B2StorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.resolveFile(key));
+        const file = yield* this.resolveFile(key);
         if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -268,7 +371,7 @@ export class B2StorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* this.resolveFile(create.key);
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -293,7 +396,7 @@ export class B2StorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(update.key));
+        const existing = yield* this.resolveFile(update.key);
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`Backblaze B2 file not found: ${update.key}`));
         }
@@ -316,7 +419,7 @@ export class B2StorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* this.resolveFile(create.key);
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
           ? yield* Effect.promise(() => this.serialize(extension, create.content!))
@@ -346,47 +449,34 @@ export class B2StorageRepository extends StorageRepository {
   }
 
   /**
-   * N parallel `b2_delete_file_version` calls — Backblaze B2 has no
-   * bulk-delete endpoint. Each delete requires resolving the file's
-   * `fileId` first (via the resolveFile probe). Not atomic.
+   * Keys are removed in parallel — Backblaze B2 has no bulk-delete
+   * endpoint. Each key deletes every version of its file (or the `.keep`
+   * of an empty folder), so it is not atomic. A missing key, a non-empty
+   * folder and a failed call are each a recoverable error and a skip.
    */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
         const cleanKeys = keys.map(s => stripSlashes(s)).filter(s => s !== '');
         const skipped0 = keys.length - cleanKeys.length;
-        if (cleanKeys.length === 0) {
-          for (let i = 0; i < skipped0; i++) {
-            yield* emit.recoverableError(new BadRequestError('Refusing to delete empty key'));
-          }
-          return { removed: 0, skipped: skipped0 };
+        for (let i = 0; i < skipped0; i++) {
+          yield* emit.recoverableError(new BadRequestError('Refusing to delete empty key'));
         }
 
-        const results = yield* Effect.promise(async () => {
-          return await Promise.all(cleanKeys.map(async k => {
-            const resolved = await this.resolveFile(k);
-            if (!resolved) return { key: k, outcome: 'missing' as const };
-            const del = await this.dataSource.deleteFileVersion(
-              resolved.file.fileName,
-              resolved.file.fileId,
-            );
-            return Result.isSuccess(del)
-              ? { key: k, outcome: 'removed' as const }
-              : { key: k, outcome: 'failed' as const, error: del.failure };
-          }));
-        });
+        const results = yield* Effect.forEach(
+          cleanKeys,
+          key => Effect.result(this.removeKey(key)).pipe(Effect.map(result => ({ key, result }))),
+          { concurrency: 'unbounded' },
+        );
 
         let removed = 0;
         let skipped = skipped0;
-        for (const r of results) {
-          if (r.outcome === 'removed') {
-            yield* emit.data(r.key);
+        for (const { key, result } of results) {
+          if (Result.isSuccess(result)) {
+            yield* emit.data(key);
             removed += 1;
-          } else if (r.outcome === 'missing') {
-            yield* emit.recoverableError(new NotFoundError(`Backblaze B2 file not found: ${r.key}`));
-            skipped += 1;
           } else {
-            yield* emit.recoverableError(r.error);
+            yield* emit.recoverableError(result.failure);
             skipped += 1;
           }
         }
@@ -429,9 +519,10 @@ export class B2StorageRepository extends StorageRepository {
   }
 
   /**
-   * Single `b2_list_file_names` with `delimiter='/'` for server-side
-   * subfolder grouping. B2 returns entries whose names end with `/` as
-   * folders (in the `nextFileName` cursor convention).
+   * `b2_list_file_names` with `delimiter='/'` per folder level, for
+   * server-side subfolder grouping, paged through `nextFileName`. B2
+   * returns subfolders as entries with `action: 'folder'` and a name
+   * ending in `/`.
    */
   private collectFilteredSummaries(
     folderKey: string,
@@ -453,19 +544,13 @@ export class B2StorageRepository extends StorageRepository {
       const prefix = this.absolutePath(k);
       const search = prefix === '' ? '' : `${prefix}/`;
 
-      const result = yield* liftResult(this.dataSource.listFileNames({
-        prefix: search,
-        delimiter: '/',
-        maxFileCount: 1000,
-      }));
+      const files = yield* this.listAllFileNames(search, '/');
 
       const seenFiles = new Set<string>();
       const seenFolders = new Set<string>();
 
-      for (const file of result.files) {
-        // B2 with `delimiter='/'` treats entries ending in `/` as
-        // synthesized subfolder markers. Real files don't end in `/`.
-        if (file.fileName.endsWith('/')) {
+      for (const file of files) {
+        if (isFolderEntry(file)) {
           const relative = this.relativisePath(file.fileName);
           const folderName = relative.slice(search === '' ? 0 : k.length + 1).replace(/\/+$/, '');
           if (folderName !== '') seenFolders.add(folderName);
@@ -507,7 +592,7 @@ export class B2StorageRepository extends StorageRepository {
       pagination: {
         supported: true,
         description:
-          'In-memory slicing over B2 list responses; native `nextFileName` cursor pagination not yet pushed down.',
+          'Listings follow `nextFileName` to the last page, then slice offset/page in memory; no cursor pagination.',
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,

@@ -9,6 +9,7 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   InvalidData,
+  NotFoundError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -167,11 +168,11 @@ export class AzureBlobStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const isFile = yield* Effect.promise(() => this.dataSource.isFile(key));
+        const isFile = yield* liftResult(this.dataSource.isFile(key));
         if (isFile) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const isDir = yield* Effect.promise(() => this.dataSource.isDirectory(key));
+        const isDir = yield* liftResult(this.dataSource.isDirectory(key));
         if (isDir) return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        return yield* Effect.fail(new NotFoundError(`Nothing exists at ${key}`));
       })
     );
   }
@@ -182,7 +183,7 @@ export class AzureBlobStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.dataSource.findExistingObjectExtension(create.key));
+        const existing = yield* liftResult(this.dataSource.findExistingObjectExtension(create.key));
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -214,7 +215,7 @@ export class AzureBlobStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.dataSource.findExistingObjectExtension(create.key));
+        const existing = yield* liftResult(this.dataSource.findExistingObjectExtension(create.key));
         const extension = existing ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
           ? yield* Effect.promise(() => this.serialize(extension, create.content!))

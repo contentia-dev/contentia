@@ -1,271 +1,27 @@
-import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError } from 'contentia/core';
+import {
+  AuthenticationError,
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import { GelDataSource } from './gel-datasource.js';
 import { GelStorageRepository } from './gel-storage-repository.js';
-import { gelContractCase } from './testing/index.js';
+import { createFakeGel, type FakeGel, gelContractCase, gelErrorResponse } from './testing/index.js';
 
 runStorageRepositoryContract(gelContractCase);
-
-// ---------------------------------------------------------------------------
-// In-memory Gel HTTP EdgeQL mock.
-//
-// Handles only the EdgeQL fragments the repository actually emits,
-// dispatched by fingerprint after collapsing whitespace:
-//
-//   SELECT ContentiaFile { id, path, … } FILTER .parent = <str>$parent AND .name = <str>$name LIMIT 1
-//   SELECT ContentiaFolder { … } FILTER .path = <str>$path LIMIT 1
-//   SELECT ContentiaFile { … } FILTER .parent = <str>$parent
-//   SELECT ContentiaFolder { … } FILTER .parent = <str>$parent
-//   SELECT ContentiaFile { id } [FILTER .parent = <str>$parent] LIMIT 1
-//   INSERT ContentiaFile { path := <str>$path, … }
-//   INSERT ContentiaFolder { … } UNLESS CONFLICT ON .path
-//   INSERT ContentiaFile { … } UNLESS CONFLICT ON .path ELSE ( UPDATE … SET { content := <str>$content, updatedAt := <str>$now } )
-//   UPDATE ContentiaFile FILTER .path = <str>$path SET { content := <str>$content, updatedAt := <str>$now }
-//   FOR p IN array_unpack(<array<str>>$paths) UNION ( DELETE ContentiaFile FILTER .path = p )
-// ---------------------------------------------------------------------------
 
 const API = 'http://gel.test:5656';
 const BRANCH = 'main';
 const USER = 'admin';
 const PASS = 'password';
-
-const expectedAuth = `Basic ${btoa(`${USER}:${PASS}`)}`;
-
-type RowType = 'ContentiaFile' | 'ContentiaFolder';
-
-interface Row {
-  id: string;
-  type: RowType;
-  path: string;
-  parent: string;
-  name: string;
-  extension?: string;
-  content?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-let rows: Map<string, Row>; // keyed by `${type}:${path}`
-let edgeqlPostCount = 0;
-let forUnionCount: number; // FOR ... UNION queries observed
-let lastQuery: string | null = null;
-
-const rowKey = (type: RowType, path: string): string => `${type}:${path}`;
-const nextId = (() => {
-  let n = 0;
-  return () => `gel-uuid-${++n}`;
-})();
-
-const norm = (s: string): string => s.replace(/\s+/g, ' ').trim();
-
-// ---- EdgeQL pattern dispatcher --------------------------------------------
-
-interface MockResult {
-  data: unknown[];
-  error?: { type: string, message: string };
-}
-
-const dispatchQuery = (query: string, vars: Record<string, unknown>): MockResult => {
-  const q = norm(query);
-  lastQuery = q;
-
-  // ---- SELECT … FILTER .parent = … AND .name = … LIMIT 1 -----------------
-  let m = q.match(
-    /^SELECT (ContentiaFile|ContentiaFolder) \{ id, path, parent, name(?:, extension)?(?:, content)?(?:, createdAt, updatedAt)? \} FILTER \.parent = <str>\$parent AND \.name = <str>\$name LIMIT 1$/,
-  );
-  if (m) {
-    const type = m[1]! as RowType;
-    const parent = String(vars['parent']);
-    const name = String(vars['name']);
-    const found = [...rows.values()].find(
-      r => r.type === type && r.parent === parent && r.name === name,
-    );
-    return { data: found ? [found] : [] };
-  }
-
-  // ---- SELECT … FILTER .path = … LIMIT 1 ---------------------------------
-  m = q.match(/^SELECT (ContentiaFile|ContentiaFolder) \{ [^}]+ \} FILTER \.path = <str>\$path LIMIT 1$/);
-  if (m) {
-    const type = m[1]! as RowType;
-    const path = String(vars['path']);
-    const found = rows.get(rowKey(type, path));
-    return { data: found ? [found] : [] };
-  }
-
-  // ---- SELECT (whole-collection or filtered) LIMIT 1 ---------------------
-  m = q.match(/^SELECT (ContentiaFile|ContentiaFolder) \{ id \}(?: FILTER \.parent = <str>\$parent)? LIMIT 1$/);
-  if (m) {
-    const type = m[1]! as RowType;
-    const hasParent = q.includes('FILTER');
-    const candidates = [...rows.values()].filter(r => r.type === type);
-    const matches = hasParent
-      ? candidates.filter(r => r.parent === String(vars['parent']))
-      : candidates;
-    return { data: matches.slice(0, 1).map(r => ({ id: r.id })) };
-  }
-
-  // ---- SELECT … FILTER .parent = $parent (list children) -----------------
-  m = q.match(/^SELECT (ContentiaFile|ContentiaFolder) \{ [^}]+ \} FILTER \.parent = <str>\$parent$/);
-  if (m) {
-    const type = m[1]! as RowType;
-    const parent = String(vars['parent']);
-    const matches = [...rows.values()].filter(r => r.type === type && r.parent === parent);
-    return { data: matches };
-  }
-
-  // ---- INSERT (plain) -----------------------------------------------------
-  m = q.match(/^INSERT (ContentiaFile|ContentiaFolder) \{[^}]*path := <str>\$path[^}]*\}$/);
-  if (m) {
-    const type = m[1]! as RowType;
-    const path = String(vars['path']);
-    const k = rowKey(type, path);
-    if (rows.has(k)) {
-      return {
-        data: [],
-        error: { type: 'ConstraintViolationError', message: `path violates exclusivity constraint` },
-      };
-    }
-    const id = nextId();
-    rows.set(k, {
-      id,
-      type,
-      path,
-      parent: String(vars['parent']),
-      name: String(vars['name']),
-      ...(vars['extension'] ? { extension: String(vars['extension']) } : {}),
-      ...(vars['content'] !== undefined ? { content: String(vars['content']) } : {}),
-      createdAt: String(vars['now']),
-      updatedAt: String(vars['now']),
-    });
-    return { data: [{ id }] };
-  }
-
-  // ---- INSERT … UNLESS CONFLICT ON .path  (idempotent insert; no ELSE) ---
-  m = q.match(/^INSERT (ContentiaFile|ContentiaFolder) \{[^}]+\} UNLESS CONFLICT ON \.path$/);
-  if (m) {
-    const type = m[1]! as RowType;
-    const path = String(vars['path']);
-    const k = rowKey(type, path);
-    if (rows.has(k)) return { data: [{ id: rows.get(k)!.id }] };
-    const id = nextId();
-    rows.set(k, {
-      id,
-      type,
-      path,
-      parent: String(vars['parent']),
-      name: String(vars['name']),
-      createdAt: String(vars['now']),
-      updatedAt: String(vars['now']),
-    });
-    return { data: [{ id }] };
-  }
-
-  // ---- INSERT … UNLESS CONFLICT ON .path ELSE ( UPDATE … ) ---------------
-  m = q.match(
-    /^INSERT (ContentiaFile|ContentiaFolder) \{[^}]+\} UNLESS CONFLICT ON \.path ELSE \( UPDATE (ContentiaFile|ContentiaFolder) SET \{ content := <str>\$content, updatedAt := <str>\$now \} \)$/,
-  );
-  if (m) {
-    const type = m[1]! as RowType;
-    const path = String(vars['path']);
-    const k = rowKey(type, path);
-    const existing = rows.get(k);
-    if (existing) {
-      existing.content = String(vars['content']);
-      existing.updatedAt = String(vars['now']);
-      return { data: [{ id: existing.id }] };
-    }
-    const id = nextId();
-    rows.set(k, {
-      id,
-      type,
-      path,
-      parent: String(vars['parent']),
-      name: String(vars['name']),
-      extension: String(vars['extension']),
-      content: String(vars['content']),
-      createdAt: String(vars['now']),
-      updatedAt: String(vars['now']),
-    });
-    return { data: [{ id }] };
-  }
-
-  // ---- UPDATE … FILTER .path = $path SET { content := $content, updatedAt := $now } ----
-  m = q.match(
-    /^UPDATE (ContentiaFile|ContentiaFolder) FILTER \.path = <str>\$path SET \{ content := <str>\$content, updatedAt := <str>\$now \}$/,
-  );
-  if (m) {
-    const type = m[1]! as RowType;
-    const path = String(vars['path']);
-    const k = rowKey(type, path);
-    const existing = rows.get(k);
-    if (!existing) return { data: [] };
-    existing.content = String(vars['content']);
-    existing.updatedAt = String(vars['now']);
-    return { data: [{ id: existing.id }] };
-  }
-
-  // ---- FOR p IN array_unpack(<array<str>>$paths) UNION ( DELETE … ) ------
-  m = q.match(
-    /^FOR p IN array_unpack\(<array<str>>\$paths\) UNION \( DELETE (ContentiaFile|ContentiaFolder) FILTER \.path = p \)$/,
-  );
-  if (m) {
-    forUnionCount += 1;
-    const type = m[1]! as RowType;
-    const paths = vars['paths'] as string[];
-    const deleted: Array<{ id: string }> = [];
-    for (const p of paths) {
-      const k = rowKey(type, p);
-      const existing = rows.get(k);
-      if (existing) {
-        rows.delete(k);
-        deleted.push({ id: existing.id });
-      }
-    }
-    return { data: deleted };
-  }
-
-  // ---- DELETE (ContentiaFile|ContentiaFolder) FILTER .path = <str>$path ----------
-  m = q.match(/^DELETE (ContentiaFile|ContentiaFolder) FILTER \.path = <str>\$path$/);
-  if (m) {
-    const type = m[1]! as RowType;
-    const path = String(vars['path']);
-    const k = rowKey(type, path);
-    const existing = rows.get(k);
-    if (existing) {
-      rows.delete(k);
-      return { data: [{ id: existing.id }] };
-    }
-    return { data: [] };
-  }
-
-  return { data: [], error: { type: 'EdgeQLSyntaxError', message: `mock: unrecognised EdgeQL: ${q.slice(0, 150)}` } };
-};
-
-// ---- Mock fetch ----------------------------------------------------------
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const url = typeof input === 'string' ? input : (input as URL).toString();
-  if (!url.startsWith(API)) return new Response('not found', { status: 404 });
-  if (!url.endsWith(`/branch/${BRANCH}/edgeql`) || (init?.method ?? 'GET').toUpperCase() !== 'POST') {
-    return new Response('not found', { status: 404 });
-  }
-  const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
-  if (auth !== expectedAuth) return new Response('Unauthorized', { status: 401 });
-
-  edgeqlPostCount += 1;
-  const body = JSON.parse(init?.body as string) as { query: string, variables: Record<string, unknown> };
-  const result = dispatchQuery(body.query, body.variables);
-  return new Response(JSON.stringify(result), {
-    status: 200,
-    headers: { 'content-type': 'application/json' },
-  });
-};
-
-// ---------------------------------------------------------------------------
-// Serializer registry
-// ---------------------------------------------------------------------------
 
 const serializerRegistry = {
   md: {
@@ -282,29 +38,43 @@ const serializerRegistry = {
 
 const PAGE = { offset: 0, limit: 100 };
 
-const makeRepo = (): GelStorageRepository => {
-  const ds = new GelDataSource({
-    url: API,
-    branch: BRANCH,
-    auth: { basic: { username: USER, password: PASS } },
-    fetch: mockFetch,
-  });
-  return new GelStorageRepository({
-    dataSource: ds,
+let fake: FakeGel;
+
+const makeRepo = (fetchImpl: typeof fetch = fake.fetch): GelStorageRepository =>
+  new GelStorageRepository({
+    dataSource: new GelDataSource({
+      url: API,
+      branch: BRANCH,
+      auth: { basic: { username: USER, password: PASS } },
+      fetch: fetchImpl,
+    }),
     serializerRegistry: serializerRegistry as never,
     defaultFileExtension: 'md',
   });
+
+const files = () => fake.objects.ContentiaFile;
+const folders = () => fake.objects.ContentiaFolder;
+const queries = () => fake.requests.map(r => r.query);
+
+/** The error a promise rejects with; fails the test when it resolves. */
+const failureOf = async (promise: PromiseLike<unknown>): Promise<unknown> => {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected a failure');
 };
 
-beforeEach(() => {
-  rows = new Map();
-  edgeqlPostCount = 0;
-  forUnionCount = 0;
-  lastQuery = null;
-});
+/** Answer every request whose EdgeQL matches `pattern` with `response()`. */
+const answer = (pattern: RegExp, response: () => Response): void => {
+  fake.intercept(request => (pattern.test(request.query) ? response() : undefined));
+};
 
-afterEach(() => {
-  rows.clear();
+const FILE_LOOKUP = /^SELECT ContentiaFile \{ id, path, parent, name, extension/;
+
+beforeEach(() => {
+  fake = createFakeGel({ url: API, branch: BRANCH, authorization: `Basic ${btoa(`${USER}:${PASS}`)}` });
 });
 
 describe('GelStorageRepository', () => {
@@ -314,18 +84,15 @@ describe('GelStorageRepository', () => {
       repo.createObject({ type: 'object', key: 'notes/hello', content: { body: 'hi' } }),
     );
     expect(created.key).toBe('notes/hello');
-    expect(created.metadata?.extension).toBe('md');
-    // Gel auto-assigns UUIDs — surfaces as revisionId.
-    expect(created.metadata?.revisionId).toMatch(/^gel-uuid-/);
+    expect(created.metadata).toEqual({ extension: 'md', revisionId: '1' });
 
-    const stored = rows.get('ContentiaFile:notes/hello.md');
-    expect(stored).toMatchObject({
-      type: 'ContentiaFile',
+    expect(files().get('notes/hello.md')).toMatchObject({
       path: 'notes/hello.md',
       parent: 'notes',
       name: 'hello',
       extension: 'md',
       content: 'hi',
+      revision: 1,
     });
 
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
@@ -334,168 +101,249 @@ describe('GelStorageRepository', () => {
 
   it('INSERT uses EdgeQL `:=` assignment with <type>$param casts', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    // Find the INSERT query that was actually sent.
-    // The mock keeps the last query; the most recent was a SELECT for the
-    // read-back. So we exercise the assertion via a separate captured query:
-    // verify a sample INSERT-shape query was dispatched at some point.
-    expect(lastQuery).toBeTruthy();
-    // The store has the row, which is only possible if the INSERT was
-    // recognised — and the recognition regex enforces the := + <str>$
-    // shape. So the presence of `notes/x.md` in `rows` is the witness.
-    expect(rows.has('ContentiaFile:notes/x.md')).toBe(true);
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    const insert = queries().find(q => q.startsWith('INSERT ContentiaFile'));
+    expect(insert).toContain('path := <str>$path');
+    expect(insert).toContain('revision := 1');
   });
 
-  it('createObject rejects duplicates via ConstraintViolationError → EntryAlreadyExistsError', async () => {
+  it('createObject rejects duplicates with EntryAlreadyExistsError', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    await expect(
-      ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
-      ),
-    ).rejects.toThrow(/already exists/i);
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    expect(
+      await failureOf(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } })),
+    ).toBeInstanceOf(EntryAlreadyExistsError);
   });
 
-  it('updateObject mutates content via FILTER + SET shape', async () => {
+  it('a concurrent create that hits `constraint exclusive` is EntryAlreadyExistsError', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    // The lookup misses; the INSERT then finds the path taken.
+    answer(
+      /^INSERT ContentiaFile/,
+      () => gelErrorResponse('ConstraintViolationError', 0x05_02_00_01, 'path violates exclusivity constraint'),
     );
-    await ContentiaTask.runPromise(
-      repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
-    );
-    expect(rows.get('ContentiaFile:notes/x.md')?.content).toBe('b');
+    expect(
+      await failureOf(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } })),
+    ).toBeInstanceOf(EntryAlreadyExistsError);
   });
 
-  it('createOrUpdateObject uses UNLESS CONFLICT ON .path ELSE ( UPDATE … )', async () => {
+  it('a constraint violation other than exclusivity is InternalError', async () => {
     const repo = makeRepo();
-    // First call: INSERTs.
-    await ContentiaTask.runPromise(
+    answer(
+      /^INSERT ContentiaFile/,
+      () => gelErrorResponse('ConstraintViolationError', 0x05_02_00_01, 'content must be no longer than 10 characters'),
+    );
+    expect(
+      await failureOf(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } })),
+    ).toBeInstanceOf(InternalError);
+  });
+
+  it('MissingRequiredError is InternalError, not NotFoundError', async () => {
+    const repo = makeRepo();
+    answer(FILE_LOOKUP, () => gelErrorResponse('MissingRequiredError', 0x05_02_00_03, 'missing value'));
+    expect(await failureOf(repo.getObject('notes/x'))).toBeInstanceOf(InternalError);
+  });
+
+  it('createObject writes a ContentiaFolder for every folder above the object', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/c', content: { body: 'x' } }));
+    expect([...folders().keys()].sort()).toEqual(['a', 'a/b']);
+    expect(folders().get('a/b')).toMatchObject({ parent: 'a', name: 'b' });
+
+    const before = folders().get('a/b')!.id;
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/d', content: { body: 'y' } }));
+    expect(folders().get('a/b')!.id).toBe(before);
+  });
+
+  // --- lookup failures are not "not found" -----------------------------
+
+  it('a failed lookup fails getObject and getAtom with the mapped error, not NotFoundError', async () => {
+    const repo = makeRepo();
+    answer(FILE_LOOKUP, () => new Response('upstream down', { status: 503 }));
+    expect(await failureOf(repo.getObject('notes/x'))).toBeInstanceOf(ServiceUnavailableError);
+    expect(await failureOf(repo.getAtom('notes/x'))).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('a rejected credential fails getObject with AuthenticationError', async () => {
+    const repo = makeRepo(createFakeGel({ url: API, branch: BRANCH, authorization: 'Basic other' }).fetch);
+    expect(await failureOf(repo.getObject('notes/x'))).toBeInstanceOf(AuthenticationError);
+  });
+
+  it('a wrong branch is InternalError, not NotFoundError', async () => {
+    const repo = makeRepo(createFakeGel({ url: API, branch: 'other' }).fetch);
+    expect(await failureOf(repo.getObject('notes/x'))).toBeInstanceOf(InternalError);
+  });
+
+  it('createObject writes nothing when the existence lookup fails', async () => {
+    const repo = makeRepo();
+    answer(FILE_LOOKUP, () => new Response('boom', { status: 500 }));
+    expect(
+      await failureOf(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } })),
+    ).toBeInstanceOf(ServiceUnavailableError);
+    expect(queries().some(q => q.startsWith('INSERT'))).toBe(false);
+    expect(files().size).toBe(0);
+  });
+
+  it('removeAtoms deletes nothing when a folder lookup fails', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'full/child', content: { body: 'x' } }));
+    answer(/FILTER \.parent = <str>\$parent LIMIT 1$/, () => new Response('down', { status: 503 }));
+    expect(await failureOf(ContentiaStream.runPromiseCollect(repo.removeAtoms(['full'])))).toBeInstanceOf(
+      ServiceUnavailableError,
+    );
+    expect(folders().has('full')).toBe(true);
+  });
+
+  // --- updates and revisions -------------------------------------------
+
+  it('updateObject bumps the revision in the same statement', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(files().get('notes/x.md')).toMatchObject({ content: 'b', revision: 2 });
+    expect(created.metadata?.revisionId).toBe('1');
+    expect(updated.metadata?.revisionId).toBe('2');
+    expect(queries()).toContain(
+      'UPDATE ContentiaFile FILTER .path = <str>$path SET { content := <str>$content, updatedAt := <str>$now, revision := .revision + 1 }',
+    );
+  });
+
+  it('createOrUpdateObject inserts at revision 1 and bumps it on the ELSE branch', async () => {
+    const repo = makeRepo();
+    const first = await ContentiaTask.runPromise(
       repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    // Second call: UPDATEs via the ELSE branch.
-    await ContentiaTask.runPromise(
+    const second = await ContentiaTask.runPromise(
       repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
     );
-    expect(rows.get('ContentiaFile:notes/x.md')?.content).toBe('b');
-    // Verify the upsert query shape was actually used.
-    expect(lastQuery).toBeTruthy();
+    expect(files().get('notes/x.md')).toMatchObject({ content: 'b', revision: 2 });
+    expect([first.metadata?.revisionId, second.metadata?.revisionId]).toEqual(['1', '2']);
   });
 
-  it('removeAtoms ships as ONE FOR ... UNION (...) atomic batch', async () => {
+  it('updateObject with the current revisionId filters on it', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    const updated = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'notes/x', content: { body: 'b' }, metadata: { revisionId: '1' } }),
+    );
+    expect(updated.metadata?.revisionId).toBe('2');
+    const sent = fake.requests.find(r => r.query.includes('AND .revision = <int64>$revision'));
+    expect(sent?.variables['revision']).toBe(1);
+  });
+
+  it('updateObject with a stale revisionId fails with VersionMismatchError and writes nothing', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(
+      await failureOf(repo.updateObject({ key: 'notes/x', content: { body: 'c' }, metadata: { revisionId: '1' } })),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(files().get('notes/x.md')).toMatchObject({ content: 'b', revision: 2 });
+  });
+
+  it('a write that lands between the read and the update fails with VersionMismatchError', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    fake.intercept(request => {
+      if (request.query.startsWith('UPDATE ContentiaFile')) {
+        const row = files().get('notes/x.md')!;
+        files().set('notes/x.md', { ...row, content: 'theirs', revision: 2 });
+      }
+      return undefined;
+    });
+    expect(
+      await failureOf(repo.updateObject({ key: 'notes/x', content: { body: 'ours' }, metadata: { revisionId: '1' } })),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(files().get('notes/x.md')).toMatchObject({ content: 'theirs', revision: 2 });
+  });
+
+  // --- removeAtoms ------------------------------------------------------
+
+  it('removeAtoms ships as ONE FOR ... UNION (...) statement with an <array<str>> parameter', async () => {
     const repo = makeRepo();
     for (const k of ['a', 'b', 'c']) {
-      await ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
-      );
+      await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }));
     }
-    forUnionCount = 0;
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
-    );
+    fake.requests.length = 0;
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']));
     expect(removed.done).toEqual({ removed: 3, skipped: 0 });
     expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
-    // *The* distinctive trait — exactly ONE FOR ... UNION query, regardless of N.
-    expect(forUnionCount).toBe(1);
-    expect([...rows.values()].filter(r => r.type === 'ContentiaFile')).toHaveLength(0);
-  });
-
-  it('the FOR ... UNION query passes paths as an <array<str>> parameter', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a', content: { body: 'a' } }));
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'b', content: { body: 'b' } }));
-    // Snoop the actual EdgeQL.
-    let capturedBody: { query: string, variables: { paths?: string[] } } | null = null;
-    const sniff: typeof fetch = async (input, init) => {
-      const b = init?.body ? JSON.parse(init.body as string) : null;
-      if (b?.query?.includes('FOR p IN array_unpack')) capturedBody = b;
-      return mockFetch(input, init);
-    };
-    const ds = new GelDataSource({
-      url: API,
-      branch: BRANCH,
-      auth: { basic: { username: USER, password: PASS } },
-      fetch: sniff,
-    });
-    const sniffRepo = new GelStorageRepository({
-      dataSource: ds,
-      serializerRegistry: serializerRegistry as never,
-      defaultFileExtension: 'md',
-    });
-    await ContentiaStream.runPromiseCollect(sniffRepo.removeAtoms(['a', 'b']));
-    expect(capturedBody).toBeTruthy();
-    expect(capturedBody!.query).toContain('array_unpack(<array<str>>$paths)');
-    expect(capturedBody!.variables.paths).toEqual(['a.md', 'b.md']);
+    const deletes = fake.requests.filter(r => r.query.startsWith('FOR p IN'));
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0]!.query).toContain('array_unpack(<array<str>>$paths)');
+    expect(deletes[0]!.variables['paths']).toEqual(['notes/a.md', 'notes/b.md', 'notes/c.md']);
+    expect(files().size).toBe(0);
   });
 
   it('removeAtoms reports missing keys as skipped', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
-    );
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/nope']),
-    );
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/nope']));
     expect(removed.done).toEqual({ removed: 1, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+  });
+
+  it('removeAtoms counts an object deleted between the lookup and the DELETE as missing', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    fake.intercept(request => {
+      if (request.query.startsWith('FOR p IN')) files().clear();
+      return undefined;
+    });
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
     expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
   });
 
   it('removeAtoms deletes an empty ContentiaFolder and emits its key', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty-folder' }));
-    expect(rows.has('ContentiaFolder:empty-folder')).toBe(true);
-
-    const result = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['empty-folder']),
-    );
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty-folder']));
     expect(result.done).toEqual({ removed: 1, skipped: 0 });
     expect(result.data).toEqual(['empty-folder']);
     expect(result.recoverableErrors).toHaveLength(0);
-    expect(rows.has('ContentiaFolder:empty-folder')).toBe(false);
+    expect(folders().has('empty-folder')).toBe(false);
   });
 
-  it('removeAtoms emits ForbiddenError for a non-empty folder (has file children)', async () => {
+  it('removeAtoms refuses a folder with an object in it', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/doc', content: { body: 'x' } }),
-    );
-
-    const result = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes']),
-    );
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/doc', content: { body: 'x' } }));
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
     expect(result.done).toEqual({ removed: 0, skipped: 1 });
-    expect(result.data).toHaveLength(0);
     expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
-    // Folder record must still be present
-    expect(rows.has('ContentiaFolder:notes')).toBe(true);
+    expect(folders().has('notes')).toBe(true);
   });
 
-  it('removeAtoms emits ForbiddenError for a non-empty folder (has sub-folder children)', async () => {
+  it('removeAtoms refuses a folder with a sub-folder in it', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'parent' }));
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'parent/child' }));
-
-    const result = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['parent']),
-    );
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['parent']));
     expect(result.done).toEqual({ removed: 0, skipped: 1 });
     expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
-    expect(rows.has('ContentiaFolder:parent')).toBe(true);
+    expect(folders().has('parent')).toBe(true);
   });
 
-  it('removeAtoms emits NotFoundError when key is neither file nor folder', async () => {
+  it('removeAtoms refuses a folder that has children but no ContentiaFolder', async () => {
     const repo = makeRepo();
-    const result = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['nonexistent-key']),
-    );
+    files().set('loose/child.md', {
+      id: 'loose-child',
+      path: 'loose/child.md',
+      parent: 'loose',
+      name: 'child',
+      extension: 'md',
+      content: 'x',
+      revision: 1,
+      createdAt: 'x',
+      updatedAt: 'x',
+    });
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['loose']));
     expect(result.done).toEqual({ removed: 0, skipped: 1 });
-    expect(result.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
   });
+
+  // --- folders and listings --------------------------------------------
 
   it('listAtomSummaries dispatches two SELECTs (file type + folder type)', async () => {
     const repo = makeRepo();
@@ -506,68 +354,38 @@ describe('GelStorageRepository', () => {
     const collected = await ContentiaStream.runPromiseCollect(
       repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
     );
-    const types = collected.data.reduce((acc, s) => {
-      acc[s.key] = s.type;
-      return acc;
-    }, {} as Record<string, string>);
-    expect(types).toEqual({
+    expect(Object.fromEntries(collected.data.map(s => [s.key, s.type]))).toEqual({
       'notes/a': 'object-summary',
       'notes/b': 'object-summary',
       'notes/sub': 'folder-summary',
     });
   });
 
-  it('createFolder uses UNLESS CONFLICT ON .path (no ELSE) for idempotency', async () => {
+  it('createFolder writes the folder and the folders above it, idempotently', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    expect([...rows.values()].filter(r => r.path === 'empty')).toHaveLength(1);
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'p/q' }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'p/q' }));
+    expect([...folders().keys()].sort()).toEqual(['p', 'p/q']);
   });
 
-  it('getFolder recognises an implicit folder via descendant files', async () => {
+  it('getFolder fails with NotFoundError for a missing path', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'x' } }),
-    );
-    const folder = await ContentiaTask.runPromise(repo.getFolder('notes'));
-    expect(folder.type).toBe('folder');
+    expect(await failureOf(repo.getFolder('nowhere'))).toBeInstanceOf(NotFoundError);
   });
 
-  it('getFolder fails for a missing path', async () => {
-    const repo = makeRepo();
-    await expect(ContentiaTask.runPromise(repo.getFolder('nowhere'))).rejects.toThrow(/not found|empty/i);
-  });
-
-  it('type/module name validation rejects EdgeQL-injection-shaped values', async () => {
-    const ds = new GelDataSource({
-      url: API,
-      branch: BRANCH,
-      auth: { basic: { username: USER, password: PASS } },
-      fetch: mockFetch,
-    });
+  it('type/module name validation rejects EdgeQL-injection-shaped values', () => {
+    const dataSource = new GelDataSource({ url: API, branch: BRANCH, fetch: fake.fetch });
     expect(() =>
       new GelStorageRepository({
-        dataSource: ds,
+        dataSource,
         fileType: 'evil; DELETE ContentiaFile',
         serializerRegistry: serializerRegistry as never,
         defaultFileExtension: 'md',
       })
     ).toThrow(/Invalid EdgeQL identifier/);
-  });
-
-  it('module qualifier produces `module::Type` references', async () => {
-    const ds = new GelDataSource({
-      url: API,
-      branch: BRANCH,
-      auth: { basic: { username: USER, password: PASS } },
-      fetch: mockFetch,
-    });
-    // Use a non-existent module — but the test mock will report an
-    // unrecognised query (since it expects unqualified names). The
-    // point is to verify the construction path runs validation.
     expect(() =>
       new GelStorageRepository({
-        dataSource: ds,
+        dataSource,
         moduleName: 'cms',
         serializerRegistry: serializerRegistry as never,
         defaultFileExtension: 'md',
@@ -575,6 +393,3 @@ describe('GelStorageRepository', () => {
     ).not.toThrow();
   });
 });
-
-// Reference unused counters.
-void edgeqlPostCount;

@@ -1,252 +1,36 @@
-import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { ldapContractCase } from './testing/index.js';
+import { andFilter, buildDn, eqFilter, LdapDataSource, type LdapOps, orFilter, parseDn } from './ldap-datasource.js';
+import { LdapStorageRepository, type LdapStorageRepositoryOptions } from './ldap-storage-repository.js';
+import {
+  BASE_DN,
+  createFakeLdapOps,
+  type FakeLdapEntry,
+  ldapContractCase,
+  normaliseDn,
+  provisionBaseDn,
+} from './testing/index.js';
 
 runStorageRepositoryContract(ldapContractCase);
 
-import {
-  andFilter,
-  buildDn,
-  eqFilter,
-  type LdapBulkOp,
-  type LdapBulkResult,
-  LdapDataSource,
-  type LdapEntry,
-  type LdapModifyChange,
-  type LdapOps,
-  type LdapSearchOptions,
-  orFilter,
-  parseDn,
-} from './ldap-datasource.js';
-import { LdapStorageRepository } from './ldap-storage-repository.js';
+// The repository runs against the shared in-memory fake in `./testing`,
+// wrapped to count calls and record the last search filter.
 
-// ---------------------------------------------------------------------------
-// In-memory LDAP mock.
-//
-// Implements `LdapOps` directly — no wire format. The interesting bit is
-// the recursive-descent LDAP search-filter parser, which evaluates the
-// actual filter strings the repository emits:
-//
-//   (objectClass=contentiaFile)
-//   (cn=hello.md)
-//   (&(objectClass=contentiaFile)(|(cn=hello.md)(cn=hello.json)))
-//   (objectClass=*)
-//
-// Errors are signalled the way real LDAP clients do — Errors tagged with
-// `name: 'LdapNoSuchObject'` / `'LdapEntryAlreadyExists'`.
-// ---------------------------------------------------------------------------
-
-const BASE_DN = 'ou=cms,dc=example,dc=com';
-
-interface StoredEntry {
-  dn: string;
-  attributes: Record<string, string[]>;
-}
-
-let entries: Map<string, StoredEntry>; // keyed by DN (case-insensitive normalised)
+let entries: Map<string, FakeLdapEntry>; // keyed by normalised DN
+let mockOps: LdapOps;
 let searchCount: number;
 let bulkOpsCount: number;
 let lastFilter: string | null = null;
-
-const normaliseDn = (dn: string): string => dn.toLowerCase().replace(/\s*,\s*/g, ',').trim();
-
-// ---- Filter parser -------------------------------------------------------
-
-type Filter =
-  | { kind: 'eq', attr: string, value: string, hasWildcard: boolean }
-  | { kind: 'and', filters: Filter[] }
-  | { kind: 'or', filters: Filter[] }
-  | { kind: 'not', filter: Filter }
-  | { kind: 'present', attr: string };
-
-const parseFilter = (input: string): Filter => {
-  let pos = 0;
-
-  const skipWs = () => {
-    while (pos < input.length && input[pos] === ' ') pos += 1;
-  };
-  const expect = (ch: string) => {
-    if (input[pos] !== ch) throw new Error(`expected '${ch}' at ${pos} in ${input}`);
-    pos += 1;
-  };
-
-  const parse = (): Filter => {
-    skipWs();
-    expect('(');
-    skipWs();
-    const ch = input[pos];
-    if (ch === '&') {
-      pos += 1;
-      const fs: Filter[] = [];
-      while (input[pos] !== ')') fs.push(parse());
-      expect(')');
-      return { kind: 'and', filters: fs };
-    }
-    if (ch === '|') {
-      pos += 1;
-      const fs: Filter[] = [];
-      while (input[pos] !== ')') fs.push(parse());
-      expect(')');
-      return { kind: 'or', filters: fs };
-    }
-    if (ch === '!') {
-      pos += 1;
-      const inner = parse();
-      expect(')');
-      return { kind: 'not', filter: inner };
-    }
-    // Simple `attr=value` (or `attr=*` for presence).
-    let attr = '';
-    while (pos < input.length && input[pos] !== '=' && input[pos] !== ')') {
-      attr += input[pos];
-      pos += 1;
-    }
-    expect('=');
-    let value = '';
-    while (pos < input.length && input[pos] !== ')') {
-      value += input[pos];
-      pos += 1;
-    }
-    expect(')');
-    if (value === '*') return { kind: 'present', attr };
-    // Decode the standard LDAP escape sequences (\28, \29, \2a, \5c).
-    const decoded = value
-      .replace(/\\28/g, '(').replace(/\\29/g, ')')
-      .replace(/\\2a/g, '*').replace(/\\5c/g, '\\');
-    return { kind: 'eq', attr, value: decoded, hasWildcard: decoded.includes('*') };
-  };
-
-  return parse();
-};
-
-const evalFilter = (entry: StoredEntry, filter: Filter): boolean => {
-  switch (filter.kind) {
-    case 'and':
-      return filter.filters.every(f => evalFilter(entry, f));
-    case 'or':
-      return filter.filters.some(f => evalFilter(entry, f));
-    case 'not':
-      return !evalFilter(entry, filter.filter);
-    case 'present':
-      if (filter.attr === 'objectClass') return entry.attributes['objectClass'] !== undefined;
-      return entry.attributes[filter.attr] !== undefined;
-    case 'eq': {
-      const values = entry.attributes[filter.attr] ?? [];
-      if (filter.hasWildcard) {
-        const re = new RegExp('^' + filter.value.split('*').map(escapeRegex).join('.*') + '$');
-        return values.some(v => re.test(v));
-      }
-      return values.includes(filter.value);
-    }
-  }
-};
-
-const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-// ---- DN parent helper ---------------------------------------------------
-
-const parentDnOf = (dn: string): string => {
-  const idx = dn.indexOf(',');
-  return idx === -1 ? '' : dn.slice(idx + 1);
-};
-
-// ---- Mock LdapOps implementation ----------------------------------------
-
-const mockOps: LdapOps = {
-  async search(options: LdapSearchOptions): Promise<LdapEntry[]> {
-    searchCount += 1;
-    lastFilter = options.filter;
-    const filter = parseFilter(options.filter);
-    const baseNormal = normaliseDn(options.base);
-
-    const matches: StoredEntry[] = [];
-    if (options.scope === 'base') {
-      const entry = entries.get(baseNormal);
-      if (entry && evalFilter(entry, filter)) matches.push(entry);
-    } else if (options.scope === 'one') {
-      for (const entry of entries.values()) {
-        if (normaliseDn(parentDnOf(entry.dn)) === baseNormal && evalFilter(entry, filter)) {
-          matches.push(entry);
-        }
-      }
-    } else {
-      // sub
-      for (const entry of entries.values()) {
-        const en = normaliseDn(entry.dn);
-        if ((en === baseNormal || en.endsWith(',' + baseNormal)) && evalFilter(entry, filter)) {
-          matches.push(entry);
-        }
-      }
-    }
-
-    const limit = options.sizeLimit ?? Infinity;
-    return matches.slice(0, limit).map(e => ({ dn: e.dn, attributes: { ...e.attributes } }));
-  },
-
-  async add(dn: string, attributes: Record<string, string | string[]>): Promise<void> {
-    const norm = normaliseDn(dn);
-    if (entries.has(norm)) {
-      const err = new Error(`Entry already exists: ${dn}`);
-      err.name = 'LdapEntryAlreadyExists';
-      throw err;
-    }
-    const normalised: Record<string, string[]> = {};
-    for (const [k, v] of Object.entries(attributes)) {
-      normalised[k] = Array.isArray(v) ? [...v] : [v];
-    }
-    entries.set(norm, { dn, attributes: normalised });
-  },
-
-  async modify(dn: string, changes: ReadonlyArray<LdapModifyChange>): Promise<void> {
-    const norm = normaliseDn(dn);
-    const entry = entries.get(norm);
-    if (!entry) {
-      const err = new Error(`No such object: ${dn}`);
-      err.name = 'LdapNoSuchObject';
-      throw err;
-    }
-    for (const c of changes) {
-      const { type, values } = c.modification;
-      if (c.operation === 'replace') {
-        entry.attributes[type] = [...values];
-      } else if (c.operation === 'add') {
-        entry.attributes[type] = [...(entry.attributes[type] ?? []), ...values];
-      } else if (c.operation === 'delete') {
-        const remaining = (entry.attributes[type] ?? []).filter(v => !values.includes(v));
-        if (remaining.length > 0) entry.attributes[type] = remaining;
-        else delete entry.attributes[type];
-      }
-    }
-  },
-
-  async del(dn: string): Promise<void> {
-    const norm = normaliseDn(dn);
-    if (!entries.has(norm)) {
-      const err = new Error(`No such object: ${dn}`);
-      err.name = 'LdapNoSuchObject';
-      throw err;
-    }
-    entries.delete(norm);
-  },
-
-  async bulkOps(ops: ReadonlyArray<LdapBulkOp>): Promise<LdapBulkResult[]> {
-    bulkOpsCount += 1;
-    const results: LdapBulkResult[] = [];
-    for (const op of ops) {
-      try {
-        if (op.kind === 'add') await this.add(op.dn, op.attributes);
-        else if (op.kind === 'modify') await this.modify(op.dn, op.changes);
-        else await this.del(op.dn);
-        results.push({ status: 'OK' });
-      } catch (e) {
-        results.push({ status: 'ERR', message: (e as Error).message });
-      }
-    }
-    return results;
-  },
-};
 
 // ---------------------------------------------------------------------------
 // Serializer registry
@@ -267,23 +51,46 @@ const serializerRegistry = {
 
 const PAGE = { offset: 0, limit: 100 };
 
-const makeRepo = (): LdapStorageRepository => {
-  const ds = new LdapDataSource({ ops: mockOps });
-  return new LdapStorageRepository({
-    dataSource: ds,
+const makeRepo = (options: Partial<LdapStorageRepositoryOptions> = {}): LdapStorageRepository =>
+  new LdapStorageRepository({
+    dataSource: new LdapDataSource({ ops: mockOps }),
     baseDn: BASE_DN,
     serializerRegistry: serializerRegistry as never,
     defaultFileExtension: 'md',
+    ...options,
   });
+
+/** Makes every call of `method` throw an error with `name`, as a client does. */
+const failing = (method: keyof LdapOps, name: string): void => {
+  mockOps = {
+    ...mockOps,
+    [method]: async () => {
+      const err = new Error(`${method} failed`);
+      err.name = name;
+      throw err;
+    },
+  };
 };
 
-beforeEach(() => {
-  entries = new Map();
+beforeEach(async () => {
+  const fake = createFakeLdapOps();
+  entries = fake.entries;
   searchCount = 0;
   bulkOpsCount = 0;
   lastFilter = null;
-  // Provision the base DN entry — real LDAP requires the base to exist.
-  mockOps.add(BASE_DN, { objectClass: ['top', 'organizationalUnit'], ou: 'cms' });
+  mockOps = {
+    ...fake.ops,
+    search: options => {
+      searchCount += 1;
+      lastFilter = options.filter;
+      return fake.ops.search(options);
+    },
+    bulkOps: operations => {
+      bulkOpsCount += 1;
+      return fake.ops.bulkOps(operations);
+    },
+  };
+  await provisionBaseDn(fake.ops);
 });
 
 afterEach(() => {
@@ -338,8 +145,10 @@ describe('LdapStorageRepository', () => {
     );
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
-    // DN surfaces as revisionId.
-    expect(created.metadata?.revisionId).toBe(`cn=hello.md,ou=notes,${BASE_DN}`);
+    // The entry's entryCSN surfaces as revisionId.
+    const csn = entries.get(normaliseDn(`cn=hello.md,ou=notes,${BASE_DN}`))?.operational['entryCSN'];
+    expect(csn).toBeDefined();
+    expect(created.metadata?.revisionId).toBe(csn);
 
     // Verify the on-wire entry.
     const stored = entries.get(normaliseDn(`cn=hello.md,ou=notes,${BASE_DN}`));
@@ -533,5 +342,126 @@ describe('LdapStorageRepository', () => {
     // The wire filter must escape `*` so it isn't interpreted as wildcard.
     expect(lastFilter).toContain('\\2a');
     expect(lastFilter).not.toMatch(/cn=a\*b\./); // unescaped form must not appear
+  });
+});
+
+describe('LdapStorageRepository: root-level entries', () => {
+  it('omits the parent attribute at the root, since servers reject an empty value', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'hello', content: { body: 'hi' } }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'top' }));
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'top/nested', content: { body: 'n' } }));
+
+    expect(entries.get(normaliseDn(`cn=hello.md,${BASE_DN}`))?.attributes).not.toHaveProperty('contentiaParent');
+    expect(entries.get(normaliseDn(`ou=top,${BASE_DN}`))?.attributes).not.toHaveProperty('contentiaParent');
+    expect(entries.get(normaliseDn(`cn=nested.md,ou=top,${BASE_DN}`))?.attributes['contentiaParent']).toEqual([
+      'top',
+    ]);
+
+    const fetched = await ContentiaTask.runPromise(repo.getObject('hello'));
+    expect(fetched).toMatchObject({ key: 'hello', content: { body: 'hi' } });
+  });
+});
+
+describe('LdapStorageRepository: failed lookups', () => {
+  it('createObject fails with the mapped error and adds nothing when the lookup search fails', async () => {
+    let adds = 0;
+    const add = mockOps.add;
+    mockOps = { ...mockOps, add: (dn, attributes) => (adds += 1, add(dn, attributes)) };
+    failing('search', 'LdapConnectionFailed');
+    const repo = makeRepo();
+
+    await expect(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'x' } })),
+    ).rejects.toBeInstanceOf(ServiceUnavailableError);
+    expect(adds).toBe(0);
+  });
+
+  it('getObject and getAtom fail with the mapped error, not NotFoundError', async () => {
+    await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'x' } }),
+    );
+    failing('search', 'LdapConnectionFailed');
+    const repo = makeRepo();
+
+    await expect(ContentiaTask.runPromise(repo.getObject('notes/x'))).rejects.toBeInstanceOf(
+      ServiceUnavailableError,
+    );
+    await expect(ContentiaTask.runPromise(repo.getAtom('notes/x'))).rejects.toBeInstanceOf(ServiceUnavailableError);
+    await expect(ContentiaTask.runPromise(repo.getFolder('notes'))).rejects.toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('removeAtoms fails with the mapped error instead of reporting keys as missing', async () => {
+    await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'x' } }),
+    );
+    failing('search', 'LdapConnectionFailed');
+
+    await expect(ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['notes/x']))).rejects.toBeInstanceOf(
+      ServiceUnavailableError,
+    );
+    expect(entries.has(normaliseDn(`cn=x.md,ou=notes,${BASE_DN}`))).toBe(true);
+  });
+
+  it('a depth listing fails with the mapped error when a nested search fails', async () => {
+    await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'notes/sub/c', content: { body: 'c' } }),
+    );
+    const search = mockOps.search;
+    const subDn = normaliseDn(`ou=sub,ou=notes,${BASE_DN}`);
+    mockOps = {
+      ...mockOps,
+      search: async options => {
+        if (normaliseDn(options.base) !== subDn || options.scope !== 'one') return search(options);
+        const err = new Error('connection reset');
+        err.name = 'LdapConnectionFailed';
+        throw err;
+      },
+    };
+
+    await expect(
+      ContentiaStream.runPromiseCollect(makeRepo().listAtomSummaries('notes', { depth: 2, pagination: PAGE })),
+    ).rejects.toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('removeAtoms reports a failed bulk delete as an InternalError, not NotFoundError', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'x' } }));
+    mockOps = { ...mockOps, bulkOps: async ops => ops.map(() => ({ status: 'ERR', message: 'busy' })) };
+
+    const result = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['notes/x']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors[0]).toBeInstanceOf(InternalError);
+  });
+});
+
+describe('LdapStorageRepository: revisions', () => {
+  it('updateObject with the current revisionId succeeds; a stale one fails with VersionMismatchError', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    const updated = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'notes/x', content: { body: 'b' }, metadata: created.metadata }),
+    );
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+
+    await expect(
+      ContentiaTask.runPromise(
+        repo.updateObject({ key: 'notes/x', content: { body: 'c' }, metadata: created.metadata }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    const stored = entries.get(normaliseDn(`cn=x.md,ou=notes,${BASE_DN}`));
+    expect(stored?.attributes['contentiaContent']).toEqual(['b']);
+  });
+
+  it('reports no revisionId when the server does not maintain the revision attribute', async () => {
+    const repo = makeRepo({ revisionAttribute: 'uSNChanged' });
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    expect(created.metadata?.revisionId).toBeUndefined();
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(updated.content).toEqual({ body: 'b' });
   });
 });

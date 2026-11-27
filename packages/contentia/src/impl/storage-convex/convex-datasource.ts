@@ -1,6 +1,6 @@
 import * as Result from 'effect/Result';
 
-import type { ContentiaResult } from 'contentia/core';
+import type { ContentiaError, ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
   EntryAlreadyExistsError,
@@ -9,6 +9,7 @@ import {
   NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
+  VersionMismatchError,
 } from 'contentia/core';
 
 // ---------------------------------------------------------------------------
@@ -23,10 +24,13 @@ import {
 //     body `{path: "contentia:getFile", args: {...}, format: "json"}`. The
 //     function name travels in the body under `path`, not the URL.
 //
-//   - **`{status, value | errorMessage}` envelope.** A successful HTTP
-//     response wraps the payload in a discriminated envelope:
-//     `{status: "success", value: …}` or `{status: "error",
-//     errorMessage: "…"}`.
+//   - **`{status, value | errorMessage}` envelope.** A successful call
+//     answers HTTP 200 with `{status: "success", value: …}`. A function
+//     that throws answers HTTP 560 with
+//     `{status: "error", errorMessage, errorData?}`; `errorData` carries
+//     the data of a thrown `ConvexError`.
+//     Production deployments redact `errorMessage`, so only `errorData`
+//     is reliable.
 //
 //   - **Queries and mutations.** Queries are pure reads; each mutation
 //     runs as one transaction. Convex also has actions (side-effecting
@@ -37,6 +41,9 @@ import {
 //     deployment is the database.
 
 const DEFAULT_FORMAT = 'json' as const;
+
+/** Convex's status for "the function ran and threw" (`STATUS_CODE_UDF_FAILED` in `convex/browser`). */
+const STATUS_CODE_UDF_FAILED = 560;
 
 export interface ConvexAuth {
   /** JWT for an authenticated Convex deployment. */
@@ -74,42 +81,47 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
-const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
+/**
+ * Map a failed request that never reached a function. Missing keys come back as a `null` value, so
+ * a 404 here means the deployment URL is wrong, never that a key is missing.
+ */
+const errorForResponse = (status: number, body: string, context: string): ContentiaError => {
   const detail = body ? `: ${body.slice(0, 200)}` : '';
   switch (status) {
     case 401:
-      return Result.fail(new AuthenticationError(`Convex authentication failed for ${context}${detail}`));
+      return new AuthenticationError(`Convex authentication failed for ${context}${detail}`);
     case 403:
-      return Result.fail(new ForbiddenError(`Convex access denied for ${context}${detail}`));
+      return new ForbiddenError(`Convex access denied for ${context}${detail}`);
     case 404:
-      return Result.fail(new NotFoundError(`Convex endpoint not found: ${context}`));
+      return new InternalError(`Convex endpoint not found for ${context}; check the deployment url`);
     case 429:
-      return Result.fail(new TooManyRequestsError(`Convex rate-limited request for ${context}`));
-    default:
-      if (status >= 500) {
-        return Result.fail(new ServiceUnavailableError(`Convex returned HTTP ${status} for ${context}`));
-      }
-      return Result.fail(new InternalError(`Convex returned HTTP ${status} for ${context}${detail}`));
+      return new TooManyRequestsError(`Convex rate-limited request for ${context}`);
   }
+  if (status >= 500) return new ServiceUnavailableError(`Convex returned HTTP ${status} for ${context}`);
+  return new InternalError(`Convex returned HTTP ${status} for ${context}${detail}`);
 };
 
 /**
- * Recognise Convex's canonical error strings and map to typed Contentia errors.
- * Convex doesn't surface error codes — `errorMessage` is a free-form string,
- * sometimes with a class name prefix (e.g. `[CONVEX M(contentia:create)]
- * Uncaught Error: …`). We do a best-effort pattern match.
+ * Map a function error by the `code` of the `ConvexError` it threw: `{ code: 'entry_already_exists' }`,
+ * `{ code: 'not_found' }` or `{ code: 'version_mismatch' }` (the Contentia error codes). The message is
+ * never inspected: production redacts it, and words in it can't be trusted to mean anything. Any other
+ * error, including one with no `errorData`, is `InternalError`.
  */
-const errorForConvexError = (
-  message: string,
-  context: string,
-): NotFoundError | EntryAlreadyExistsError | InternalError => {
-  if (/already exists|unique constraint|duplicate/i.test(message)) {
-    return new EntryAlreadyExistsError(`Convex error for ${context}: ${message}`);
+const errorForFunctionError = (errorData: unknown, message: string, context: string): ContentiaError => {
+  const code = typeof errorData === 'object' && errorData !== null
+    ? (errorData as { readonly code?: unknown }).code
+    : undefined;
+  const detail = `Convex function ${context} failed: ${message}`;
+  switch (code) {
+    case EntryAlreadyExistsError.CODE:
+      return new EntryAlreadyExistsError(detail);
+    case NotFoundError.CODE:
+      return new NotFoundError(detail);
+    case VersionMismatchError.CODE:
+      return new VersionMismatchError(detail);
+    default:
+      return new InternalError(detail);
   }
-  if (/not found|missing/i.test(message)) {
-    return new NotFoundError(`Convex error for ${context}: ${message}`);
-  }
-  return new InternalError(`Convex error for ${context}: ${message}`);
 };
 
 /**
@@ -179,12 +191,20 @@ export class ConvexDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Convex unreachable', { cause }));
     }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), path);
-    const envelope = await response.json() as ConvexResponse<T>;
-    if (envelope.status === 'error') {
-      return Result.fail(errorForConvexError(envelope.errorMessage, path));
+    if (!response.ok && response.status !== STATUS_CODE_UDF_FAILED) {
+      return Result.fail(errorForResponse(response.status, await safeText(response), path));
     }
-    return Result.succeed(envelope.value);
+    let envelope: Partial<ConvexResponse<T>>;
+    try {
+      envelope = await response.json() as Partial<ConvexResponse<T>>;
+    } catch (cause) {
+      return Result.fail(new InternalError(`Convex returned an unreadable response for ${path}`, { cause }));
+    }
+    if (envelope.status === 'error') {
+      return Result.fail(errorForFunctionError(envelope.errorData, String(envelope.errorMessage ?? ''), path));
+    }
+    if (envelope.status === 'success' && response.ok) return Result.succeed(envelope.value as T);
+    return Result.fail(new InternalError(`Convex returned an unexpected response for ${path}`));
   }
 
   private async accessToken(): Promise<string | null> {

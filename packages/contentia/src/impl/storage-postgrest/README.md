@@ -64,41 +64,67 @@ the case. `Name` includes the extension for objects (`hello.md`); `Path` is the 
 
 ## Operations
 
-| Operation                    | PostgREST requests                                                                                    |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `getObject('hello')`         | one `GET` with `Type=eq.file&Parent=eq.&or=(Name.eq.hello.md,…)`, one clause per registered extension |
-| `getFolder('notes')`         | one `GET` with `Type=eq.folder&Path=eq.notes`                                                         |
-| `listAtomSummaries('notes')` | a folder lookup (skipped at the root), then `GET ?Parent=eq.notes` per level                          |
-| `createObject`               | duplicate check, a lookup and possibly a `POST` per ancestor folder, one `POST`, read-back            |
-| `updateObject`               | lookup, one `PATCH ?Path=eq.<key>` setting `Content` and `updated_at`, read-back                      |
-| `removeAtoms(keys)`          | per key a folder lookup, then a children check or object lookup; then one `DELETE ?Path=in.(…)`       |
+| Operation                    | PostgREST requests                                                                                                    |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `getObject('hello')`         | one `GET` with `Type=eq.file&Parent=eq.&or=(Name.eq."hello.md",…)`, one condition per registered extension            |
+| `getFolder('notes')`         | one `GET` with `Type=eq.folder&Path=eq.notes`                                                                         |
+| `listAtomSummaries('notes')` | a folder lookup (skipped at the root), then `GET ?Parent=eq.notes&order=Path.asc&limit=1000&offset=…` pages per level |
+| `createObject`               | duplicate check, a lookup and possibly a `POST` per ancestor folder, one `POST`                                       |
+| `updateObject`               | lookup, one `PATCH ?Path=eq.<key>&updated_at=eq.<revision>` setting `Content` and `updated_at`                        |
+| `removeAtoms(keys)`          | per key a folder lookup, then a children check or object lookup; then one `DELETE ?Path=in.(…)`                       |
 
-The exported `encodePostgrestValue` URL-encodes a value for your own filters.
+Writes send `Prefer: return=representation` and build their result from the rows PostgREST returns,
+so they don't read the row back.
+
+Values inside `in.(…)` and `or=(…)` are double-quoted with `"` and `\` backslash-escaped, so keys
+can contain PostgREST's reserved characters (`,` `.` `:` `*` `(` `)`). A top-level filter such as
+`Parent=eq.<value>` takes the rest of the parameter as the value and is sent unquoted. The exported
+`quotePostgrestValue` does the quoting for your own filters.
 
 ## Behaviour notes
 
-- **Missing folders.** Listing a folder with no folder row completes with `total: 0` and a
-  recoverable `NotFoundError`.
+- **Revisions.** `metadata.revisionId` is the row's `updated_at`. Every write sets `updated_at` to
+  now, or 1 ms past the current value when the clock hasn't moved, so the revision changes on every
+  write. `updateObject` with `metadata.revisionId` fails with `VersionMismatchError` when the row is
+  at another revision.
+- **Concurrent writes.** Every `PATCH` filters on the `updated_at` it read, so a write that raced
+  another one matches no row. With a `revisionId` that fails with `VersionMismatchError`; without
+  one, `updateObject` reads the row again and retries, up to three attempts. A concurrent
+  `createObject` of the same key fails on the unique `Path` (409, `23505`) with
+  `EntryAlreadyExistsError`; `createOrUpdateObject` then updates the row instead.
+- **Row-level security.** Postgres skips rows that a policy's `USING` clause rejects without an
+  error, so the repository checks what each write returned. An `updateObject` that matched no row
+  fails with `NotFoundError` if the row is gone and `ForbiddenError` if it is still there. A
+  `removeAtoms` key whose row the `DELETE` didn't return is skipped the same way, with a recoverable
+  `NotFoundError` or `ForbiddenError`. An `INSERT` that a policy rejects fails with `ForbiddenError`
+  (or `AuthenticationError` for the anonymous role).
+- **Listings.** Each folder level is read in pages of up to 1000 rows ordered by `Path`, with
+  `Prefer: count=exact`, until the total from `Content-Range` is reached. A server-side row cap
+  (`db-max-rows`, Supabase's API "Max rows") smaller than the page size only means more pages.
+  Listing a folder with no folder row completes with `total: 0` and a recoverable `NotFoundError`.
 - **Deletes.** `removeAtoms` refuses the root and non-empty folders with a recoverable
-  `ForbiddenError`, and reports missing keys as skipped with a recoverable `NotFoundError`. All
-  resolved keys go in one `DELETE`; if it fails, every one of them is reported as skipped. The
-  repository doesn't check how many rows a `PATCH` or `DELETE` affected, so a write that row-level
-  security filters out without an error still counts as done.
-- **Listings are one request.** A folder level is a single `GET` with no `limit`. A server-side row
-  cap (Supabase's API "Max rows" setting) truncates larger folders.
-- **No optimistic concurrency.** `metadata.revisionId` is the row's `updated_at`, but it isn't
-  checked on write.
-- **Capabilities.** Pagination is in-memory offset/page slicing. Cursor pagination and
-  `subscribeChanges` are not supported.
+  `ForbiddenError`, and reports missing keys as skipped with a recoverable `NotFoundError`. Empty
+  folders are removed. All resolved keys go in one `DELETE`; if the request fails, every one of them
+  is reported as skipped with its error.
+- **Folders.** `createObject` and `createFolder` insert a `folder` row for every missing ancestor.
+  An object and a folder can't share a key, because both use it as `Path`.
+- **Capabilities.** Pagination is in-memory offset/page slicing over the full folder listing. Cursor
+  pagination and `subscribeChanges` are not supported.
 
 ## Errors
 
-| Response      | Error                                  |
-| ------------- | -------------------------------------- |
-| network error | `ServiceUnavailableError`              |
-| 401           | `AuthenticationError`                  |
-| 403           | `ForbiddenError` (RLS or grant denial) |
-| 404           | `NotFoundError`                        |
-| 429           | `TooManyRequestsError`                 |
-| 5xx           | `ServiceUnavailableError`              |
-| other non-2xx | `InternalError`                        |
+| Response                                 | Error                                        |
+| ---------------------------------------- | -------------------------------------------- |
+| network error                            | `ServiceUnavailableError`                    |
+| 401                                      | `AuthenticationError`                        |
+| 403                                      | `ForbiddenError` (RLS or grant denial)       |
+| 404 (table or endpoint not found)        | `InternalError`; check `url` and `tableName` |
+| 409 with code `23505`                    | `EntryAlreadyExistsError`                    |
+| other 409                                | `ConflictError`                              |
+| 429                                      | `TooManyRequestsError`                       |
+| 5xx                                      | `ServiceUnavailableError`                    |
+| other non-2xx, or a body that isn't JSON | `InternalError`                              |
+| stored content the serializer rejects    | `InvalidData`                                |
+
+The key is never part of the URL, so a 404 always means a wrong table or endpoint, never a missing
+key. A key that doesn't exist is an empty result, which the repository reports as `NotFoundError`.

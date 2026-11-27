@@ -1,327 +1,345 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import * as Result from 'effect/Result';
+
+import {
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  InvalidData,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
+import type { StorageSerializerRegistry } from 'contentia/storage';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import { D1StorageRepository } from './d1-storage-repository.js';
-import { d1ContractCase } from './testing/index.js';
+import {
+  createD1Fake,
+  D1_FAKE_ACCOUNT_ID,
+  D1_FAKE_API_URL,
+  D1_FAKE_TOKEN,
+  d1ContractCase,
+  type D1Fake,
+  type D1FakeRow,
+  d1RowKey,
+  makeD1FakeRepository,
+} from './testing/index.js';
 
 runStorageRepositoryContract(d1ContractCase);
 
-// ---------------------------------------------------------------------------
-// In-memory Cloudflare D1 mock — handles the specific SQL the repository
-// emits. The mock parses each statement into a small action graph rather
-// than running real SQL, so the test stays self-contained and fast.
-//
-// Patterns supported:
-//   SELECT * FROM "<t>" WHERE parent_key = ? AND name = ?
-//   SELECT * FROM "<t>" WHERE parent_key = ?
-//   SELECT * FROM "<t>" WHERE parent_key = ? AND name LIKE ?
-//   SELECT 1 FROM "<t>" WHERE parent_key = ? LIMIT 1
-//   INSERT OR REPLACE INTO "<t>" (cols...) VALUES (?, ?, ...)
-//   DELETE FROM "<t>" WHERE parent_key = ? AND name = ?
-// ---------------------------------------------------------------------------
-
-const ACCOUNT_ID = 'acct';
-const DATABASE_ID = 'db';
-const TABLE = 'contentia_storage';
-const API_URL = 'https://mock.cloudflare.test/client/v4';
-
-interface Row {
-  parent_key: string;
-  name: string;
-  type: string;
-  extension: string | null;
-  content: string | null;
-  created_at: string;
-  updated_at: string;
-  etag: string;
-}
-
-const rowKey = (parentKey: string, name: string): string => `${parentKey}${name}`;
-
-const COLUMNS = ['parent_key', 'name', 'type', 'extension', 'content', 'created_at', 'updated_at', 'etag'] as const;
-
-const createMockD1 = () => {
-  const rows = new Map<string, Row>();
-
-  const okEnvelope = (results: Row[], changes = 0) => ({
-    success: true,
-    errors: [],
-    result: [{ success: true, results, meta: { changes, rows_written: results.length } }],
-  });
-
-  const errEnvelope = (message: string) => ({
-    success: false,
-    errors: [{ message }],
-    result: [],
-  });
-
-  const matchSqlAndRun = (sql: string, params: unknown[]): Row[] | { changes: number } => {
-    const text = sql.trim();
-
-    // SELECT 1 FROM ... LIMIT 1 — emptiness probe
-    if (/^SELECT\s+1\s+FROM\s+"[^"]+"\s+WHERE\s+parent_key\s*=\s*\?\s+LIMIT\s+1$/i.test(text)) {
-      const parent = String(params[0]);
-      const found = [...rows.values()].find(r => r.parent_key === parent);
-      return found ? [{ ...found }] : [];
-    }
-
-    // SELECT * FROM ... WHERE parent_key = ? AND name = ?
-    if (/^SELECT\s+\*\s+FROM\s+"[^"]+"\s+WHERE\s+parent_key\s*=\s*\?\s+AND\s+name\s*=\s*\?$/i.test(text)) {
-      const row = rows.get(rowKey(String(params[0]), String(params[1])));
-      return row ? [{ ...row }] : [];
-    }
-
-    // SELECT * FROM ... WHERE parent_key = ? AND name LIKE ?
-    if (/^SELECT\s+\*\s+FROM\s+"[^"]+"\s+WHERE\s+parent_key\s*=\s*\?\s+AND\s+name\s+LIKE\s+\?$/i.test(text)) {
-      const parent = String(params[0]);
-      const pattern = String(params[1]);
-      // Translate SQL LIKE to a JS regex (% → .*, _ → .)
-      const re = new RegExp(
-        '^' + pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.') + '$',
-      );
-      return [...rows.values()].filter(r => r.parent_key === parent && re.test(r.name));
-    }
-
-    // SELECT * FROM ... WHERE parent_key = ?
-    if (/^SELECT\s+\*\s+FROM\s+"[^"]+"\s+WHERE\s+parent_key\s*=\s*\?$/i.test(text)) {
-      const parent = String(params[0]);
-      return [...rows.values()].filter(r => r.parent_key === parent).map(r => ({ ...r }));
-    }
-
-    // INSERT OR REPLACE INTO ... (...) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    if (/^INSERT\s+OR\s+REPLACE\s+INTO\s+"[^"]+"\s+\([^)]+\)\s+VALUES\s+\([^)]+\)$/i.test(text)) {
-      const [parent_key, name, type, extension, content, created_at, updated_at, etag] = params;
-      const row: Row = {
-        parent_key: String(parent_key),
-        name: String(name),
-        type: String(type),
-        extension: extension === null || extension === undefined ? null : String(extension),
-        content: content === null || content === undefined ? null : String(content),
-        created_at: String(created_at),
-        updated_at: String(updated_at),
-        etag: String(etag),
-      };
-      const existed = rows.has(rowKey(row.parent_key, row.name));
-      rows.set(rowKey(row.parent_key, row.name), row);
-      return { changes: existed ? 1 : 1 };
-    }
-
-    // DELETE FROM ... WHERE parent_key = ? AND name = ?
-    if (/^DELETE\s+FROM\s+"[^"]+"\s+WHERE\s+parent_key\s*=\s*\?\s+AND\s+name\s*=\s*\?$/i.test(text)) {
-      const removed = rows.delete(rowKey(String(params[0]), String(params[1])));
-      return { changes: removed ? 1 : 0 };
-    }
-
-    throw new Error(`unhandled SQL in mock: ${text}`);
-  };
-
-  const fetchImpl: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input.toString());
-    const expected = `/client/v4/accounts/${ACCOUNT_ID}/d1/database/${DATABASE_ID}/query`;
-    if (url.pathname !== expected) return new Response('bad route', { status: 404 });
-
-    const body = JSON.parse((init?.body as string) ?? '{}') as { sql: string, params: unknown[] };
-
-    try {
-      const result = matchSqlAndRun(body.sql, body.params ?? []);
-      if (Array.isArray(result)) {
-        return new Response(JSON.stringify(okEnvelope(result, 0)), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      return new Response(JSON.stringify(okEnvelope([], result.changes)), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    } catch (error) {
-      return new Response(
-        JSON.stringify(errEnvelope(String((error as Error).message))),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      );
-    }
-  };
-
-  // unused — but exported for completeness
-  void COLUMNS;
-
-  return { rows, fetch: fetchImpl };
+const serializerRegistry: StorageSerializerRegistry = {
+  md: {
+    format: { mediaType: 'text/markdown' } as never,
+    serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
+    deserializeDocumentFileContents: async raw => ({ body: raw }),
+  },
+  json: {
+    format: { mediaType: 'application/json' } as never,
+    serializeDocumentFileContents: async content => JSON.stringify(content),
+    deserializeDocumentFileContents: async raw => JSON.parse(raw),
+  },
 };
 
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
+const PAGE = { offset: 0, limit: 100 };
 
-let mock: ReturnType<typeof createMockD1>;
+let fake: D1Fake;
+let repo: D1StorageRepository;
 
 beforeEach(() => {
-  mock = createMockD1();
-});
-afterEach(() => {
-  mock.rows.clear();
+  fake = createD1Fake();
+  repo = makeD1FakeRepository(fake, { serializerRegistry, defaultFileExtension: 'md' });
 });
 
-const makeRepo = (tableName?: string) =>
-  new D1StorageRepository({
-    auth: { apiToken: 'cf-test-token' },
-    accountId: ACCOUNT_ID,
-    databaseId: DATABASE_ID,
-    apiUrl: API_URL,
-    fetch: mock.fetch,
-    tableName,
-    serializerRegistry: {
-      md: {
-        format: { mediaType: 'text/markdown' } as never,
-        serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
-        deserializeDocumentFileContents: async raw => ({ body: raw }),
-      },
-    },
-    defaultFileExtension: 'md',
-  });
+const row = (parentKey: string, name: string): D1FakeRow | undefined => fake.rows.get(d1RowKey(parentKey, name));
 
-const seedFile = (parentKey: string, name: string, content: string, extension = 'md') => {
-  const key = `${parentKey}${name}`;
-  mock.rows.set(key, {
+const seed = (parentKey: string, name: string, fields: Partial<D1FakeRow> = {}) => {
+  const isFile = fields.type !== 'folder';
+  fake.rows.set(d1RowKey(parentKey, name), {
     parent_key: parentKey,
     name,
     type: 'file',
-    extension,
-    content,
+    extension: isFile ? name.slice(name.lastIndexOf('.') + 1) : null,
+    content: isFile ? 'seeded' : null,
     created_at: '2026-05-01T00:00:00.000Z',
     updated_at: '2026-05-01T00:00:00.000Z',
     etag: `seed-${name}`,
+    ...fields,
   });
 };
 
-const seedFolder = (parentKey: string, name: string) => {
-  const key = `${parentKey}${name}`;
-  mock.rows.set(key, {
-    parent_key: parentKey,
-    name,
-    type: 'folder',
-    extension: null,
-    content: null,
-    created_at: '2026-05-01T00:00:00.000Z',
-    updated_at: '2026-05-01T00:00:00.000Z',
-    etag: `seed-folder-${name}`,
-  });
-};
+const create = (key: string, body = key) =>
+  ContentiaTask.runPromise(repo.createObject({ type: 'object', key, content: { body } }));
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+/** The fatal error a task fails with (a defect rejects instead, failing the test). */
+const failureOf = async <A>(task: ContentiaTask.ContentiaTask<A>) => {
+  const result = await ContentiaTask.runPromiseResult(task);
+  if (Result.isSuccess(result)) throw new Error('expected the task to fail');
+  return result.failure;
+};
 
 describe('D1StorageRepository constructor', () => {
   it('rejects table names that could break the SQL (no parameter binding for identifiers)', () => {
-    expect(() => makeRepo('not safe; DROP TABLE x; --')).toThrow(/^.*tableName.*A-Za-z/);
+    expect(() =>
+      new D1StorageRepository({
+        auth: { apiToken: D1_FAKE_TOKEN },
+        accountId: D1_FAKE_ACCOUNT_ID,
+        databaseId: 'db',
+        fetch: fake.fetch,
+        tableName: 'not safe; DROP TABLE x; --',
+        serializerRegistry,
+        defaultFileExtension: 'md',
+      })
+    ).toThrow(/^.*tableName.*A-Za-z/);
   });
 });
 
 describe('D1StorageRepository CRUD', () => {
   it('creates, reads, updates and deletes an object', async () => {
-    const repo = makeRepo();
-
-    const created = await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'hello', content: { body: 'hi' } }),
-    );
+    const created = await create('hello', 'hi');
     expect(created.key).toBe('hello');
     expect(created.content).toEqual({ body: 'hi' });
     expect(created.metadata?.extension).toBe('md');
     expect(created.metadata?.revisionId).toBeTruthy();
-    expect(mock.rows.get(`hello.md`)?.content).toBe('hi');
+    expect(row('', 'hello.md')?.content).toBe('hi');
 
-    const updated = await ContentiaTask.runPromise(
-      repo.updateObject({ key: 'hello', content: { body: 'updated' } }),
-    );
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'updated' } }));
     expect(updated.content).toEqual({ body: 'updated' });
     expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
 
     const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['hello']));
     expect(removed.data).toEqual(['hello']);
     expect(removed.done).toEqual({ removed: 1, skipped: 0 });
-    expect(mock.rows.has(`hello.md`)).toBe(false);
+    expect(row('', 'hello.md')).toBeUndefined();
   });
 
-  it('auto-creates ancestor folder rows for deep keys', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'a/b/c', content: { body: 'deep' } }),
-    );
+  it('handles basenames longer than a D1 LIKE pattern allows', async () => {
+    const longName = 'a-very-long-basename-that-is-well-over-fifty-bytes-long';
+    const multibyte = 'ü'.repeat(30); // 60 bytes in UTF-8
+    for (const name of [longName, multibyte]) {
+      const key = `notes/${name}`;
+      await create(key, 'one');
+      expect((await ContentiaTask.runPromise(repo.getObject(key))).content).toEqual({ body: 'one' });
+      expect(await failureOf(repo.createObject({ type: 'object', key, content: { body: 'dup' } })))
+        .toBeInstanceOf(EntryAlreadyExistsError);
+      await ContentiaTask.runPromise(repo.updateObject({ key, content: { body: 'two' } }));
+      expect((await ContentiaTask.runPromise(repo.getAtom(key))).type).toBe('object');
+      const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms([key]));
+      expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    }
+  });
 
-    expect(mock.rows.get('a')?.type).toBe('folder');
-    expect(mock.rows.get('ab')?.type).toBe('folder');
-    expect(mock.rows.get('a/bc.md')?.type).toBe('file');
+  it('the object lookup matches the exact basename, not a prefix of a longer one', async () => {
+    seed('', 'hello.world.md');
+    seed('', 'hello-there.md');
+    expect(await failureOf(repo.getObject('hello'))).toBeInstanceOf(NotFoundError);
+    seed('', 'hello.md', { content: 'found' });
+    expect((await ContentiaTask.runPromise(repo.getObject('hello'))).content).toEqual({ body: 'found' });
+  });
+
+  it('auto-creates ancestor folder rows for deep keys, keeping existing ones', async () => {
+    seed('', 'a', { type: 'folder', created_at: '2020-01-01T00:00:00.000Z' });
+    await create('a/b/c', 'deep');
+
+    expect(row('', 'a')).toMatchObject({ type: 'folder', created_at: '2020-01-01T00:00:00.000Z' });
+    expect(row('a', 'b')?.type).toBe('folder');
+    expect(row('a/b', 'c.md')?.type).toBe('file');
+  });
+
+  it('creates the folder chain of a key deeper than one INSERT can bind', async () => {
+    const key = Array.from({ length: 20 }, (_, i) => `l${i}`).join('/');
+    await create(key, 'deep');
+    expect([...fake.rows.values()].filter(r => r.type === 'folder')).toHaveLength(19);
   });
 
   it('rejects a duplicate createObject for the same key', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
-    );
-    await expect(
-      ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: 'hello', content: { body: 'two' } }),
-      ),
-    ).rejects.toThrow(/already exists/i);
+    await create('hello', 'one');
+    expect(await failureOf(repo.createObject({ type: 'object', key: 'hello', content: { body: 'two' } })))
+      .toBeInstanceOf(EntryAlreadyExistsError);
   });
 
-  it('refuses to delete a non-empty folder (recoverable warning, not fatal)', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'x' } }),
-    );
+  it('a create that loses a race fails with EntryAlreadyExistsError and keeps the other write', async () => {
+    fake.respond = query => {
+      if (query.sql.startsWith('INSERT') && query.params[1] === 'race.md') seed('', 'race.md', { content: 'theirs' });
+      return undefined;
+    };
+    expect(await failureOf(repo.createObject({ type: 'object', key: 'race', content: { body: 'mine' } })))
+      .toBeInstanceOf(EntryAlreadyExistsError);
+    expect(row('', 'race.md')?.content).toBe('theirs');
+  });
+});
 
+describe('D1StorageRepository revisions', () => {
+  it('updateObject with a stale revisionId fails with VersionMismatchError and writes nothing', async () => {
+    const created = await create('notes/x', 'a');
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(
+      await failureOf(repo.updateObject({
+        key: 'notes/x',
+        content: { body: 'stale' },
+        metadata: { revisionId: created.metadata!.revisionId! },
+      })),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(row('notes', 'x.md')?.content).toBe('b');
+  });
+
+  it('updateObject with the current revisionId succeeds', async () => {
+    const created = await create('notes/x', 'a');
+    const updated = await ContentiaTask.runPromise(repo.updateObject({
+      key: 'notes/x',
+      content: { body: 'b' },
+      metadata: { revisionId: created.metadata!.revisionId! },
+    }));
+    expect(updated.content).toEqual({ body: 'b' });
+  });
+
+  it('the UPDATE is conditional on the etag, so a write between read and update is caught', async () => {
+    const created = await create('notes/x', 'a');
+    fake.respond = query => {
+      if (query.sql.startsWith('UPDATE')) {
+        fake.rows.set(d1RowKey('notes', 'x.md'), { ...row('notes', 'x.md')!, etag: 'other' });
+      }
+      return undefined;
+    };
+    expect(
+      await failureOf(repo.updateObject({
+        key: 'notes/x',
+        content: { body: 'mine' },
+        metadata: { revisionId: created.metadata!.revisionId! },
+      })),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(row('notes', 'x.md')?.content).toBe('a');
+  });
+
+  it('a blind update that races another write is applied on top of it', async () => {
+    await create('notes/x', 'a');
+    let raced = false;
+    fake.respond = query => {
+      if (query.sql.startsWith('UPDATE') && !raced) {
+        raced = true;
+        fake.rows.set(d1RowKey('notes', 'x.md'), { ...row('notes', 'x.md')!, content: 'theirs', etag: 'other' });
+      }
+      return undefined;
+    };
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'mine' } }));
+    expect(updated.content).toEqual({ body: 'mine' });
+    expect(updated.metadata?.revisionId).not.toBe('other');
+  });
+});
+
+describe('D1StorageRepository removeAtoms', () => {
+  it('refuses to delete a non-empty folder (recoverable warning, not fatal)', async () => {
+    await create('notes/a', 'x');
     const attempt = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
     expect(attempt.data).toEqual([]);
     expect(attempt.done.skipped).toBe(1);
     expect(attempt.recoverableErrors).toHaveLength(1);
-    expect(mock.rows.get('notes')?.type).toBe('folder');
+    expect(attempt.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(row('', 'notes')?.type).toBe('folder');
+  });
+
+  it('removes an empty folder', async () => {
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(row('', 'empty')).toBeUndefined();
+  });
+
+  it('removes a folder together with everything in it when all of it is listed', async () => {
+    await create('notes/sub/a', 'x');
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes', 'notes/sub', 'notes/sub/a']));
+    expect(removed.done).toEqual({ removed: 3, skipped: 0 });
+    expect(fake.rows.size).toBe(0);
+  });
+
+  it('a row that disappears before its DELETE is reported as NotFoundError, not removed', async () => {
+    await create('notes/a', 'x');
+    fake.respond = query => {
+      if (query.sql.startsWith('DELETE')) fake.rows.delete(d1RowKey('notes', 'a.md'));
+      return undefined;
+    };
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+  });
+
+  it('reports a failing lookup for that key as its error, not NotFoundError', async () => {
+    await create('notes/a', 'x');
+    fake.respond = () => new Response('upstream down', { status: 502 });
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+  });
+});
+
+describe('D1StorageRepository errors', () => {
+  it('getObject surfaces a 503 as ServiceUnavailableError, not NotFoundError', async () => {
+    await create('hello', 'x');
+    fake.respond = () => new Response('overloaded', { status: 503 });
+    expect(await failureOf(repo.getObject('hello'))).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('createObject does not write when the existence check fails', async () => {
+    fake.respond = query => query.sql.startsWith('SELECT') ? new Response('down', { status: 500 }) : undefined;
+    expect(await failureOf(repo.createObject({ type: 'object', key: 'a/b', content: { body: 'x' } })))
+      .toBeInstanceOf(ServiceUnavailableError);
+    expect(fake.queries.some(q => q.sql.startsWith('INSERT'))).toBe(false);
+  });
+
+  it('a 404 from the API is a configuration error, not a missing key', async () => {
+    const wrongDb = new D1StorageRepository({
+      auth: { apiToken: D1_FAKE_TOKEN },
+      accountId: D1_FAKE_ACCOUNT_ID,
+      databaseId: 'no-such-db',
+      apiUrl: D1_FAKE_API_URL,
+      fetch: fake.fetch,
+      serializerRegistry,
+      defaultFileExtension: 'md',
+    });
+    expect(await failureOf(wrongDb.getObject('hello'))).toBeInstanceOf(InternalError);
+  });
+
+  it('an unreadable response body is an InternalError, not a crash', async () => {
+    fake.respond = () => new Response('<html>gateway</html>', { status: 200 });
+    expect(await failureOf(repo.getObject('hello'))).toBeInstanceOf(InternalError);
+  });
+
+  it('stored content the serializer cannot parse is InvalidData, not a crash', async () => {
+    seed('', 'bad.json', { content: '{not json' });
+    expect(await failureOf(repo.getObject('bad'))).toBeInstanceOf(InvalidData);
   });
 });
 
 describe('D1StorageRepository listing', () => {
   it('sorts numeric filenames naturally and strips extensions', async () => {
-    seedFile('', '1.md', 'a');
-    seedFile('', '2.md', 'b');
-    seedFile('', '10.md', 'c');
-    seedFile('', '11.md', 'd');
-
+    for (const n of ['1', '2', '10', '11']) seed('', `${n}.md`);
     const collected = await ContentiaStream.runPromiseCollect(
-      makeRepo().listAtomSummaries('', { depth: 1, pagination: { offset: 0, limit: 100 } }),
+      repo.listAtomSummaries('', { depth: 1, pagination: PAGE }),
     );
     expect(collected.data.map(s => s.key)).toEqual(['1', '2', '10', '11']);
   });
 
   it('classifies files as object-summary and folder markers as folder-summary', async () => {
-    seedFolder('', 'notes');
-    seedFile('notes', 'a.md', 'x');
-    seedFile('', 'top.md', 'y');
-
+    seed('', 'notes', { type: 'folder' });
+    seed('notes', 'a.md');
+    seed('', 'top.md');
     const collected = await ContentiaStream.runPromiseCollect(
-      makeRepo().listAtomSummaries('', { depth: 1, pagination: { offset: 0, limit: 100 } }),
+      repo.listAtomSummaries('', { depth: 1, pagination: PAGE }),
     );
-    const byKey = Object.fromEntries(collected.data.map(s => [s.key, s.type] as const));
-    expect(byKey).toEqual({ notes: 'folder-summary', top: 'object-summary' });
+    expect(Object.fromEntries(collected.data.map(s => [s.key, s.type]))).toEqual({
+      notes: 'folder-summary',
+      top: 'object-summary',
+    });
   });
 
   it('reports a missing folder as a recoverable NotFoundError', async () => {
     const collected = await ContentiaStream.runPromiseCollect(
-      makeRepo().listAtomSummaries('does/not/exist', { depth: 1, pagination: { offset: 0, limit: 100 } }),
+      repo.listAtomSummaries('does/not/exist', { depth: 1, pagination: PAGE }),
     );
     expect(collected.data).toEqual([]);
     expect(collected.recoverableErrors).toHaveLength(1);
     expect(collected.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
-  });
-});
-
-describe('D1StorageRepository extension probe', () => {
-  it('finds an existing file by extension-free key in a single LIKE query', async () => {
-    seedFile('', 'hello.md', 'found');
-
-    const repo = makeRepo();
-    const fetched = await ContentiaTask.runPromise(repo.getObject('hello'));
-    expect(fetched.content).toEqual({ body: 'found' });
-    expect(fetched.metadata?.extension).toBe('md');
   });
 });

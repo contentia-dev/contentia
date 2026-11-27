@@ -24,7 +24,6 @@ import type {
   StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
-  StorageSerializerRegistry,
 } from 'contentia/storage';
 import {
   applyPagination,
@@ -42,14 +41,12 @@ import {
   type ContentfulEntry,
 } from './contentful-datasource.js';
 
-export interface ContentfulStorageRepositoryOptions extends ContentfulDataSourceOptions {
-  /**
-   * Optional serializer registry — Contentful stores **structured** field
-   * values, not strings, so serializers are not used on writes. Still
-   * surfaced in `getCapabilities` for callers that introspect it.
-   */
-  readonly serializerRegistry?: StorageSerializerRegistry;
-}
+/**
+ * Options for a {@link ContentfulStorageRepository}. There is no serializer
+ * registry: Contentful stores structured field values, which map onto object
+ * content directly.
+ */
+export type ContentfulStorageRepositoryOptions = ContentfulDataSourceOptions;
 
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
@@ -92,13 +89,11 @@ const splitKey = (key: string): { contentTypeId: string, entryId: string, tooDee
 export class ContentfulStorageRepository extends StorageRepository {
   private readonly dataSource: ContentfulDataSource;
   private readonly defaultLocale: string;
-  private readonly serializerRegistry: StorageSerializerRegistry;
 
   constructor(options: ContentfulStorageRepositoryOptions) {
     super();
     this.dataSource = new ContentfulDataSource(options);
     this.defaultLocale = this.dataSource.defaultLocale;
-    this.serializerRegistry = options.serializerRegistry ?? {};
   }
 
   // -----------------------------------------------------------------------
@@ -328,7 +323,19 @@ export class ContentfulStorageRepository extends StorageRepository {
         let removed = 0;
         let skipped = 0;
         for (const key of keys) {
-          const { contentTypeId, entryId } = splitKey(key);
+          const { contentTypeId, entryId, tooDeep } = splitKey(key);
+          if (contentTypeId === '') {
+            yield* emit.recoverableError(new ForbiddenError('Refusing to delete the storage root'));
+            skipped += 1;
+            continue;
+          }
+          if (tooDeep) {
+            yield* emit.recoverableError(
+              new BadRequestError(`Contentful keys must be "<contentType>/<entryId>"; got "${key}"`),
+            );
+            skipped += 1;
+            continue;
+          }
 
           if (entryId === '') {
             // Deleting an entire content type — refuse if it still has entries.

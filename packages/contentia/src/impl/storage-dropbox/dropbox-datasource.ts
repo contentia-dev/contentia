@@ -4,11 +4,13 @@ import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
   ConflictError,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
   NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
+  VersionMismatchError,
 } from 'contentia/core';
 
 export const DROPBOX_FOLDER_TAG = 'folder' as const;
@@ -87,6 +89,14 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed((await response.json()) as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`Dropbox returned an unreadable response for ${context}`, { cause }));
+  }
+};
+
 /** Map a Dropbox HTTP status onto a Contentia error, peeking at the body to refine 409s. */
 const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
   const trimmed = body.slice(0, 300);
@@ -159,9 +169,9 @@ export class DropboxDataSource {
 
   /** POST a JSON-RPC call against the metadata API. */
   private async rpc<T>(endpoint: string, body: unknown, context: string): Promise<ContentiaResult<T>> {
-    const token = await this.accessToken();
     let response: Response;
     try {
+      const token = await this.accessToken();
       response = await this.fetchImpl(`${this.apiUrl}${endpoint}`, {
         method: 'POST',
         headers: {
@@ -175,7 +185,7 @@ export class DropboxDataSource {
       return Result.fail(new ServiceUnavailableError('Dropbox unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
-    return Result.succeed((await response.json()) as T);
+    return readJson<T>(response, context);
   }
 
   /** GET metadata for a single file or folder. `null` on `path/not_found`. */
@@ -195,10 +205,10 @@ export class DropboxDataSource {
 
   /** Download a file's content via the content API. */
   async downloadFile(key: string): Promise<ContentiaResult<{ content: string, meta: DropboxEntry }>> {
-    const token = await this.accessToken();
     const path = this.pathFor(key);
     let response: Response;
     try {
+      const token = await this.accessToken();
       response = await this.fetchImpl(`${this.contentUrl}/files/download`, {
         method: 'POST',
         headers: {
@@ -211,26 +221,39 @@ export class DropboxDataSource {
       return Result.fail(new ServiceUnavailableError('Dropbox unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), key);
-    const apiResult = response.headers.get('dropbox-api-result');
-    const meta = apiResult ? (JSON.parse(apiResult) as DropboxEntry) : { '.tag': 'file', name: key } as DropboxEntry;
-    return Result.succeed({ content: await response.text(), meta });
+    try {
+      const apiResult = response.headers.get('dropbox-api-result');
+      const meta = apiResult ? (JSON.parse(apiResult) as DropboxEntry) : { '.tag': 'file', name: key } as DropboxEntry;
+      return Result.succeed({ content: await response.text(), meta });
+    } catch (cause) {
+      return Result.fail(new InternalError(`Dropbox returned an unreadable download for ${key}`, { cause }));
+    }
   }
 
   /**
    * Upload a file's content. `mode` controls write semantics:
-   *  - `'add'`: create-only, fails if the path already exists
+   *  - `'add'`: create-only; an existing file fails with `EntryAlreadyExistsError`
    *  - `'overwrite'`: replace any existing file at the path
-   *  - `{ update: <rev> }`: optimistic-concurrency update (fails if rev no longer matches)
+   *  - `{ update: <rev> }`: optimistic-concurrency update; a rev that no longer
+   *    matches fails with `VersionMismatchError`
+   *
+   * `add` and `update` send `strict_conflict: true`. Without it Dropbox
+   * reports no conflict when the file already holds identical content, and
+   * an `update` against a file deleted since `rev` recreates it.
+   *
+   * The body is always `application/octet-stream`: Dropbox's content-upload
+   * endpoints reject any other `Content-Type` except a browser CORS
+   * workaround.
    */
   async uploadFile(
     key: string,
     content: string,
     mode: 'add' | 'overwrite' | { update: string } = 'overwrite',
   ): Promise<ContentiaResult<DropboxEntry>> {
-    const token = await this.accessToken();
     const path = this.pathFor(key);
     let response: Response;
     try {
+      const token = await this.accessToken();
       response = await this.fetchImpl(`${this.contentUrl}/files/upload`, {
         method: 'POST',
         headers: {
@@ -241,7 +264,7 @@ export class DropboxDataSource {
             mode: typeof mode === 'string' ? mode : { '.tag': 'update', update: mode.update },
             autorename: false,
             mute: true,
-            strict_conflict: false,
+            strict_conflict: mode !== 'overwrite',
           }),
           ...(this.auth.headers ?? {}),
         },
@@ -250,8 +273,21 @@ export class DropboxDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Dropbox unreachable', { cause }));
     }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), key);
-    return Result.succeed((await response.json()) as DropboxEntry);
+    if (!response.ok) {
+      const body = await safeText(response);
+      if (response.status === 409 && /path\/conflict\//.test(body)) {
+        if (typeof mode === 'object') {
+          return Result.fail(
+            new VersionMismatchError(`Dropbox file ${key} is no longer at rev ${mode.update}`),
+          );
+        }
+        if (mode === 'add' && /path\/conflict\/file/.test(body)) {
+          return Result.fail(new EntryAlreadyExistsError(`Dropbox file ${key} already exists`));
+        }
+      }
+      return errorForResponse(response.status, body, key);
+    }
+    return readJson<DropboxEntry>(response, key);
   }
 
   /** List the direct children of a folder, paging through `cursor`. */

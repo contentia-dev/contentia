@@ -1,271 +1,25 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError, ServiceUnavailableError } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { meilisearchContractCase } from './testing/index.js';
+import {
+  createMockMeili,
+  MEILI_TEST_API_KEY,
+  MEILI_TEST_URL,
+  meilisearchContractCase,
+  type MockMeili,
+} from './testing/index.js';
 
 import { andFilter, eqFilter, MeiliDataSource, type MeiliDocument } from './meilisearch-datasource.js';
 import { MeiliStorageRepository } from './meilisearch-storage-repository.js';
 
-// ---------------------------------------------------------------------------
-// In-memory MeiliSearch mock.
-//
-// Six endpoints carry the test surface:
-//
-//   GET    /indexes/{uid}                                — index info
-//   POST   /indexes                                       — create index (→ task)
-//   PUT    /indexes/{uid}/documents                       — upsert docs (→ task)
-//   POST   /indexes/{uid}/documents/delete-batch          — bulk delete by IDs (→ task)
-//   POST   /indexes/{uid}/search                          — sync search
-//   GET    /indexes/{uid}/documents/{id}                  — sync get
-//   PUT    /indexes/{uid}/settings/filterable-attributes  — set filterable (→ task)
-//   GET    /tasks/{uid}                                   — task status
-//
-// **Tasks always succeed immediately in the mock** — the polling loop in
-// the data source completes on its first poll.
-// ---------------------------------------------------------------------------
-
-const API = 'https://meilisearch.test:7700';
-const API_KEY = 'meili_master_test';
-
-interface Index {
-  primaryKey: string;
-  filterableAttributes: string[];
-  documents: Map<string, MeiliDocument>;
-}
-
-let indexes: Map<string, Index>;
-let nextTaskUid: number;
-let completedTasks: Set<number>; // tasks whose status we'll return as `succeeded`
-let getTaskCount: number; // polls observed
-let lastBulkDeleteIds: string[] | null = null;
-let bulkDeleteCallCount: number = 0;
-let searchCallCount: number = 0;
-let upsertCallCount: number = 0;
-
-const expectedAuth = `Bearer ${API_KEY}`;
-
-// ---- Filter parser (matches what the repo emits) ------------------------
-
-type Predicate = (doc: MeiliDocument) => boolean;
-
-const parseFilter = (filter: string): Predicate => {
-  // The repo emits `field = "value" AND field = "value" AND ...` only.
-  const clauses = filter.split(/\s+AND\s+/);
-  const predicates: Predicate[] = [];
-  for (const clause of clauses) {
-    const m = clause.match(/^(\w+)\s*=\s*"((?:\\.|[^"\\])*)"$/);
-    if (!m) throw new Error(`mock: unrecognised filter clause: ${clause}`);
-    const [, field, raw] = m;
-    const value = raw!.replace(/\\(.)/g, '$1');
-    predicates.push(doc => String((doc as unknown as Record<string, unknown>)[field!] ?? '') === value);
-  }
-  return doc => predicates.every(p => p(doc));
-};
-
-// ---- Mock fetch ---------------------------------------------------------
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const url = typeof input === 'string' ? input : (input as URL).toString();
-  if (!url.startsWith(API)) return new Response('not found', { status: 404 });
-  const method = (init?.method ?? 'GET').toUpperCase();
-  const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
-  if (auth !== expectedAuth) return new Response(JSON.stringify({ code: 'invalid_api_key' }), { status: 401 });
-  const u = new URL(url);
-  const path = u.pathname;
-
-  // ---- GET /indexes/{uid} ------------------------------------------------
-  let m = path.match(/^\/indexes\/([^/]+)$/);
-  if (m && method === 'GET') {
-    const uid = decodeURIComponent(m[1]!);
-    if (!indexes.has(uid)) return new Response(JSON.stringify({ code: 'index_not_found' }), { status: 404 });
-    return new Response(JSON.stringify({ uid, primaryKey: indexes.get(uid)!.primaryKey }), { status: 200 });
-  }
-
-  // ---- POST /indexes ------------------------------------------------------
-  if (path === '/indexes' && method === 'POST') {
-    const body = JSON.parse(init?.body as string) as { uid: string, primaryKey: string };
-    if (indexes.has(body.uid)) {
-      // Real Meili returns a *task* that fails with `index_already_exists`.
-      const taskUid = nextTaskUid++;
-      // We won't add this to `completedTasks` since we set status='failed'.
-      // Actually for simplicity, simulate failure by short-circuiting: the
-      // repo doesn't currently exercise this path because ensureIndex
-      // GETs first, so this branch only matters for safety.
-      completedTasks.add(-taskUid); // negative = failure
-      return new Response(
-        JSON.stringify({
-          taskUid,
-          indexUid: body.uid,
-          status: 'enqueued',
-          type: 'indexCreation',
-          enqueuedAt: new Date().toISOString(),
-        }),
-        { status: 202 },
-      );
-    }
-    indexes.set(body.uid, {
-      primaryKey: body.primaryKey,
-      filterableAttributes: [],
-      documents: new Map(),
-    });
-    const taskUid = nextTaskUid++;
-    completedTasks.add(taskUid);
-    return new Response(
-      JSON.stringify({
-        taskUid,
-        indexUid: body.uid,
-        status: 'enqueued',
-        type: 'indexCreation',
-        enqueuedAt: new Date().toISOString(),
-      }),
-      { status: 202 },
-    );
-  }
-
-  // ---- PUT /indexes/{uid}/documents ---------------------------------------
-  m = path.match(/^\/indexes\/([^/]+)\/documents$/);
-  if (m && method === 'PUT') {
-    upsertCallCount += 1;
-    const uid = decodeURIComponent(m[1]!);
-    const index = indexes.get(uid);
-    if (!index) return new Response(JSON.stringify({ code: 'index_not_found' }), { status: 404 });
-    const docs = JSON.parse(init?.body as string) as MeiliDocument[];
-    for (const doc of docs) {
-      index.documents.set(doc.id, doc);
-    }
-    const taskUid = nextTaskUid++;
-    completedTasks.add(taskUid);
-    return new Response(
-      JSON.stringify({
-        taskUid,
-        indexUid: uid,
-        status: 'enqueued',
-        type: 'documentAdditionOrUpdate',
-        enqueuedAt: new Date().toISOString(),
-      }),
-      { status: 202 },
-    );
-  }
-
-  // ---- POST /indexes/{uid}/documents/delete-batch -------------------------
-  m = path.match(/^\/indexes\/([^/]+)\/documents\/delete-batch$/);
-  if (m && method === 'POST') {
-    bulkDeleteCallCount += 1;
-    const uid = decodeURIComponent(m[1]!);
-    const index = indexes.get(uid);
-    if (!index) return new Response(JSON.stringify({ code: 'index_not_found' }), { status: 404 });
-    const ids = JSON.parse(init?.body as string) as string[];
-    lastBulkDeleteIds = ids;
-    for (const id of ids) index.documents.delete(id);
-    const taskUid = nextTaskUid++;
-    completedTasks.add(taskUid);
-    return new Response(
-      JSON.stringify({
-        taskUid,
-        indexUid: uid,
-        status: 'enqueued',
-        type: 'documentDeletion',
-        enqueuedAt: new Date().toISOString(),
-      }),
-      { status: 202 },
-    );
-  }
-
-  // ---- POST /indexes/{uid}/search -----------------------------------------
-  m = path.match(/^\/indexes\/([^/]+)\/search$/);
-  if (m && method === 'POST') {
-    searchCallCount += 1;
-    const uid = decodeURIComponent(m[1]!);
-    const index = indexes.get(uid);
-    if (!index) return new Response(JSON.stringify({ code: 'index_not_found' }), { status: 404 });
-    const body = JSON.parse(init?.body as string) as { filter?: string, limit?: number };
-    let docs = [...index.documents.values()];
-    if (body.filter) {
-      const pred = parseFilter(body.filter);
-      docs = docs.filter(pred);
-    }
-    const limit = body.limit ?? 20;
-    return new Response(
-      JSON.stringify({
-        hits: docs.slice(0, limit),
-        estimatedTotalHits: docs.length,
-      }),
-      { status: 200 },
-    );
-  }
-
-  // ---- GET /indexes/{uid}/documents/{id} ----------------------------------
-  m = path.match(/^\/indexes\/([^/]+)\/documents\/([^/]+)$/);
-  if (m && method === 'GET') {
-    const uid = decodeURIComponent(m[1]!);
-    const id = decodeURIComponent(m[2]!);
-    const index = indexes.get(uid);
-    if (!index) return new Response(JSON.stringify({ code: 'index_not_found' }), { status: 404 });
-    const doc = index.documents.get(id);
-    if (!doc) return new Response(JSON.stringify({ code: 'document_not_found' }), { status: 404 });
-    return new Response(JSON.stringify(doc), { status: 200 });
-  }
-
-  // ---- PUT /indexes/{uid}/settings/filterable-attributes ------------------
-  m = path.match(/^\/indexes\/([^/]+)\/settings\/filterable-attributes$/);
-  if (m && method === 'PUT') {
-    const uid = decodeURIComponent(m[1]!);
-    const index = indexes.get(uid);
-    if (!index) return new Response(JSON.stringify({ code: 'index_not_found' }), { status: 404 });
-    const attrs = JSON.parse(init?.body as string) as string[];
-    index.filterableAttributes = attrs;
-    const taskUid = nextTaskUid++;
-    completedTasks.add(taskUid);
-    return new Response(
-      JSON.stringify({
-        taskUid,
-        indexUid: uid,
-        status: 'enqueued',
-        type: 'settingsUpdate',
-        enqueuedAt: new Date().toISOString(),
-      }),
-      { status: 202 },
-    );
-  }
-
-  // ---- GET /tasks/{uid} --------------------------------------------------
-  m = path.match(/^\/tasks\/(\d+)$/);
-  if (m && method === 'GET') {
-    getTaskCount += 1;
-    const taskUid = Number(m[1]);
-    if (completedTasks.has(taskUid)) {
-      return new Response(
-        JSON.stringify({
-          uid: taskUid,
-          status: 'succeeded',
-          type: 'unknown',
-          enqueuedAt: new Date().toISOString(),
-        }),
-        { status: 200 },
-      );
-    }
-    if (completedTasks.has(-taskUid)) {
-      return new Response(
-        JSON.stringify({
-          uid: taskUid,
-          status: 'failed',
-          type: 'unknown',
-          enqueuedAt: new Date().toISOString(),
-          error: { code: 'index_already_exists', message: 'index already exists' },
-        }),
-        { status: 200 },
-      );
-    }
-    return new Response('not found', { status: 404 });
-  }
-
-  return new Response('not found', { status: 404 });
-};
+runStorageRepositoryContract(meilisearchContractCase);
 
 // ---------------------------------------------------------------------------
-// Serializer registry
+// Fixtures
 // ---------------------------------------------------------------------------
+
+const INDEX = 'contentia_storage';
 
 const serializerRegistry = {
   md: {
@@ -282,13 +36,23 @@ const serializerRegistry = {
 
 const PAGE = { offset: 0, limit: 100 };
 
-const makeRepo = (fetchImpl: typeof fetch = mockFetch): MeiliStorageRepository => {
+let mock: MockMeili;
+
+beforeEach(() => {
+  mock = createMockMeili();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const makeRepo = (fetchImpl: typeof fetch = mock.fetch): MeiliStorageRepository => {
   const ds = new MeiliDataSource({
-    url: API,
-    auth: { apiKey: API_KEY },
+    url: MEILI_TEST_URL,
+    auth: { apiKey: MEILI_TEST_API_KEY },
     fetch: fetchImpl,
     taskTimeoutMs: 2000,
-    taskPollIntervalMs: 1,
+    taskPollIntervalMs: 0,
   });
   return new MeiliStorageRepository({
     dataSource: ds,
@@ -297,21 +61,19 @@ const makeRepo = (fetchImpl: typeof fetch = mockFetch): MeiliStorageRepository =
   });
 };
 
-beforeEach(() => {
-  indexes = new Map();
-  nextTaskUid = 0;
-  completedTasks = new Set();
-  getTaskCount = 0;
-  lastBulkDeleteIds = null;
-  bulkDeleteCallCount = 0;
-  searchCallCount = 0;
-  upsertCallCount = 0;
-});
+const documents = (): MeiliDocument[] => [...(mock.indexes.get(INDEX)?.documents.values() ?? [])];
+const docAt = (path: string) => documents().find(d => d.path === path);
 
-afterEach(() => {
-  indexes.clear();
-  completedTasks.clear();
-});
+/** Requests whose path ends with `suffix` are answered by `respond`; the rest reach the mock. */
+const intercept = (suffix: RegExp, respond: () => Response): typeof fetch => async (input, init) => {
+  const url = typeof input === 'string' ? input : (input as URL).toString();
+  if (suffix.test(new URL(url).pathname)) return respond();
+  return mock.fetch(input, init);
+};
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 describe('MeiliSearch filter DSL', () => {
   it('builds SQL-like equality + AND clauses', () => {
@@ -331,16 +93,16 @@ describe('MeiliStorageRepository', () => {
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
 
-    // Verify the stored document.
-    const stored = indexes.get('contentia_storage')?.documents.get('file:notes/hello.md');
-    expect(stored).toMatchObject({
-      id: 'file:notes/hello.md',
+    expect(docAt('notes/hello.md')).toMatchObject({
       type: 'file',
       parent: 'notes',
       name: 'hello',
       extension: 'md',
       content: 'hi',
+      revision: created.metadata?.revisionId,
     });
+    // Meilisearch ids may only hold A-Z a-z 0-9 - _.
+    for (const doc of documents()) expect(doc.id).toMatch(/^[A-Za-z0-9_-]+$/);
 
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
     expect(fetched.content).toEqual({ body: 'hi' });
@@ -348,59 +110,32 @@ describe('MeiliStorageRepository', () => {
 
   it('every mutation is async-with-task-polling (GET /tasks/{uid} after each write)', async () => {
     const repo = makeRepo();
-    getTaskCount = 0;
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    // The createObject path involves: ensureIndex (creates index → 1 task) +
-    // updateFilterableAttributes (→ 1 task) + upsertDocuments (→ 1 task).
-    // Plus reads from getObject in the read-back. So multiple GET /tasks
-    // calls fired — at minimum the 3 mutation tasks were polled.
-    expect(getTaskCount).toBeGreaterThanOrEqual(3);
+    // ensureIndex (index creation + filterable attributes) and the document
+    // upsert are three tasks, each polled until processed.
+    expect(mock.calls.getTask).toBeGreaterThanOrEqual(3);
+    expect(mock.pendingTasks()).toBe(0);
   });
 
-  it('search via POST body — filter, q, limit live in JSON body, not URL', async () => {
+  it('listings use documents/fetch with a SQL-like filter in the JSON body', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    let lastSearchBody: { filter?: string, limit?: number } | null = null;
+    let lastFetchBody: { filter?: string, limit?: number, offset?: number } | null = null;
     const sniff: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : (input as URL).toString();
-      if (url.endsWith('/search') && (init?.method ?? 'GET') === 'POST') {
-        lastSearchBody = JSON.parse(init?.body as string);
-      }
-      return mockFetch(input, init);
+      if (url.endsWith('/documents/fetch')) lastFetchBody = JSON.parse(init?.body as string);
+      return mock.fetch(input, init);
     };
-    const sniffRepo = makeRepo(sniff);
-    await ContentiaTask.runPromise(sniffRepo.getObject('notes/x'));
-    expect(lastSearchBody).toBeTruthy();
-    // Filter lives in the body, not as a URL parameter.
-    expect(lastSearchBody!.filter).toMatch(/type = "file" AND parent = "notes" AND name = "x"/);
-    expect(lastSearchBody!.limit).toBe(1);
+    await ContentiaStream.runPromiseCollect(makeRepo(sniff).listAtomSummaries('notes', { depth: 1, pagination: PAGE }));
+    expect(lastFetchBody).toEqual({ filter: 'parent = "notes"', offset: 0, limit: 1000 });
+    expect(mock.calls.search).toBe(0);
   });
 
-  it('filter syntax is SQL-like (parent = "notes" AND type = "file"), NOT Lucene', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    let lastSearchBody: { filter?: string } | null = null;
-    const sniff: typeof fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : (input as URL).toString();
-      if (url.endsWith('/search')) {
-        lastSearchBody = JSON.parse(init?.body as string);
-      }
-      return mockFetch(input, init);
-    };
-    const sniffRepo = makeRepo(sniff);
-    await ContentiaTask.runPromise(sniffRepo.getObject('notes/x'));
-    // SQL-like — `field = "value"`, NOT `field:"value"`.
-    expect(lastSearchBody!.filter).toMatch(/= "/);
-    expect(lastSearchBody!.filter).not.toMatch(/:[^=]/); // no `field:value` Lucene shape
-  });
-
-  it('createObject rejects duplicates via the resolveFile probe', async () => {
+  it('createObject rejects duplicates via the lookup probe', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
@@ -420,8 +155,19 @@ describe('MeiliStorageRepository', () => {
     await ContentiaTask.runPromise(
       repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
     );
-    const stored = indexes.get('contentia_storage')!.documents.get('file:notes/x.md');
-    expect(stored?.content).toBe('b');
+    expect(docAt('notes/x.md')?.content).toBe('b');
+  });
+
+  it('revisionId changes even when the update lands in the same millisecond', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-27T10:00:00.000Z'));
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(updated.metadata?.revisionId).toBeDefined();
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
   });
 
   it('removeAtoms ships as ONE bulk-delete POST with the ID array', async () => {
@@ -431,22 +177,18 @@ describe('MeiliStorageRepository', () => {
         repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
       );
     }
-    bulkDeleteCallCount = 0;
+    const ids = ['a', 'b', 'c'].map(k => docAt(`notes/${k}.md`)!.id);
+    mock.calls.bulkDelete = 0;
     const removed = await ContentiaStream.runPromiseCollect(
       repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
     );
     expect(removed.done).toEqual({ removed: 3, skipped: 0 });
     expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
     // *The* distinctive behaviour: exactly ONE bulk-delete call, regardless of N.
-    expect(bulkDeleteCallCount).toBe(1);
-    // And the ID array was sent in the body.
-    expect(lastBulkDeleteIds).toEqual([
-      'file:notes/a.md',
-      'file:notes/b.md',
-      'file:notes/c.md',
-    ]);
-    // Files gone.
-    expect(indexes.get('contentia_storage')!.documents.size).toBe(0);
+    expect(mock.calls.bulkDelete).toBe(1);
+    expect(mock.lastBulkDeleteIds()).toEqual(ids);
+    // Files gone; the `notes` folder document stays.
+    expect(documents().map(d => d.path)).toEqual(['notes']);
   });
 
   it('removeAtoms task is awaited (bulk delete is async-by-default)', async () => {
@@ -454,10 +196,11 @@ describe('MeiliStorageRepository', () => {
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    getTaskCount = 0;
+    mock.calls.getTask = 0;
     await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/x']));
-    // After bulk-delete, the data source polled GET /tasks/{uid}.
-    expect(getTaskCount).toBeGreaterThanOrEqual(1);
+    expect(mock.calls.getTask).toBeGreaterThanOrEqual(1);
+    expect(mock.pendingTasks()).toBe(0);
+    expect(docAt('notes/x.md')).toBeUndefined();
   });
 
   it('removeAtoms reports missing keys as skipped', async () => {
@@ -472,7 +215,20 @@ describe('MeiliStorageRepository', () => {
     expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
   });
 
-  it('listAtomSummaries searches by `parent = "X"` filter', async () => {
+  it('removeAtoms deletes an empty folder and refuses a non-empty one', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'full/doc', content: { body: 'x' } }));
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty', 'full']));
+    expect(removed.data).toEqual(['empty']);
+    expect(removed.done).toEqual({ removed: 1, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(docAt('empty')).toBeUndefined();
+    expect(docAt('full')).toBeDefined();
+  });
+
+  it('listAtomSummaries lists files and folders of one parent', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/b', content: { body: 'b' } }));
@@ -492,22 +248,63 @@ describe('MeiliStorageRepository', () => {
     });
   });
 
+  it('lists every child of a folder past the 1000-hit search cap', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'big' }));
+    const index = mock.indexes.get(INDEX)!;
+    for (let i = 0; i < 1500; i++) {
+      index.documents.set(`seed_${i}`, {
+        id: `seed_${i}`,
+        type: 'file',
+        parent: 'big',
+        name: `item-${i}`,
+        path: `big/item-${i}.md`,
+        extension: 'md',
+        content: '',
+      });
+    }
+    const collected = await ContentiaStream.runPromiseCollect(
+      repo.listAtomSummaries('big', { depth: 1, pagination: { offset: 0, limit: 5000 } }),
+    );
+    expect(collected.data).toHaveLength(1500);
+    expect(collected.done.total).toBe(1500);
+  });
+
+  it('lists entries at the root', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'top', content: { body: 'x' } }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    const collected = await ContentiaStream.runPromiseCollect(
+      repo.listAtomSummaries('', { depth: 1, pagination: PAGE }),
+    );
+    expect(collected.data.map(s => s.key).sort()).toEqual(['notes', 'top']);
+  });
+
+  it('does not list a sibling whose folder name differs only in case (filters ignore case)', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'Notes/b', content: { body: 'b' } }));
+    const collected = await ContentiaStream.runPromiseCollect(
+      repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
+    );
+    expect(collected.data.map(s => s.key)).toEqual(['notes/a']);
+  });
+
   it('createFolder upserts a folder document; getFolder finds it', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    const stored = indexes.get('contentia_storage')!.documents.get('folder:empty');
-    expect(stored).toMatchObject({ id: 'folder:empty', type: 'folder', name: 'empty' });
+    expect(docAt('empty')).toMatchObject({ type: 'folder', name: 'empty', parent: '/' });
 
     const folder = await ContentiaTask.runPromise(repo.getFolder('empty'));
     expect(folder.type).toBe('folder');
   });
 
-  it('createFolder is idempotent (PUT upserts; no duplicate)', async () => {
+  it('createFolder is idempotent (an existing folder is not rewritten)', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'twice' }));
-    upsertCallCount = 0;
+    mock.calls.upsert = 0;
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'twice' }));
-    expect([...indexes.get('contentia_storage')!.documents.keys()].filter(k => k === 'folder:twice')).toHaveLength(1);
+    expect(documents().filter(d => d.path === 'twice')).toHaveLength(1);
   });
 
   it('getFolder fails for a missing path', async () => {
@@ -515,8 +312,17 @@ describe('MeiliStorageRepository', () => {
     await expect(ContentiaTask.runPromise(repo.getFolder('nowhere'))).rejects.toThrow(/not found|empty/i);
   });
 
+  it('two repositories racing to create the index both succeed', async () => {
+    const [a, b] = [makeRepo(), makeRepo()];
+    await Promise.all([
+      ContentiaTask.runPromise(a.createObject({ type: 'object', key: 'a', content: { body: 'a' } })),
+      ContentiaTask.runPromise(b.createObject({ type: 'object', key: 'b', content: { body: 'b' } })),
+    ]);
+    expect(documents().map(d => d.path).sort()).toEqual(['a.md', 'b.md']);
+  });
+
   it('index uid is validated against an injection-safe regex', async () => {
-    const ds = new MeiliDataSource({ url: API, auth: { apiKey: API_KEY }, fetch: mockFetch });
+    const ds = new MeiliDataSource({ url: MEILI_TEST_URL, auth: { apiKey: MEILI_TEST_API_KEY }, fetch: mock.fetch });
     expect(() =>
       new MeiliStorageRepository({
         dataSource: ds,
@@ -528,8 +334,31 @@ describe('MeiliStorageRepository', () => {
   });
 });
 
-// Reference unused symbols.
-void searchCallCount;
-void upsertCallCount;
+describe('MeiliStorageRepository lookup failures', () => {
+  const unavailable = intercept(/\/documents\//, () => new Response('{"message":"busy"}', { status: 503 }));
 
-runStorageRepositoryContract(meilisearchContractCase);
+  it('getObject surfaces a failed lookup as the mapped error, not NotFoundError', async () => {
+    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    const error = await ContentiaTask.runPromise(makeRepo(unavailable).getObject('notes/a')).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('getAtom surfaces a failed lookup as the mapped error, not NotFoundError', async () => {
+    const error = await ContentiaTask.runPromise(makeRepo(unavailable).getAtom('notes/a')).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('createObject does not write when the existence probe fails', async () => {
+    const error = await ContentiaTask.runPromise(
+      makeRepo(unavailable).createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
+    ).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+    expect(mock.calls.upsert).toBe(0);
+  });
+
+  it('removeAtoms reports a failed lookup as that error, not as a missing key', async () => {
+    const removed = await ContentiaStream.runPromiseCollect(makeRepo(unavailable).removeAtoms(['notes/a']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+  });
+});

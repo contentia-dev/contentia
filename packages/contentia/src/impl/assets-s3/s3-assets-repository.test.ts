@@ -1,8 +1,16 @@
 import { runAssetsRepositoryContract } from 'contentia/assets/testing';
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import {
+  ConflictError,
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  NotFoundError,
+  ServiceUnavailableError,
+} from 'contentia/core';
 import { describe, expect, it } from 'vitest';
 
-import { S3AssetsRepository } from './s3-assets-repository.js';
+import type { S3AssetHeadObjectOutput } from './s3-assets-client.js';
+import { defaultS3AssetUrl, S3AssetsRepository } from './s3-assets-repository.js';
 import { bytesOf, InMemoryS3AssetsClient, inMemoryS3AssetsCommands, s3AssetsContractCase } from './testing.js';
 
 runAssetsRepositoryContract(s3AssetsContractCase);
@@ -30,6 +38,45 @@ const setup = (keyPrefix?: string) => {
 };
 
 const tinyPng = (): Uint8Array => new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+
+/** The in-memory client, with HEAD failing for chosen keys and a hook that runs before each copy. */
+class InterceptingS3Client extends InMemoryS3AssetsClient {
+  readonly failingHeads = new Set<string>();
+  beforeCopy: (() => Promise<void>) | null = null;
+
+  override async send(command: object): Promise<unknown> {
+    if (command instanceof inMemoryS3AssetsCommands.HeadObjectCommand && this.failingHeads.has(command.input.Key)) {
+      this.sent.push(command);
+      throw Object.assign(new Error('Service Unavailable'), { $metadata: { httpStatusCode: 503 } });
+    }
+    if (command instanceof inMemoryS3AssetsCommands.CopyObjectCommand && this.beforeCopy) await this.beforeCopy();
+    return super.send(command);
+  }
+}
+
+const intercepting = (options: { allowedMimeTypes?: string[] } = {}) => {
+  const client = new InterceptingS3Client();
+  const repo = new S3AssetsRepository({
+    client,
+    bucket: BUCKET,
+    commands: inMemoryS3AssetsCommands,
+    allowedMimeTypes: options.allowedMimeTypes,
+  });
+  return { client, repo, objects: client.bucket(BUCKET) };
+};
+
+const headOf = async (client: InMemoryS3AssetsClient, key: string) =>
+  (await client.send(
+    new inMemoryS3AssetsCommands.HeadObjectCommand({ Bucket: BUCKET, Key: key }),
+  )) as S3AssetHeadObjectOutput;
+
+const copiesSent = (client: InMemoryS3AssetsClient) =>
+  client.sent.filter((c): c is InstanceType<typeof inMemoryS3AssetsCommands.CopyObjectCommand> =>
+    c instanceof inMemoryS3AssetsCommands.CopyObjectCommand
+  );
+
+const deletesSent = (client: InMemoryS3AssetsClient) =>
+  client.sent.filter(c => c instanceof inMemoryS3AssetsCommands.DeleteObjectCommand).length;
 
 describe('S3AssetsRepository CRUD', () => {
   it('creates, reads, and deletes an asset', async () => {
@@ -110,6 +157,189 @@ describe('S3AssetsRepository CRUD', () => {
     expect([...collected.data].sort()).toEqual(['a', 'b']);
     expect(collected.done).toEqual({ removed: 2, skipped: 0 });
   });
+
+  it('deleteAssets skips a missing key with NotFoundError instead of counting it as removed', async () => {
+    const { client, repo } = setup();
+    await ContentiaTask.runPromise(repo.createAsset({ key: 'a', content: tinyPng(), mimeType: 'image/png' }));
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.deleteAssets(['a', 'ghost']));
+    expect(collected.data).toEqual(['a']);
+    expect(collected.done).toEqual({ removed: 1, skipped: 1 });
+    expect(collected.recoverableErrors).toHaveLength(1);
+    expect(collected.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+    expect(deletesSent(client)).toBe(1);
+  });
+
+  it('deleteAssets skips a key whose existence check fails, with that error, and deletes nothing', async () => {
+    const { client, repo, objects } = intercepting();
+    await ContentiaTask.runPromise(repo.createAsset({ key: 'a', content: tinyPng(), mimeType: 'image/png' }));
+    client.failingHeads.add('a');
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.deleteAssets(['a']));
+    expect(collected.done).toEqual({ removed: 0, skipped: 1 });
+    expect(collected.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+    expect(objects.has('a')).toBe(true);
+    expect(deletesSent(client)).toBe(0);
+  });
+
+  it('getResource propagates a failed HEAD instead of looking for a folder', async () => {
+    const { client, repo } = intercepting();
+    await ContentiaTask.runPromise(repo.createAsset({ key: 'photo', content: tinyPng(), mimeType: 'image/png' }));
+    client.failingHeads.add('photo');
+
+    await expect(ContentiaTask.runPromise(repo.getResource('photo'))).rejects.toBeInstanceOf(ServiceUnavailableError);
+  });
+});
+
+describe('S3AssetsRepository updateAsset', () => {
+  it('rewrites mimeType, cacheControl and customMetadata with a conditional self-copy', async () => {
+    const { client, repo, objects } = setup();
+    const created = await ContentiaTask.runPromise(
+      repo.createAsset({
+        key: 'photos/hero',
+        content: tinyPng(),
+        mimeType: 'image/png',
+        filename: 'hero.png',
+        customMetadata: { width: '1200', height: '630' },
+        cacheControl: 'public, max-age=60',
+      }),
+    );
+
+    const updated = await ContentiaTask.runPromise(
+      repo.updateAsset({
+        key: 'photos/hero',
+        mimeType: 'image/webp',
+        cacheControl: 'no-cache',
+        customMetadata: { alt: 'Hero' },
+      }),
+    );
+
+    const [copy] = copiesSent(client);
+    expect(copy.input).toMatchObject({
+      Bucket: BUCKET,
+      Key: 'photos/hero',
+      CopySource: `${BUCKET}/photos/hero`,
+      CopySourceIfMatch: (created.content as { etag: string }).etag,
+      MetadataDirective: 'REPLACE',
+    });
+    // customMetadata replaces the old set; the stored filename survives.
+    expect(objects.get('photos/hero')?.metadata).toEqual({ alt: 'Hero', filename: 'hero.png' });
+    expect(objects.get('photos/hero')?.contentType).toBe('image/webp');
+    expect(bytesOf(objects.get('photos/hero')!)).toEqual(tinyPng());
+    expect((await headOf(client, 'photos/hero')).CacheControl).toBe('no-cache');
+    expect(updated.content).toMatchObject({
+      mimeType: 'image/webp',
+      filename: 'hero.png',
+      customMetadata: { alt: 'Hero', filename: 'hero.png' },
+    });
+
+    const fetched = await ContentiaTask.runPromise(repo.getAsset('photos/hero'));
+    expect(fetched.content).toMatchObject({ mimeType: 'image/webp', customMetadata: { alt: 'Hero' } });
+  });
+
+  it('keeps every header it is not asked to change', async () => {
+    const { client, repo } = setup();
+    const expires = new Date('2030-01-01T00:00:00Z');
+    await client.send(
+      new inMemoryS3AssetsCommands.PutObjectCommand({
+        Bucket: BUCKET,
+        Key: 'report.pdf',
+        Body: tinyPng(),
+        ContentType: 'application/pdf',
+        CacheControl: 'public, max-age=600',
+        ContentDisposition: 'attachment; filename="report.pdf"',
+        ContentEncoding: 'identity',
+        ContentLanguage: 'nl',
+        Expires: expires,
+        Metadata: { owner: 'finance' },
+        StorageClass: 'STANDARD_IA',
+        ServerSideEncryption: 'aws:kms',
+        SSEKMSKeyId: 'arn:aws:kms:eu-west-1:111122223333:key/example',
+        BucketKeyEnabled: true,
+        WebsiteRedirectLocation: '/reports/latest',
+      }),
+    );
+
+    await ContentiaTask.runPromise(repo.updateAsset({ key: 'report.pdf', customMetadata: { owner: 'legal' } }));
+
+    expect(await headOf(client, 'report.pdf')).toMatchObject({
+      ContentType: 'application/pdf',
+      CacheControl: 'public, max-age=600',
+      ContentDisposition: 'attachment; filename="report.pdf"',
+      ContentEncoding: 'identity',
+      ContentLanguage: 'nl',
+      Expires: expires,
+      Metadata: { owner: 'legal' },
+      StorageClass: 'STANDARD_IA',
+      ServerSideEncryption: 'aws:kms',
+      SSEKMSKeyId: 'arn:aws:kms:eu-west-1:111122223333:key/example',
+      BucketKeyEnabled: true,
+      WebsiteRedirectLocation: '/reports/latest',
+    });
+  });
+
+  it('URL-encodes the copy source of a key with spaces and non-ASCII characters', async () => {
+    const { client, repo, objects } = setup();
+    const key = 'photos/summer 2026/café #1.png';
+    await ContentiaTask.runPromise(repo.createAsset({ key, content: tinyPng(), mimeType: 'image/png' }));
+
+    await ContentiaTask.runPromise(repo.updateAsset({ key, cacheControl: 'no-store' }));
+
+    expect(copiesSent(client)[0].input.CopySource).toBe(`${BUCKET}/photos/summer%202026/caf%C3%A9%20%231.png`);
+    expect(objects.get(key)?.contentType).toBe('image/png');
+    expect((await headOf(client, key)).CacheControl).toBe('no-store');
+  });
+
+  it('fails with ConflictError, and keeps the other write, when the object changes before the copy', async () => {
+    const { client, repo, objects } = intercepting();
+    await ContentiaTask.runPromise(repo.createAsset({ key: 'photo', content: tinyPng(), mimeType: 'image/png' }));
+    client.beforeCopy = async () => {
+      client.beforeCopy = null;
+      await client.send(
+        new inMemoryS3AssetsCommands.PutObjectCommand({
+          Bucket: BUCKET,
+          Key: 'photo',
+          Body: 'newer',
+          ContentType: 'text/plain',
+          Metadata: { by: 'someone-else' },
+        }),
+      );
+    };
+
+    await expect(
+      ContentiaTask.runPromise(repo.updateAsset({ key: 'photo', customMetadata: { by: 'me' } })),
+    ).rejects.toBeInstanceOf(ConflictError);
+    expect(objects.get('photo')?.metadata).toEqual({ by: 'someone-else' });
+    expect(objects.get('photo')?.body).toBe('newer');
+  });
+
+  it('fails with NotFoundError for a missing key and copies nothing', async () => {
+    const { client, repo } = setup();
+    await expect(
+      ContentiaTask.runPromise(repo.updateAsset({ key: 'ghost', mimeType: 'image/png' })),
+    ).rejects.toBeInstanceOf(NotFoundError);
+    expect(copiesSent(client)).toHaveLength(0);
+  });
+
+  it('rejects a MIME type outside the allow-list before writing', async () => {
+    const { client, repo, objects } = intercepting({ allowedMimeTypes: ['image/png'] });
+    await ContentiaTask.runPromise(repo.createAsset({ key: 'photo', content: tinyPng(), mimeType: 'image/png' }));
+
+    await expect(
+      ContentiaTask.runPromise(repo.updateAsset({ key: 'photo', mimeType: 'application/x-msdownload' })),
+    ).rejects.toBeInstanceOf(ForbiddenError);
+    expect(copiesSent(client)).toHaveLength(0);
+    expect(objects.get('photo')?.contentType).toBe('image/png');
+  });
+
+  it('returns the asset unchanged, without a copy, when nothing is asked to change', async () => {
+    const { client, repo } = setup();
+    await ContentiaTask.runPromise(repo.createAsset({ key: 'photo', content: tinyPng(), mimeType: 'image/png' }));
+
+    const updated = await ContentiaTask.runPromise(repo.updateAsset({ key: 'photo' }));
+    expect(updated.content).toMatchObject({ mimeType: 'image/png' });
+    expect(copiesSent(client)).toHaveLength(0);
+  });
 });
 
 describe('S3AssetsRepository URLs and variations', () => {
@@ -120,6 +350,11 @@ describe('S3AssetsRepository URLs and variations', () => {
     );
     const collected = await ContentiaStream.runPromiseCollect(repo.getUrls([asset]));
     expect(collected.data[0].url).toBe(`https://${BUCKET}.s3.amazonaws.com/photos/hero`);
+  });
+
+  it('percent-encodes each key segment in the default URL', () => {
+    expect(defaultS3AssetUrl({ key: 'assets/summer 2026/café #1?.png', bucket: BUCKET, keyPrefix: 'assets' }))
+      .toBe(`https://${BUCKET}.s3.amazonaws.com/assets/summer%202026/caf%C3%A9%20%231%3F.png`);
   });
 
   it('applies each variation spec to the asset key, in zero round-trips', async () => {

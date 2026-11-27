@@ -64,23 +64,32 @@ A board has two levels (lists and cards), so the folder path is stored in the li
 
 Root-level objects live in a list named `__root__`, which is never listed as a folder.
 
+A folder also exists when a list's name starts with its path and a slash: a list `"a/b/c"` makes
+`a`, `a/b` and `a/b/c` folders, with no lists for `a` or `a/b`.
+
 ## Behaviour notes
 
 - **Lookups.** Every key lookup fetches the board's open lists, then the cards of the matching list,
   so a read is at least two requests. Archived lists and cards are invisible.
+- **Card pages.** Trello returns at most 1000 cards per request. A list with more is read in pages,
+  each asking for the cards created before the oldest one seen, until a page comes back short.
 - **Folders.** A list with no cards is an empty folder, so no `.keep` marker is needed. Listing a
   folder with no matching list completes empty, with no warning.
 - **Extensions.** Card names are `<name>.<ext>`. `createObject` fails with `EntryAlreadyExistsError`
   if the key exists under any registered extension.
 - **Ordering.** New lists and cards are created with `pos: 'bottom'`. Listings are sorted by key,
   not by Trello's `pos`.
-- **`revisionId`** is the card's `dateLastActivity`, which Trello updates on every card change. It
-  also fills `createdAt` and `updatedAt`. Updates don't send it back, so there is no optimistic
-  concurrency.
+- **`revisionId`** is a SHA-256 digest of the card's `dateLastActivity` and `desc`, so it changes
+  with the content even when two changes land in the same millisecond. `dateLastActivity` also fills
+  `createdAt` and `updatedAt`.
+- **Concurrency.** `updateObject` with `metadata.revisionId` fails with `VersionMismatchError` when
+  the card's current revision differs. Trello takes no precondition on a card update, so the check
+  and the write are two requests, and a change that lands between them is not detected.
 - **Deletes.** Trello has no bulk delete, so `removeAtoms` resolves and deletes each key in
   parallel. Cards are deleted with `DELETE /1/cards/:id`; lists can only be archived
-  (`closed=true`). A folder whose list still has cards is refused with a recoverable
-  `ForbiddenError`; a missing key is reported as skipped with a recoverable `NotFoundError`.
+  (`closed=true`). A folder whose list still has cards, or that still has a sub-folder list, is
+  refused with a recoverable `ForbiddenError`. A missing key is reported as skipped with a
+  recoverable `NotFoundError`, and a key whose lookup fails is skipped with that failure.
 - **Size.** Content lives in the card's `desc`, which Trello caps at 16,384 characters. Attachments
   are not used.
 - **Rate limits.** Trello allows 300 requests per 10 seconds per API key and 100 per 10 seconds per
@@ -100,6 +109,7 @@ Root-level objects live in a list named `__root__`, which is never listed as a f
 | 429             | `TooManyRequestsError`    |
 | 5xx             | `ServiceUnavailableError` |
 | other non-2xx   | `InternalError`           |
+| non-JSON body   | `InternalError`           |
 
-Key lookups (`getObject`, `updateObject`, `removeAtoms`) treat a failed list or card request as "not
-found", so those operations report `NotFoundError` rather than the error above.
+Only a missing list or card is `NotFoundError`. Any other failed request during a key lookup fails
+the operation with the error above, and `createObject` does not write.

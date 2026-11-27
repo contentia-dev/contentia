@@ -1,268 +1,16 @@
 import { createHash } from 'node:crypto';
 
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError, ServiceUnavailableError } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
-import { backblazeContractCase } from './testing/index.js';
+import { B2_FAKE, type B2Fake, backblazeContractCase, createB2Fake, fakeB2DataSource } from './testing/index.js';
 
-import { B2DataSource, type B2FileVersion, computeSha1Hex } from './b2-datasource.js';
+import { computeSha1Hex, encodeB2FileName } from './b2-datasource.js';
 import { B2StorageRepository } from './b2-storage-repository.js';
 
-// ---------------------------------------------------------------------------
-// In-memory Backblaze B2 native API mock.
-//
-// Six endpoints carry the test surface:
-//
-//   POST <authorize>/b2api/v3/b2_authorize_account   (Basic auth)
-//   POST <api>/b2api/v3/b2_get_upload_url            (account token)
-//   POST <upload-url>                                 (upload token + SHA-1 hdr)
-//   POST <api>/b2api/v3/b2_list_file_names            (account token)
-//   POST <api>/b2api/v3/b2_delete_file_version        (account token)
-//   GET  <download>/file/<bucket>/<filename>          (account token)
-//
-// The mock enforces the SHA-1 verification — uploads with a bad
-// `X-Bz-Content-Sha1` header are rejected.
-// ---------------------------------------------------------------------------
-
-const AUTHORIZE = 'https://api.backblazeb2.test';
-const API_URL = 'https://api005.backblazeb2.test';
-const DOWNLOAD_URL = 'https://f005.backblazeb2.test';
-const UPLOAD_URL_PREFIX = 'https://pod-005.backblazeb2.test/upload';
-const KEY_ID = 'b2_key_test';
-const APP_KEY = 'b2_app_test';
-const ACCOUNT_TOKEN = 'b2_account_token_xyz';
-const BUCKET_ID = 'bkt-contentia';
-const BUCKET_NAME = 'contentia-bucket';
-
-interface StoredFile {
-  fileId: string;
-  fileName: string;
-  contentLength: number;
-  contentSha1: string;
-  contentType: string;
-  uploadTimestamp: number;
-  content: string;
-}
-
-let files: Map<string, StoredFile>; // by fileId
-let filesByName: Map<string, StoredFile[]>; // by fileName → versions (newest first)
-let fileIdCounter: number;
-let activeUploadTokens: Set<string>;
-let getUploadUrlCount = 0;
-let uploadCount = 0;
-let authorizeCount: number;
-let lastUploadHeaders: Record<string, string> | null = null;
-let lastUploadFailedSha1: boolean = false;
-
-// SHA-1 in Node — what undici can use, and what we compare upload bodies against.
+// SHA-1 in Node — what upload bodies are compared against.
 const sha1 = (s: string): string => createHash('sha1').update(s, 'utf8').digest('hex');
-
-const nextFileId = (): string => `f${(++fileIdCounter).toString(36).padStart(10, '0')}`;
-const nextUploadToken = (): string => `b2_upload_${Math.random().toString(36).slice(2, 10)}`;
-
-const storeFile = (fileName: string, content: string, contentType: string, contentSha1: string): StoredFile => {
-  const fileId = nextFileId();
-  const stored: StoredFile = {
-    fileId,
-    fileName,
-    contentLength: new TextEncoder().encode(content).byteLength,
-    contentSha1,
-    contentType,
-    uploadTimestamp: Date.now(),
-    content,
-  };
-  files.set(fileId, stored);
-  const versions = filesByName.get(fileName) ?? [];
-  versions.unshift(stored); // newest first
-  filesByName.set(fileName, versions);
-  return stored;
-};
-
-const toFileVersion = (s: StoredFile): B2FileVersion => ({
-  fileId: s.fileId,
-  fileName: s.fileName,
-  contentLength: s.contentLength,
-  contentSha1: s.contentSha1,
-  contentType: s.contentType,
-  uploadTimestamp: s.uploadTimestamp,
-});
-
-// ---- Mock fetch ----------------------------------------------------------
-
-const expectedBasicAuth = `Basic ${btoa(`${KEY_ID}:${APP_KEY}`)}`;
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const url = typeof input === 'string' ? input : (input as URL).toString();
-  const method = (init?.method ?? 'GET').toUpperCase();
-  const headers = (init?.headers as Record<string, string> | undefined) ?? {};
-
-  // ---- b2_authorize_account --------------------------------------------
-  if (url === `${AUTHORIZE}/b2api/v3/b2_authorize_account` && method === 'POST') {
-    authorizeCount += 1;
-    if (headers['Authorization'] !== expectedBasicAuth) {
-      return new Response(JSON.stringify({ code: 'bad_auth_token', message: 'bad credentials' }), { status: 401 });
-    }
-    return new Response(
-      JSON.stringify({
-        apiInfo: { storageApi: { apiUrl: API_URL, downloadUrl: DOWNLOAD_URL, bucketId: BUCKET_ID } },
-        authorizationToken: ACCOUNT_TOKEN,
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    );
-  }
-
-  // ---- b2_get_upload_url -----------------------------------------------
-  if (url === `${API_URL}/b2api/v3/b2_get_upload_url` && method === 'POST') {
-    getUploadUrlCount += 1;
-    if (headers['Authorization'] !== ACCOUNT_TOKEN) {
-      return new Response(JSON.stringify({ code: 'bad_auth_token' }), { status: 401 });
-    }
-    const token = nextUploadToken();
-    activeUploadTokens.add(token);
-    return new Response(
-      JSON.stringify({
-        uploadUrl: `${UPLOAD_URL_PREFIX}/${token}`,
-        authorizationToken: token,
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    );
-  }
-
-  // ---- <upload-url> ----------------------------------------------------
-  if (url.startsWith(UPLOAD_URL_PREFIX) && method === 'POST') {
-    uploadCount += 1;
-    lastUploadHeaders = headers;
-    const token = url.slice(UPLOAD_URL_PREFIX.length + 1);
-    if (!activeUploadTokens.has(token)) {
-      return new Response(JSON.stringify({ code: 'bad_auth_token' }), { status: 401 });
-    }
-    if (headers['Authorization'] !== token) {
-      return new Response(JSON.stringify({ code: 'bad_auth_token' }), { status: 401 });
-    }
-    const fileName = decodeURIComponent(headers['X-Bz-File-Name'] ?? '');
-    const declaredSha1 = headers['X-Bz-Content-Sha1'] ?? '';
-    const contentType = headers['Content-Type'] ?? 'application/octet-stream';
-    const body = init?.body as string ?? '';
-    // **MANDATORY SHA-1 VERIFICATION.** B2 rejects on mismatch.
-    const actualSha1 = sha1(body);
-    if (declaredSha1.toLowerCase() !== actualSha1.toLowerCase()) {
-      lastUploadFailedSha1 = true;
-      return new Response(
-        JSON.stringify({
-          code: 'bad_request',
-          message: `Content SHA-1 mismatch: declared=${declaredSha1} actual=${actualSha1}`,
-        }),
-        { status: 400 },
-      );
-    }
-    const stored = storeFile(fileName, body, contentType, actualSha1);
-    return new Response(JSON.stringify(toFileVersion(stored)), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-  }
-
-  // ---- b2_list_file_names ----------------------------------------------
-  if (url === `${API_URL}/b2api/v3/b2_list_file_names` && method === 'POST') {
-    if (headers['Authorization'] !== ACCOUNT_TOKEN) {
-      return new Response(JSON.stringify({ code: 'bad_auth_token' }), { status: 401 });
-    }
-    const body = JSON.parse(init?.body as string) as {
-      bucketId: string,
-      prefix?: string,
-      maxFileCount?: number,
-      delimiter?: string,
-    };
-    if (body.bucketId !== BUCKET_ID) {
-      return new Response(JSON.stringify({ code: 'bad_request' }), { status: 400 });
-    }
-    // Get the latest version of each fileName.
-    const latest: StoredFile[] = [];
-    for (const versions of filesByName.values()) {
-      const first = versions[0];
-      if (first) latest.push(first);
-    }
-    const matches = latest.filter(f => body.prefix === undefined || f.fileName.startsWith(body.prefix));
-    // Apply `delimiter` — synthesize folder markers.
-    if (body.delimiter && body.prefix !== undefined) {
-      const synthesized: B2FileVersion[] = [];
-      const folders = new Set<string>();
-      const directFiles: StoredFile[] = [];
-      for (const f of matches) {
-        const tail = f.fileName.slice(body.prefix.length);
-        const idx = tail.indexOf(body.delimiter);
-        if (idx === -1) {
-          directFiles.push(f);
-        } else {
-          const folderName = `${body.prefix}${tail.slice(0, idx + 1)}`;
-          folders.add(folderName);
-        }
-      }
-      synthesized.push(...directFiles.map(toFileVersion));
-      for (const folderName of folders) {
-        synthesized.push({
-          fileId: `folder-${folderName}`,
-          fileName: folderName,
-          contentLength: 0,
-          contentSha1: '',
-          contentType: 'application/x-bz-folder',
-          uploadTimestamp: 0,
-        });
-      }
-      const limited = synthesized.slice(0, body.maxFileCount ?? 100);
-      return new Response(JSON.stringify({ files: limited, nextFileName: null }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    const limited = matches.slice(0, body.maxFileCount ?? 100);
-    return new Response(
-      JSON.stringify({
-        files: limited.map(toFileVersion),
-        nextFileName: null,
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    );
-  }
-
-  // ---- b2_delete_file_version ------------------------------------------
-  if (url === `${API_URL}/b2api/v3/b2_delete_file_version` && method === 'POST') {
-    if (headers['Authorization'] !== ACCOUNT_TOKEN) {
-      return new Response(JSON.stringify({ code: 'bad_auth_token' }), { status: 401 });
-    }
-    const { fileName, fileId } = JSON.parse(init?.body as string) as { fileName: string, fileId: string };
-    const file = files.get(fileId);
-    if (!file || file.fileName !== fileName) {
-      return new Response(JSON.stringify({ code: 'file_not_present' }), { status: 400 });
-    }
-    files.delete(fileId);
-    const versions = filesByName.get(fileName) ?? [];
-    filesByName.set(fileName, versions.filter(v => v.fileId !== fileId));
-    if (filesByName.get(fileName)?.length === 0) filesByName.delete(fileName);
-    return new Response(JSON.stringify({ fileId, fileName }), { status: 200 });
-  }
-
-  // ---- GET <download>/file/<bucket>/<filename> -------------------------
-  if (url.startsWith(`${DOWNLOAD_URL}/file/${BUCKET_NAME}/`) && method === 'GET') {
-    if (headers['Authorization'] !== ACCOUNT_TOKEN) {
-      return new Response('Unauthorized', { status: 401 });
-    }
-    const fileName = decodeURIComponent(url.slice(`${DOWNLOAD_URL}/file/${BUCKET_NAME}/`.length));
-    const versions = filesByName.get(fileName);
-    if (!versions || versions.length === 0) return new Response('not found', { status: 404 });
-    return new Response(versions[0]!.content, {
-      status: 200,
-      headers: { 'content-type': versions[0]!.contentType },
-    });
-  }
-
-  return new Response(JSON.stringify({ code: 'not_found' }), { status: 404 });
-};
-
-// ---------------------------------------------------------------------------
-// Serializer registry
-// ---------------------------------------------------------------------------
 
 const serializerRegistry = {
   md: {
@@ -277,45 +25,31 @@ const serializerRegistry = {
   },
 };
 
-const PAGE = { offset: 0, limit: 100 };
+const PAGE = { offset: 0, limit: 2000 };
 
-const makeRepo = (
-  basePath?: string,
-  fetchImpl: typeof fetch = mockFetch,
-): B2StorageRepository => {
-  const ds = new B2DataSource({
-    authorizeUrl: AUTHORIZE,
-    bucketId: BUCKET_ID,
-    bucketName: BUCKET_NAME,
-    auth: { keyId: KEY_ID, applicationKey: APP_KEY },
-    fetch: fetchImpl,
-    // Use Node's crypto.subtle (Web Crypto-compatible).
-    subtle: globalThis.crypto.subtle,
-  });
-  return new B2StorageRepository({
-    dataSource: ds,
+let fake: B2Fake;
+
+const makeRepo = (basePath?: string, fetchImpl: typeof fetch = fake.fetch): B2StorageRepository =>
+  new B2StorageRepository({
+    dataSource: fakeB2DataSource(fake, fetchImpl),
     basePath,
     serializerRegistry: serializerRegistry as never,
     defaultFileExtension: 'md',
   });
-};
+
+const urlOf = (input: RequestInfo | URL): string => typeof input === 'string' ? input : (input as URL).toString();
+
+/** A `fetch` that answers `status` for one B2 API call and passes everything else to the fake. */
+const failing = (endpoint: string, status: number): typeof fetch => async (input, init) =>
+  urlOf(input).endsWith(`/b2api/v3/${endpoint}`)
+    ? new Response(JSON.stringify({ status, code: 'service_unavailable', message: 'down' }), { status })
+    : fake.fetch(input, init);
+
+const create = (repo: B2StorageRepository, key: string, body: string) =>
+  ContentiaTask.runPromise(repo.createObject({ type: 'object', key, content: { body } }));
 
 beforeEach(() => {
-  files = new Map();
-  filesByName = new Map();
-  fileIdCounter = 0;
-  activeUploadTokens = new Set();
-  getUploadUrlCount = 0;
-  uploadCount = 0;
-  authorizeCount = 0;
-  lastUploadHeaders = null;
-  lastUploadFailedSha1 = false;
-});
-
-afterEach(() => {
-  files.clear();
-  filesByName.clear();
-  activeUploadTokens.clear();
+  fake = createB2Fake();
 });
 
 // ---------------------------------------------------------------------------
@@ -334,6 +68,13 @@ describe('computeSha1Hex', () => {
   });
 });
 
+describe('encodeB2FileName', () => {
+  it('percent-encodes UTF-8 but keeps `/` literal, as B2 requires in a URL path', () => {
+    expect(encodeB2FileName('notes/sub/hello world+1.md')).toBe('notes/sub/hello%20world%2B1.md');
+    expect(encodeB2FileName('日本/語')).toBe('%E6%97%A5%E6%9C%AC/%E8%AA%9E');
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Repository tests
 // ---------------------------------------------------------------------------
@@ -341,21 +82,18 @@ describe('computeSha1Hex', () => {
 describe('B2StorageRepository', () => {
   it('createObject + getObject round-trip uses two-phase upload + SHA-1 verification', async () => {
     const repo = makeRepo();
-    const created = await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/hello', content: { body: 'hi' } }),
-    );
+    const created = await create(repo, 'notes/hello', 'hi');
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
     // fileId surfaces as revisionId.
-    expect(created.metadata?.revisionId).toMatch(/^f/);
+    expect(created.metadata?.revisionId).toBe(fake.versions.get('notes/hello.md')?.[0]?.fileId);
 
     // The two-phase upload pattern fired: one authorize + one get_upload_url + one upload.
-    expect(authorizeCount).toBe(1);
-    expect(getUploadUrlCount).toBe(1);
-    expect(uploadCount).toBe(1);
+    expect(fake.calls.get('b2_authorize_account')).toBe(1);
+    expect(fake.calls.get('b2_get_upload_url')).toBe(1);
+    expect(fake.calls.get('upload')).toBe(1);
 
-    // The file was stored.
-    const versions = filesByName.get('notes/hello.md');
+    const versions = fake.versions.get('notes/hello.md');
     expect(versions).toHaveLength(1);
     expect(versions![0]?.content).toBe('hi');
 
@@ -365,142 +103,189 @@ describe('B2StorageRepository', () => {
   });
 
   it('upload includes X-Bz-Content-Sha1 header that matches the body', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    expect(lastUploadHeaders).toBeTruthy();
-    const declaredSha1 = lastUploadHeaders!['X-Bz-Content-Sha1'];
-    expect(declaredSha1).toBe(sha1('a'));
-    // Sanity: the file was actually stored, meaning the mock accepted the SHA-1.
-    expect(filesByName.size).toBe(1);
-    expect(lastUploadFailedSha1).toBe(false);
+    await create(makeRepo(), 'notes/x', 'a');
+    expect(fake.lastUploadHeaders?.['X-Bz-Content-Sha1']).toBe(sha1('a'));
+    expect(fake.versions.size).toBe(1);
   });
 
   it('upload uses bare `Authorization: <upload-token>` header (no Bearer/Token prefix)', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    const auth = lastUploadHeaders!['Authorization'];
+    await create(makeRepo(), 'notes/x', 'a');
+    const auth = fake.lastUploadHeaders?.['Authorization'];
     expect(auth).toBeTruthy();
-    expect(auth).not.toMatch(/^Bearer /);
-    expect(auth).not.toMatch(/^Token /);
-    expect(auth).not.toMatch(/^Basic /);
+    expect(auth).not.toMatch(/^(Bearer|Token|Basic) /);
     // The token is one we previously issued via b2_get_upload_url.
-    expect(activeUploadTokens.has(auth!)).toBe(true);
+    expect(fake.uploadTokens.has(auth!)).toBe(true);
   });
 
   it('upload URL is distinct from the API URL (two-phase upload)', async () => {
-    const repo = makeRepo();
     let uploadHostname = '';
     const sniff: typeof fetch = async (input, init) => {
-      const u = typeof input === 'string' ? input : (input as URL).toString();
-      if (u.startsWith(UPLOAD_URL_PREFIX)) uploadHostname = new URL(u).hostname;
-      return mockFetch(input, init);
+      const u = urlOf(input);
+      if (u.startsWith(B2_FAKE.uploadUrlPrefix)) uploadHostname = new URL(u).hostname;
+      return fake.fetch(input, init);
     };
-    const sniffRepo = makeRepo(undefined, sniff);
-    await ContentiaTask.runPromise(
-      sniffRepo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    expect(uploadHostname).toBe('pod-005.backblazeb2.test');
-    // The upload host differs from the API host (api005.backblazeb2.test).
-    expect(uploadHostname).not.toBe('api005.backblazeb2.test');
+    await create(makeRepo(undefined, sniff), 'notes/x', 'a');
+    expect(uploadHostname).toBe(new URL(B2_FAKE.uploadUrlPrefix).hostname);
+    expect(uploadHostname).not.toBe(new URL(B2_FAKE.apiUrl).hostname);
   });
 
   it('createObject rejects duplicates via the resolveFile probe', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    await expect(
-      ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
-      ),
-    ).rejects.toThrow(/already exists/i);
+    await create(repo, 'notes/x', 'a');
+    await expect(create(repo, 'notes/x', 'b')).rejects.toThrow(/already exists/i);
   });
 
-  it('updateObject creates a new file version (B2 versioning semantics)', async () => {
+  it('updateObject creates a new file version with a new revisionId', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    await ContentiaTask.runPromise(
-      repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
-    );
-    // Two physical versions; the latest is what reads see.
-    const versions = filesByName.get('notes/x.md');
-    expect(versions).toHaveLength(2);
-    // Newest first.
-    expect(versions![0]?.content).toBe('b');
-    expect(versions![1]?.content).toBe('a');
+    const created = await create(repo, 'notes/x', 'a');
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    // Two physical versions, newest first; the latest is what reads see.
+    expect(fake.versions.get('notes/x.md')?.map(v => v.content)).toEqual(['b', 'a']);
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
 
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/x'));
     expect(fetched.content).toEqual({ body: 'b' });
   });
 
-  it('removeAtoms does N parallel delete_file_version calls', async () => {
+  it('reads and writes file names with `/`, spaces and non-ASCII through the documented encoding', async () => {
     const repo = makeRepo();
-    for (const k of ['a', 'b', 'c']) {
-      await ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
-      );
-    }
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
-    );
-    expect(removed.done).toEqual({ removed: 3, skipped: 0 });
-    expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
-    // All files gone.
-    expect(files.size).toBe(0);
+    await create(repo, 'notes/sub dir/日本 1', 'deep');
+    expect(fake.versions.has('notes/sub dir/日本 1.md')).toBe(true);
+    const fetched = await ContentiaTask.runPromise(repo.getObject('notes/sub dir/日本 1'));
+    expect(fetched.content).toEqual({ body: 'deep' });
   });
 
-  it('removeAtoms uses the (fileName, fileId) tuple per delete', async () => {
+  it('createFolder lays down a `.keep` placeholder file', async () => {
+    await ContentiaTask.runPromise(makeRepo().createFolder({ type: 'folder', key: 'empty' }));
+    expect(fake.versions.has('empty/.keep')).toBe(true);
+  });
+
+  it('getFolder fails for a missing path', async () => {
+    await expect(ContentiaTask.runPromise(makeRepo().getFolder('nowhere'))).rejects.toThrow(NotFoundError);
+  });
+
+  it('basePath scopes the file names under that prefix', async () => {
+    const repo = makeRepo('tenant-a');
+    await create(repo, 'notes/x', 'a');
+    expect(fake.versions.has('tenant-a/notes/x.md')).toBe(true);
+    const fetched = await ContentiaTask.runPromise(repo.getObject('notes/x'));
+    expect(fetched.key).toBe('notes/x');
+  });
+
+  it('account auth is cached across operations (single b2_authorize_account call)', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    // Sniff the delete bodies.
+    await create(repo, 'a', 'a');
+    await create(repo, 'b', 'b');
+    await create(repo, 'c', 'c');
+    expect(fake.calls.get('b2_authorize_account')).toBe(1);
+  });
+});
+
+describe('B2StorageRepository failed probes', () => {
+  it('getObject reports a failed listing as that error, not as a missing key', async () => {
+    const repo = makeRepo();
+    await create(repo, 'notes/x', 'a');
+    const broken = makeRepo(undefined, failing('b2_list_file_names', 503));
+    await expect(ContentiaTask.runPromise(broken.getObject('notes/x'))).rejects.toThrow(ServiceUnavailableError);
+    await expect(ContentiaTask.runPromise(broken.getAtom('notes/x'))).rejects.toThrow(ServiceUnavailableError);
+  });
+
+  it('createObject does not upload when the existence probe fails', async () => {
+    const broken = makeRepo(undefined, failing('b2_list_file_names', 503));
+    await expect(create(broken, 'notes/x', 'a')).rejects.toThrow(ServiceUnavailableError);
+    expect(fake.versions.size).toBe(0);
+    expect(fake.calls.get('upload')).toBeUndefined();
+  });
+
+  it('removeAtoms reports a failed probe as that error, not as a missing key', async () => {
+    const repo = makeRepo();
+    await create(repo, 'notes/x', 'a');
+    const broken = makeRepo(undefined, failing('b2_list_file_names', 503));
+    const result = await ContentiaStream.runPromiseCollect(broken.removeAtoms(['notes/x']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+    expect(fake.versions.has('notes/x.md')).toBe(true);
+  });
+});
+
+describe('B2StorageRepository removeAtoms', () => {
+  it('deletes every version, so an older one never becomes current', async () => {
+    const repo = makeRepo();
+    await create(repo, 'notes/x', 'v1');
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'v2' } }));
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'v3' } }));
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/x']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(fake.versions.has('notes/x.md')).toBe(false);
+    await expect(ContentiaTask.runPromise(repo.getObject('notes/x'))).rejects.toThrow(NotFoundError);
+  });
+
+  it('follows nextFileName/nextFileId through more than one page of versions', async () => {
+    const repo = makeRepo();
+    // 1001 versions of one name, plus a neighbour that must survive.
+    for (let i = 0; i <= 1000; i++) fake.seed('notes/x.md', `v${i}`);
+    fake.seed('notes/x.md.bak', 'keep me');
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/x']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(fake.versions.has('notes/x.md')).toBe(false);
+    expect(fake.versions.get('notes/x.md.bak')).toHaveLength(1);
+  });
+
+  it('deletes with the (fileName, fileId) tuple of each version', async () => {
+    const repo = makeRepo();
+    await create(repo, 'notes/x', 'a');
+    const fileId = fake.versions.get('notes/x.md')![0]!.fileId;
     const deleteBodies: Array<{ fileName: string, fileId: string }> = [];
     const sniff: typeof fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : (input as URL).toString();
-      if (url.endsWith('/b2_delete_file_version')) {
-        deleteBodies.push(JSON.parse(init?.body as string));
-      }
-      return mockFetch(input, init);
+      if (urlOf(input).endsWith('/b2_delete_file_version')) deleteBodies.push(JSON.parse(init?.body as string));
+      return fake.fetch(input, init);
     };
-    const sniffRepo = makeRepo(undefined, sniff);
-    await ContentiaStream.runPromiseCollect(sniffRepo.removeAtoms(['notes/x']));
-    expect(deleteBodies).toHaveLength(1);
-    expect(deleteBodies[0]?.fileName).toBe('notes/x.md');
-    expect(deleteBodies[0]?.fileId).toMatch(/^f/);
+    await ContentiaStream.runPromiseCollect(makeRepo(undefined, sniff).removeAtoms(['notes/x']));
+    expect(deleteBodies).toEqual([{ fileName: 'notes/x.md', fileId }]);
   });
 
-  it('removeAtoms reports missing keys as skipped', async () => {
+  it('removes several keys and reports missing ones as skipped', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
-    );
+    for (const k of ['a', 'b', 'c']) await create(repo, `notes/${k}`, k);
     const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/nope']),
+      repo.removeAtoms(['notes/a', 'notes/b', 'notes/c', 'notes/nope']),
     );
-    expect(removed.done).toEqual({ removed: 1, skipped: 1 });
+    expect(removed.done).toEqual({ removed: 3, skipped: 1 });
+    expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
+    expect(removed.recoverableErrors).toHaveLength(1);
     expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+    expect(fake.versions.size).toBe(0);
   });
 
+  it('removes an empty folder (its `.keep`) and refuses a non-empty one with ForbiddenError', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'full' }));
+    await create(repo, 'full/a', 'a');
+
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty', 'full']));
+    expect(result.data).toEqual(['empty']);
+    expect(result.done).toEqual({ removed: 1, skipped: 1 });
+    expect(result.recoverableErrors).toHaveLength(1);
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(fake.versions.has('empty/.keep')).toBe(false);
+    expect(fake.versions.has('full/a.md')).toBe(true);
+  });
+});
+
+describe('B2StorageRepository listings', () => {
   it('listAtomSummaries uses b2_list_file_names with delimiter for subfolder grouping', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/b', content: { body: 'b' } }));
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/sub/c', content: { body: 'c' } }));
+    await create(repo, 'notes/a', 'a');
+    await create(repo, 'notes/b', 'b');
+    await create(repo, 'notes/sub/c', 'c');
 
     const collected = await ContentiaStream.runPromiseCollect(
       repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
     );
-    const types = collected.data.reduce((acc, s) => {
-      acc[s.key] = s.type;
-      return acc;
-    }, {} as Record<string, string>);
+    const types = Object.fromEntries(collected.data.map(s => [s.key, s.type] as const));
     expect(types).toEqual({
       'notes/a': 'object-summary',
       'notes/b': 'object-summary',
@@ -508,40 +293,25 @@ describe('B2StorageRepository', () => {
     });
   });
 
-  it('createFolder lays down a `.keep` placeholder file', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    expect(filesByName.has('empty/.keep')).toBe(true);
-  });
+  it('follows nextFileName past the first 1000 entries of a folder', async () => {
+    // Seeded directly: 1001 uploads through the repository would be slow for no extra coverage.
+    for (let i = 0; i <= 1000; i++) fake.seed(`notes/${String(i).padStart(4, '0')}.md`, `${i}`);
 
-  it('getFolder fails for a missing path', async () => {
-    const repo = makeRepo();
-    await expect(ContentiaTask.runPromise(repo.getFolder('nowhere'))).rejects.toThrow(/not found/i);
-  });
-
-  it('basePath scopes the file names under that prefix', async () => {
-    const repo = makeRepo('tenant-a');
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    const collected = await ContentiaStream.runPromiseCollect(
+      makeRepo().listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
     );
-    expect(filesByName.has('tenant-a/notes/x.md')).toBe(true);
-    const fetched = await ContentiaTask.runPromise(repo.getObject('notes/x'));
-    expect(fetched.key).toBe('notes/x');
+    expect(collected.done.total).toBe(1001);
+    expect(collected.data.at(-1)?.key).toBe('notes/1000');
   });
 
-  it('account auth is cached across operations (single b2_authorize_account call)', async () => {
-    const repo = makeRepo();
-    authorizeCount = 0;
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a', content: { body: 'a' } }));
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'b', content: { body: 'b' } }));
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'c', content: { body: 'c' } }));
-    // Three uploads but only ONE authorize call — the account auth was cached.
-    expect(authorizeCount).toBe(1);
+  it('finds a key whose file sorts after 1000 dotted siblings', async () => {
+    // `notes/a.<n>/…` folders all sort before `notes/a.md`; each collapses to one entry.
+    for (let i = 0; i < 1001; i++) fake.seed(`notes/a.${String(i).padStart(4, '0')}x/inner.md`, 'x');
+    fake.seed('notes/a.md', 'mine');
+
+    const fetched = await ContentiaTask.runPromise(makeRepo().getObject('notes/a'));
+    expect(fetched.content).toEqual({ body: 'mine' });
   });
 });
-
-// Reference unused symbols.
-void getUploadUrlCount;
-void uploadCount;
 
 runStorageRepositoryContract(backblazeContractCase);

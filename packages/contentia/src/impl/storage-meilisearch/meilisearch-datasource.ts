@@ -38,7 +38,12 @@ import {
 //
 //   5. **Search via POST body** — `POST /indexes/{name}/search` with
 //      `{filter, q, limit}` in the JSON body. Algolia puts these in
-//      URL query parameters.
+//      URL query parameters. Search never returns more than the index's
+//      `pagination.maxTotalHits` (1000 by default), whatever the offset.
+//
+//   6. **Documents fetch** — `POST /indexes/{name}/documents/fetch` with
+//      `{filter, offset, limit}` pages through every matching document.
+//      `maxTotalHits` doesn't apply to it.
 
 const DEFAULT_API_URL = 'http://localhost:7700';
 
@@ -83,12 +88,25 @@ export interface EnqueuedTask {
 export interface MeiliDocument {
   readonly id: string;
   readonly type: 'file' | 'folder';
+  /** Parent folder path; `/` for the root. */
   readonly parent: string;
   readonly name: string;
+  /** Full path; files include the extension. */
+  readonly path?: string;
   readonly extension?: string;
   readonly content?: string;
+  /** A random token, new on every write of a file. */
+  readonly revision?: string;
   readonly createdAt?: string;
   readonly updatedAt?: string;
+}
+
+/** One page from `POST /indexes/{uid}/documents/fetch`. */
+export interface MeiliDocumentsPage {
+  readonly results: MeiliDocument[];
+  readonly offset: number;
+  readonly limit: number;
+  readonly total: number;
 }
 
 const safeText = async (response: Response): Promise<string> => {
@@ -96,6 +114,15 @@ const safeText = async (response: Response): Promise<string> => {
     return await response.text();
   } catch {
     return '';
+  }
+};
+
+/** Parse a JSON response body; a body that isn't JSON comes back as an `InternalError`. */
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed(await response.json() as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`MeiliSearch returned a response that is not JSON for ${context}`, { cause }));
   }
 };
 
@@ -155,7 +182,10 @@ export class MeiliDataSource {
 
   // ───────────────────────── public API ─────────────────────────
 
-  /** Ensure an index exists with the given primary key. Idempotent. */
+  /**
+   * Ensure an index exists with the given primary key. Idempotent: losing a
+   * creation race to another client (`index_already_exists`) is success.
+   */
   async ensureIndex(indexUid: string, primaryKey: string): Promise<ContentiaResult<void>> {
     // Check via GET; create on 404.
     const getResp = await this.request('GET', `/indexes/${encodeURIComponent(indexUid)}`);
@@ -165,7 +195,11 @@ export class MeiliDataSource {
       return errorForResponse(getResp.success.status, await safeText(getResp.success), indexUid);
     }
     // Create it.
-    return this.mutateAndAwait('POST', '/indexes', { uid: indexUid, primaryKey });
+    const created = await this.mutateAndAwait('POST', '/indexes', { uid: indexUid, primaryKey });
+    if (Result.isFailure(created) && created.failure instanceof EntryAlreadyExistsError) {
+      return Result.succeed(undefined);
+    }
+    return created;
   }
 
   /** Fetch one document by primary-key value. `null` on 404. */
@@ -180,10 +214,35 @@ export class MeiliDataSource {
     if (Result.isFailure(resp)) return Result.fail(resp.failure);
     if (resp.success.status === 404) return Result.succeed(null);
     if (!resp.success.ok) return errorForResponse(resp.success.status, await safeText(resp.success), id);
-    return Result.succeed(await resp.success.json() as MeiliDocument);
+    return readJson<MeiliDocument>(resp.success, id);
   }
 
-  /** Search documents — filter is the SQL-like DSL. Synchronous read endpoint. */
+  /**
+   * One page of documents matching `filter`, via
+   * `POST /indexes/{uid}/documents/fetch`. Unlike search, this isn't capped
+   * by `maxTotalHits`, so paging with `offset` reaches every match. The
+   * filtered attributes must be filterable.
+   */
+  async fetchDocuments(
+    indexUid: string,
+    options: { filter?: string, offset?: number, limit?: number },
+  ): Promise<ContentiaResult<MeiliDocumentsPage>> {
+    const body: Record<string, unknown> = {};
+    if (options.filter) body['filter'] = options.filter;
+    if (options.offset !== undefined) body['offset'] = options.offset;
+    if (options.limit !== undefined) body['limit'] = options.limit;
+    const context = `documents/fetch ${indexUid}`;
+    const resp = await this.request('POST', `/indexes/${encodeURIComponent(indexUid)}/documents/fetch`, body);
+    if (Result.isFailure(resp)) return Result.fail(resp.failure);
+    if (!resp.success.ok) return errorForResponse(resp.success.status, await safeText(resp.success), context);
+    return readJson<MeiliDocumentsPage>(resp.success, context);
+  }
+
+  /**
+   * Search documents — filter is the SQL-like DSL. Synchronous read
+   * endpoint. Results stop at the index's `maxTotalHits` (1000 by default);
+   * use {@link fetchDocuments} to read every match.
+   */
   async search(
     indexUid: string,
     options: { filter?: string, q?: string, limit?: number },
@@ -198,11 +257,7 @@ export class MeiliDataSource {
     if (!resp.success.ok) {
       return errorForResponse(resp.success.status, await safeText(resp.success), `search ${indexUid}`);
     }
-    const parsed = await resp.success.json() as {
-      hits: MeiliDocument[],
-      estimatedTotalHits: number,
-    };
-    return Result.succeed(parsed);
+    return readJson<{ hits: MeiliDocument[], estimatedTotalHits: number }>(resp.success, `search ${indexUid}`);
   }
 
   /**
@@ -258,7 +313,7 @@ export class MeiliDataSource {
     if (Result.isFailure(resp)) return Result.fail(resp.failure);
     if (resp.success.status === 404) return Result.succeed(null);
     if (!resp.success.ok) return errorForResponse(resp.success.status, await safeText(resp.success), `task ${uid}`);
-    return Result.succeed(await resp.success.json() as MeiliTask);
+    return readJson<MeiliTask>(resp.success, `task ${uid}`);
   }
 
   // ───────────────────────── plumbing ─────────────────────────
@@ -278,8 +333,9 @@ export class MeiliDataSource {
     if (!resp.success.ok) {
       return errorForResponse(resp.success.status, await safeText(resp.success), `${method} ${path}`);
     }
-    const enqueued = await resp.success.json() as EnqueuedTask;
-    return this.awaitTask(enqueued.taskUid);
+    const enqueued = await readJson<EnqueuedTask>(resp.success, `${method} ${path}`);
+    if (Result.isFailure(enqueued)) return Result.fail(enqueued.failure);
+    return this.awaitTask(enqueued.success.taskUid);
   }
 
   /** Poll `/tasks/{uid}` until terminal status. */

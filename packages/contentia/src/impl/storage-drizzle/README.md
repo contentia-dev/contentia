@@ -9,14 +9,18 @@ query-builder callbacks and it handles the Contentia storage contract. Tested wi
 
 ```ts
 import { DrizzleStorageRepository } from 'contentia/storage/drizzle';
-import { and, count, eq, like, lte } from 'drizzle-orm';
+import { and, count, eq, gt, lte, sql } from 'drizzle-orm';
 
 import { db, storageTable } from './db'; // your Drizzle db instance and table
 
 const repo = new DrizzleStorageRepository({
   queryBuilders: {
     keyEquals: value => eq(storageTable.key, value),
-    keyStartsWith: prefix => like(storageTable.key, `${prefix}%`),
+    // Escape LIKE wildcards, so the key `my_post` doesn't match `myXpost`. `!` works as the
+    // escape character in SQLite, PostgreSQL and MySQL alike.
+    keyStartsWith: prefix =>
+      sql`${storageTable.key} LIKE ${prefix.replace(/[!%_]/g, '!$&') + '%'} ESCAPE '!'`,
+    depthGt: value => gt(storageTable.depth, value),
     depthLte: value => lte(storageTable.depth, value),
     and: (...conditions) => and(...conditions),
   },
@@ -58,6 +62,7 @@ Return whatever your Drizzle version produces — the types are `unknown` at the
 | --------------- | --------------------------------------- | -------------------------------------------------------------------------------------- |
 | `keyEquals`     | `(value: string) => unknown`            | Exact match on the `key` column.                                                       |
 | `keyStartsWith` | `(prefix: string) => unknown`           | Prefix scan on the `key` column (used for folder listings and child-existence checks). |
+| `depthGt`       | `(value: number) => unknown`            | Exclusive lower bound on the `depth` column.                                           |
 | `depthLte`      | `(value: number) => unknown`            | Upper bound on the `depth` column (controls recursion depth for `listAtoms`).          |
 | `and`           | `(...conditions: unknown[]) => unknown` | Combines multiple conditions with logical AND.                                         |
 
@@ -78,9 +83,9 @@ The shape of a database row as the repository reads and writes it:
 ```ts
 type StorageModel = {
   key: string, // slash-separated path, e.g. "posts/hello"
-  type: string, // object type tag, e.g. "keep-file"
+  type: string, // "object", or "keep-file" for a folder marker
   content: string, // JSON-serialized StorageObjectContent
-  depth: number, // number of path segments (used for depth-limited listings)
+  depth: number, // number of path segments; for a folder marker, the folder's
   createdAt: string, // ISO 8601
   updatedAt: string, // ISO 8601
 };
@@ -100,15 +105,17 @@ Valid `pagination` shapes for `listAtoms` / `listAtomSummaries`:
 
 ## Behaviour notes
 
-- **Folders.** The repository emulates folders by storing a `.keep` placeholder row
-  (`type: 'keep-file'`) when `createFolder` is called. `getFolder` returns a synthetic folder object
-  if any child key exists under the given prefix.
-- **Depth.** `depth` is stored as the number of slash-separated path segments. `listAtoms` filters
-  rows with `depth <= baseDepth + options.depth`.
+- **Folders.** A folder is a marker row at `<folder>/.keep` (`type: 'keep-file'`). `createFolder`
+  writes one for the folder and each folder above it that has none, and so does `createObject` for
+  the folders above the new object. Listings return marker rows as folders. `getFolder` finds a
+  folder by any row under its prefix.
+- **Depth.** `depth` is the number of slash-separated path segments; a marker row stores its
+  folder's depth. `listAtoms` filters rows with `baseDepth < depth <= baseDepth + options.depth`, so
+  a listing returns each folder below it once and never the listed folder itself.
 - **Duplicate keys.** `createObject` fails with `EntryAlreadyExistsError` if the key already exists.
   Use `createOrUpdateObject` for upsert semantics.
-- **Safe deletes.** `removeAtoms` refuses to delete a key that is a folder prefix (i.e. has
-  children) — the refusal is surfaced as a stream `recoverableError`, not a fatal error.
+- **Safe deletes.** `removeAtoms` removes an empty folder (its marker row) and refuses a folder with
+  anything under it, as a recoverable `ForbiddenError`.
 - **Listings on missing folders.** SQL cannot distinguish an empty folder from a missing one — both
   produce zero matching rows. `listAtoms`/`listAtomSummaries` return `total: 0` with no data and
   **no** `recoverableError` for a missing folder key. This matches `contentia/storage-github`

@@ -1,109 +1,25 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import { ContentiaStream, ContentiaTask, NotFoundError, ServiceUnavailableError } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
-import { azureContractCase } from './testing/index.js';
+import { azureContractCase, createMockBlobOps, type MockBlobOps } from './testing/index.js';
 
-import type { BlobEntry, BlobOps, BlobProperties } from './blob-datasource.js';
+import type { BlobOps } from './blob-datasource.js';
 import { AzureBlobStorageRepository } from './blob-storage-repository.js';
-
-// ---------------------------------------------------------------------------
-// In-memory `BlobOps` — implements just enough to drive the repository.
-// `listByHierarchy` reproduces Azure's hierarchy semantics: blobs whose name
-// has further `/` after the prefix surface as common-prefix entries instead.
-// ---------------------------------------------------------------------------
-
-interface StoredBlob {
-  content: string;
-  contentType: string;
-  lastModified: Date;
-  etag: string;
-}
-
-const createMockOps = () => {
-  const store = new Map<string, StoredBlob>();
-  let etagCounter = 0;
-  const newEtag = (): string => `"etag-${++etagCounter}"`;
-
-  const ops: BlobOps = {
-    async exists(name) {
-      return store.has(name);
-    },
-    async getProperties(name): Promise<BlobProperties | null> {
-      const blob = store.get(name);
-      if (!blob) return null;
-      return {
-        contentLength: blob.content.length,
-        lastModified: blob.lastModified,
-        etag: blob.etag,
-        contentType: blob.contentType,
-      };
-    },
-    async download(name) {
-      const blob = store.get(name);
-      if (!blob) {
-        throw Object.assign(new Error('BlobNotFound'), { statusCode: 404, code: 'BlobNotFound' });
-      }
-      return blob.content;
-    },
-    async upload(name, content, contentType) {
-      const blob: StoredBlob = {
-        content,
-        contentType,
-        lastModified: new Date(),
-        etag: newEtag(),
-      };
-      store.set(name, blob);
-      return {
-        contentLength: content.length,
-        lastModified: blob.lastModified,
-        etag: blob.etag,
-        contentType,
-      };
-    },
-    async delete(name) {
-      store.delete(name);
-    },
-    async *listByHierarchy(prefix, delimiter): AsyncIterable<BlobEntry> {
-      const seenPrefixes = new Set<string>();
-      const blobEntries: BlobEntry[] = [];
-      for (const blobName of store.keys()) {
-        if (!blobName.startsWith(prefix)) continue;
-        const remainder = blobName.slice(prefix.length);
-        const delim = remainder.indexOf(delimiter);
-        if (delim === -1) {
-          blobEntries.push({ kind: 'blob', name: blobName });
-        } else {
-          const commonPrefix = prefix + remainder.slice(0, delim + 1);
-          if (!seenPrefixes.has(commonPrefix)) {
-            seenPrefixes.add(commonPrefix);
-          }
-        }
-      }
-      for (const entry of blobEntries) yield entry;
-      for (const p of seenPrefixes) yield { kind: 'prefix', name: p };
-    },
-  };
-
-  return { store, ops };
-};
 
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
 
-let mock: ReturnType<typeof createMockOps>;
+let mock: MockBlobOps;
 
 beforeEach(() => {
-  mock = createMockOps();
-});
-afterEach(() => {
-  mock.store.clear();
+  mock = createMockBlobOps();
 });
 
-const makeRepo = (basePath?: string) =>
+const makeRepo = (basePath?: string, ops: BlobOps = mock.ops) =>
   new AzureBlobStorageRepository({
-    ops: mock.ops,
+    ops,
     basePath,
     serializerRegistry: {
       md: {
@@ -266,6 +182,61 @@ describe('AzureBlobStorageRepository BlobOps abstraction', () => {
       defaultFileExtension: 'md',
     });
     expect(repo).toBeInstanceOf(AzureBlobStorageRepository);
+  });
+});
+
+describe('AzureBlobStorageRepository lookup failures', () => {
+  /** An Azure SDK `RestError`-shaped failure. */
+  const serverBusy = () => Object.assign(new Error('Server busy'), { statusCode: 503, code: 'ServerBusy' });
+
+  /** The mock, with every existence probe and hierarchy listing failing. */
+  const failingOps = (): BlobOps => ({
+    ...mock.ops,
+    exists: async () => {
+      throw serverBusy();
+    },
+    getProperties: async () => {
+      throw serverBusy();
+    },
+    listByHierarchy: () => ({
+      [Symbol.asyncIterator]: () => ({ next: () => Promise.reject(serverBusy()) }),
+    }),
+  });
+
+  it('getAtom on a key that does not exist fails with NotFoundError', async () => {
+    const error = await ContentiaTask.runPromise(makeRepo().getAtom('nope')).catch(e => e);
+    expect(error).toBeInstanceOf(NotFoundError);
+  });
+
+  it('getAtom surfaces a failed probe as the mapped error, not NotFoundError', async () => {
+    const error = await ContentiaTask.runPromise(makeRepo(undefined, failingOps()).getAtom('hello')).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('getObject surfaces a failed probe as the mapped error, not NotFoundError', async () => {
+    seed('hello.md', 'hi');
+    const error = await ContentiaTask.runPromise(makeRepo(undefined, failingOps()).getObject('hello')).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('getAtom surfaces a failed folder listing as the mapped error', async () => {
+    const ops: BlobOps = { ...failingOps(), exists: mock.ops.exists };
+    const error = await ContentiaTask.runPromise(makeRepo(undefined, ops).getAtom('notes')).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('createObject does not upload when the existence probe fails', async () => {
+    const error = await ContentiaTask.runPromise(
+      makeRepo(undefined, failingOps()).createObject({ type: 'object', key: 'hello', content: { body: 'hi' } }),
+    ).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+    expect(mock.store.size).toBe(0);
+  });
+
+  it('removeAtoms reports a failed probe as that error, not as a missing key', async () => {
+    const removed = await ContentiaStream.runPromiseCollect(makeRepo(undefined, failingOps()).removeAtoms(['hello']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
   });
 });
 

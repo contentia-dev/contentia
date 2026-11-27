@@ -20,6 +20,7 @@ import {
 } from 'contentia/assets';
 import {
   AuthenticationError,
+  ConflictError,
   type ContentiaDone,
   type ContentiaError,
   type ContentiaResult,
@@ -34,7 +35,13 @@ import {
 import { applyPagination, type Folder, type FolderCreate, naturalCompare, pathCombine } from 'contentia/storage';
 
 import type { S3ClientLike, S3ListObjectsV2Output } from '../storage-s3/infrastructure/datasources/s3-client.js';
-import type { S3AssetHeadObjectOutput, S3AssetPutObjectOutput, S3AssetsCommands } from './s3-assets-client.js';
+import type {
+  S3AssetHeadObjectOutput,
+  S3AssetPutObjectOutput,
+  S3AssetsCommands,
+  S3AssetServerSideEncryption,
+  S3AssetStorageClass,
+} from './s3-assets-client.js';
 
 /** What a URL builder gets: the full S3 object key (prefix included), the bucket and the prefix. */
 export interface S3AssetUrlInput {
@@ -79,16 +86,22 @@ export interface S3AssetsRepositoryOptions {
   /** Variation specs — typically a fixed set of resize templates. Defaults to `[]`. */
   readonly variations?: ReadonlyArray<S3AssetVariationSpec>;
   /**
-   * Optional list of MIME types accepted by `createAsset`. When present,
-   * anything outside the list is rejected upfront with `ForbiddenError`
-   * before anything is uploaded.
+   * Optional list of MIME types accepted by `createAsset` and `updateAsset`.
+   * When present, anything outside the list is rejected upfront with
+   * `ForbiddenError` before anything is written.
    */
   readonly allowedMimeTypes?: ReadonlyArray<string>;
 }
 
-/** Default URL builder — points at the standard virtual-hosted-style S3 URL. */
+/** Percent-encodes each segment of an object key, keeping the `/` separators. */
+const encodeKey = (key: string): string => key.split('/').map(encodeURIComponent).join('/');
+
+/**
+ * Default URL builder: the standard virtual-hosted-style S3 URL, with each
+ * key segment percent-encoded.
+ */
 export const defaultS3AssetUrl = (input: S3AssetUrlInput): string =>
-  `https://${input.bucket}.s3.amazonaws.com/${input.key}`;
+  `https://${input.bucket}.s3.amazonaws.com/${encodeKey(input.key)}`;
 
 const trimSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
@@ -111,6 +124,9 @@ const mapS3Error = (error: unknown, context: string): ContentiaError => {
     const status = e.$metadata?.httpStatusCode;
     if (status === 401) return new AuthenticationError(`S3 authentication failed for ${context}`, { cause: error });
     if (status === 403) return new ForbiddenError(`S3 access denied for ${context}`, { cause: error });
+    if (status === 412) {
+      return new ConflictError(`S3 object changed while it was being updated: ${context}`, { cause: error });
+    }
     if (status === 429) return new TooManyRequestsError(`S3 throttled request for ${context}`, { cause: error });
     if (status !== undefined && status >= 500) {
       return new ServiceUnavailableError(`S3 returned HTTP ${status} for ${context}`, { cause: error });
@@ -118,6 +134,17 @@ const mapS3Error = (error: unknown, context: string): ContentiaError => {
   }
   return new InternalError(`S3 operation failed for ${context}`, { cause: error });
 };
+
+/** What `HeadObject` says about an asset. */
+interface HeadedAsset {
+  readonly size: number;
+  readonly etag?: string;
+  readonly contentType?: string;
+  readonly lastModified?: Date;
+  readonly customMetadata: Record<string, string>;
+  /** Every header `HeadObject` returned, for carrying them through a `CopyObject`. */
+  readonly headers: S3AssetHeadObjectOutput;
+}
 
 /**
  * Best-effort filename → MIME-type → extension hint. Used only to derive a
@@ -238,17 +265,19 @@ export class S3AssetsRepository extends AssetsRepository {
     };
   }
 
-  private async headAsset(relativeKey: string): Promise<
-    ContentiaResult<
-      {
-        size: number,
-        etag?: string,
-        contentType?: string,
-        lastModified?: Date,
-        customMetadata: Record<string, string>,
-      } | null
-    >
-  > {
+  private assetFromHead(relativeKey: string, head: HeadedAsset): Asset {
+    return this.buildAsset(relativeKey, {
+      size: head.size,
+      etag: head.etag,
+      contentType: head.contentType,
+      lastModified: head.lastModified,
+      filename: head.customMetadata['filename'],
+      customMetadata: head.customMetadata,
+    });
+  }
+
+  /** `HeadObject` on the asset: `null` when it doesn't exist, a mapped error when the request fails. */
+  private async headAsset(relativeKey: string): Promise<ContentiaResult<HeadedAsset | null>> {
     try {
       const out = (await this.client.send(
         new this.commands.HeadObjectCommand({ Bucket: this.bucket, Key: this.fullKey(relativeKey) }),
@@ -259,6 +288,7 @@ export class S3AssetsRepository extends AssetsRepository {
         contentType: out.ContentType,
         lastModified: out.LastModified,
         customMetadata: out.Metadata ?? {},
+        headers: out,
       });
     } catch (error) {
       if (isNotFound(error)) return Result.succeed(null);
@@ -295,14 +325,7 @@ export class S3AssetsRepository extends AssetsRepository {
       Effect.gen({ self: this }, function*() {
         const head = yield* liftResult(this.headAsset(key));
         if (!head) return yield* Effect.fail(new NotFoundError(`No asset found at key "${key}"`));
-        return this.buildAsset(key, {
-          size: head.size,
-          etag: head.etag,
-          contentType: head.contentType,
-          lastModified: head.lastModified,
-          filename: head.customMetadata['filename'],
-          customMetadata: head.customMetadata,
-        });
+        return this.assetFromHead(key, head);
       })
     );
   }
@@ -353,21 +376,61 @@ export class S3AssetsRepository extends AssetsRepository {
     );
   }
 
+  /**
+   * Rewrites the asset's headers by copying the object onto itself with
+   * `MetadataDirective: 'REPLACE'`. A replace keeps only the headers it is
+   * given, so every header `HeadObject` returned is sent back, with
+   * `mimeType`, `cacheControl` and `customMetadata` (which replaces the
+   * existing custom metadata; the stored `filename` is kept) applied on top.
+   * The copy is conditional on the ETag that was read, so a write in between
+   * fails with `ConflictError` instead of being overwritten.
+   */
   updateAsset(update: AssetUpdate): ContentiaTask.ContentiaTask<Asset> {
     return ContentiaTask.make<Asset>(() =>
       Effect.gen({ self: this }, function*() {
-        // Without a content body S3 can't atomically rewrite just headers —
-        // confirm the asset exists and return its current metadata.
-        // To actually rewrite the headers, callers should re-upload content.
+        if (update.mimeType !== undefined && this.allowedMimeTypes && !this.allowedMimeTypes.has(update.mimeType)) {
+          return yield* Effect.fail(new ForbiddenError(`Disallowed MIME type "${update.mimeType}"`));
+        }
         const head = yield* liftResult(this.headAsset(update.key));
         if (!head) return yield* Effect.fail(new NotFoundError(`No asset found at key "${update.key}"`));
-        return this.buildAsset(update.key, {
-          size: head.size,
-          etag: head.etag,
-          contentType: update.mimeType ?? head.contentType,
-          lastModified: head.lastModified,
-          customMetadata: { ...head.customMetadata, ...(update.customMetadata ?? {}) },
+        const changes = update.mimeType !== undefined || update.cacheControl !== undefined
+          || update.customMetadata !== undefined;
+        if (!changes) return this.assetFromHead(update.key, head);
+
+        const metadata: Record<string, string> = { ...(update.customMetadata ?? head.customMetadata) };
+        const filename = head.customMetadata['filename'];
+        if (filename !== undefined) metadata['filename'] = filename;
+        const fullKey = this.fullKey(update.key);
+        const headers = head.headers;
+        yield* Effect.tryPromise({
+          try: async () =>
+            this.client.send(
+              new this.commands.CopyObjectCommand({
+                Bucket: this.bucket,
+                Key: fullKey,
+                CopySource: `${this.bucket}/${encodeKey(fullKey)}`,
+                CopySourceIfMatch: head.etag,
+                MetadataDirective: 'REPLACE',
+                ContentType: update.mimeType ?? headers.ContentType,
+                CacheControl: update.cacheControl ?? headers.CacheControl,
+                ContentDisposition: headers.ContentDisposition,
+                ContentEncoding: headers.ContentEncoding,
+                ContentLanguage: headers.ContentLanguage,
+                Expires: headers.Expires,
+                Metadata: metadata,
+                // Passed through as read: S3 knows more values than the SDK-compatible unions list.
+                StorageClass: headers.StorageClass as S3AssetStorageClass | undefined,
+                ServerSideEncryption: headers.ServerSideEncryption as S3AssetServerSideEncryption | undefined,
+                SSEKMSKeyId: headers.SSEKMSKeyId,
+                BucketKeyEnabled: headers.BucketKeyEnabled,
+                WebsiteRedirectLocation: headers.WebsiteRedirectLocation,
+              }),
+            ),
+          catch: error => mapS3Error(error, update.key),
         });
+        const updated = yield* liftResult(this.headAsset(update.key));
+        if (!updated) return yield* Effect.fail(new NotFoundError(`No asset found at key "${update.key}"`));
+        return this.assetFromHead(update.key, updated);
       })
     );
   }
@@ -386,18 +449,27 @@ export class S3AssetsRepository extends AssetsRepository {
     );
   }
 
+  /**
+   * Deletes each key that exists. `DeleteObject` succeeds for a missing key,
+   * so each key is checked with `HeadObject` first: a missing key is skipped
+   * with a `NotFoundError`, and a failed check skips the key with its error.
+   */
   deleteAssets(keys: readonly string[]): ContentiaStream.ContentiaStream<string, DeleteAssetsDone> {
     return ContentiaStream.make<string, DeleteAssetsDone>(emit =>
       Effect.gen({ self: this }, function*() {
         let removed = 0;
         let skipped = 0;
         for (const key of keys) {
-          const result = yield* Effect.result(Effect.tryPromise({
-            try: async () =>
-              this.client.send(
-                new this.commands.DeleteObjectCommand({ Bucket: this.bucket, Key: this.fullKey(key) }),
-              ),
-            catch: error => mapS3Error(error, key),
+          const result = yield* Effect.result(Effect.gen({ self: this }, function*() {
+            const head = yield* liftResult(this.headAsset(key));
+            if (!head) return yield* Effect.fail(new NotFoundError(`No asset found at key "${key}"`));
+            yield* Effect.tryPromise({
+              try: async () =>
+                this.client.send(
+                  new this.commands.DeleteObjectCommand({ Bucket: this.bucket, Key: this.fullKey(key) }),
+                ),
+              catch: error => mapS3Error(error, key),
+            });
           }));
           if (Result.isFailure(result)) {
             yield* emit.recoverableError(result.failure);
@@ -497,21 +569,12 @@ export class S3AssetsRepository extends AssetsRepository {
   // -----------------------------------------------------------------------
 
   getResource(key: string, _options?: GetResourceOptions): ContentiaTask.ContentiaTask<ReadonlyArray<Resource>> {
-    return ContentiaTask.make<ReadonlyArray<Resource>>(() =>
+    return ContentiaTask.make<ReadonlyArray<Resource>>(emit =>
       Effect.gen({ self: this }, function*() {
-        const head = yield* Effect.result(liftResult(this.headAsset(key)));
-        if (Result.isSuccess(head) && head.success) {
-          const asset = this.buildAsset(key, {
-            size: head.success.size,
-            etag: head.success.etag,
-            contentType: head.success.contentType,
-            lastModified: head.success.lastModified,
-            customMetadata: head.success.customMetadata,
-          });
-          return [asset] as ReadonlyArray<Resource>;
-        }
-        // Fall through — maybe it's a folder.
-        const folder = yield* ContentiaTask.runValue(this.getFolder(key));
+        // A failed check propagates; only a missing object falls through to the folder lookup.
+        const head = yield* liftResult(this.headAsset(key));
+        if (head) return [this.assetFromHead(key, head)] as ReadonlyArray<Resource>;
+        const folder = yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
         return [folder] as ReadonlyArray<Resource>;
       })
     );

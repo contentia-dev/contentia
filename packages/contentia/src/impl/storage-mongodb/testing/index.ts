@@ -10,13 +10,24 @@ import {
 import { MongoStorageRepository } from '../mongodb-storage-repository.js';
 
 // ---------------------------------------------------------------------------
-// In-memory MongoDB mock — all state is local to each MockCollection instance
+// In-memory MongoDB fake — all state is local to each InMemoryMongoCollection
 // so every makeRepo() call gets a fully isolated store.
+//
+// The filter evaluator handles exactly the operator subset the repository
+// emits:
+//   - plain equality:                   {field: value}
+//   - null, which (as in MongoDB) also matches a missing field
+//   - $in / $eq / $ne:                   {field: {$in: [...]}}
+//   - implicit $and (multiple fields):  {f1: v1, f2: v2}
+//
+// The aggregation pipeline evaluator handles $match, $sort, $project
+// (exclusion only), $limit and $skip.
 // ---------------------------------------------------------------------------
 
 type Predicate = (doc: StorageDoc) => boolean;
 
 const valueMatches = (docVal: unknown, expected: unknown): boolean => {
+  if (expected === null) return docVal === null || docVal === undefined;
   if (expected && typeof expected === 'object' && !Array.isArray(expected)) {
     const ops = expected as Record<string, unknown>;
     for (const [op, opVal] of Object.entries(ops)) {
@@ -74,16 +85,21 @@ const evaluatePipeline = (docs: StorageDoc[], pipeline: PipelineStage[]): Storag
   return working;
 };
 
-class MockCollection implements MongoCollectionLike<StorageDoc> {
-  private readonly store = new Map<string, StorageDoc>();
+export class InMemoryMongoCollection implements MongoCollectionLike<StorageDoc> {
+  /** Documents keyed by `_id`. */
+  readonly store = new Map<string, StorageDoc>();
+  /** How many times each method was called. */
+  readonly calls = { findOne: 0, insertOne: 0, replaceOne: 0, deleteMany: 0, countDocuments: 0, aggregate: 0 };
 
   async findOne(filter: Filter): Promise<StorageDoc | null> {
+    this.calls.findOne += 1;
     const pred = makeFilterPredicate(filter);
     for (const doc of this.store.values()) if (pred(doc)) return { ...doc };
     return null;
   }
 
   async insertOne(doc: StorageDoc) {
+    this.calls.insertOne += 1;
     if (this.store.has(doc._id)) {
       const err = Object.assign(new Error(`E11000 duplicate key error: ${doc._id}`), { code: 11000 });
       throw err;
@@ -93,6 +109,7 @@ class MockCollection implements MongoCollectionLike<StorageDoc> {
   }
 
   async replaceOne(filter: Filter, doc: StorageDoc, options?: { upsert?: boolean }) {
+    this.calls.replaceOne += 1;
     const pred = makeFilterPredicate(filter);
     let matched = 0;
     for (const [id, d] of this.store) {
@@ -110,6 +127,7 @@ class MockCollection implements MongoCollectionLike<StorageDoc> {
   }
 
   async deleteMany(filter: Filter) {
+    this.calls.deleteMany += 1;
     const pred = makeFilterPredicate(filter);
     let deletedCount = 0;
     for (const [id, doc] of [...this.store]) {
@@ -122,6 +140,7 @@ class MockCollection implements MongoCollectionLike<StorageDoc> {
   }
 
   async countDocuments(filter: Filter): Promise<number> {
+    this.calls.countDocuments += 1;
     const pred = makeFilterPredicate(filter);
     let n = 0;
     for (const doc of this.store.values()) if (pred(doc)) n += 1;
@@ -129,6 +148,7 @@ class MockCollection implements MongoCollectionLike<StorageDoc> {
   }
 
   aggregate(pipeline: PipelineStage[]) {
+    this.calls.aggregate += 1;
     const snapshot = [...this.store.values()];
     return {
       async toArray() {
@@ -150,7 +170,7 @@ export const mongodbContractCase: StorageContractCase = {
   name: 'MongoStorageRepository',
   missingFolderBehavior: 'silent',
   async makeRepo(): Promise<MongoStorageRepository> {
-    const collection = new MockCollection();
+    const collection = new InMemoryMongoCollection();
     const dataSource = new MongoDataSource({ collection });
     return new MongoStorageRepository({
       dataSource,

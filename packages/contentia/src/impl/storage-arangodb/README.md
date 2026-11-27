@@ -3,8 +3,9 @@
 `contentia/storage/arangodb` is a `StorageRepository` on [ArangoDB](https://arangodb.com/), talking
 to its HTTP API over `fetch`. It runs anywhere `fetch` does.
 
-Objects and folders are documents in two document collections. Reads and deletes are AQL queries;
-the upsert and `createFolder` paths use the document endpoint directly.
+Objects and folders are documents in two document collections. Everything goes through AQL except
+`createOrUpdateObject`, which uses the document endpoint in replace mode, and folder reads by
+`_key`.
 
 ```bash
 pnpm add contentia
@@ -92,56 +93,77 @@ db.contentia_folders.ensureIndex({
   fields: ['path'],
   unique: true,
 });
+db.contentia_folders.ensureIndex({
+  type: 'persistent',
+  fields: ['parent'],
+});
 ```
 
+A missing collection fails every call with `InternalError`, not `NotFoundError`.
+
 `createObject` checks for an existing object before it inserts. The `(type, parent, name)` unique
-index covers the race between two concurrent creates: the second insert fails with errorNum 1210
-(`ERROR_ARANGO_UNIQUE_CONSTRAINT_VIOLATED`), which surfaces as `EntryAlreadyExistsError`.
+index and the `_key` cover the race between two concurrent creates: the second insert fails with
+errorNum 1210 (`ERROR_ARANGO_UNIQUE_CONSTRAINT_VIOLATED`), which surfaces as
+`EntryAlreadyExistsError`.
 
 ## `_key` encoding
 
 Arango `_key` values must match `[A-Za-z0-9_\-:.@()+,=;$!*'%]`, and `/` is reserved for `_id`
-(`collection/key`). The repository encodes `/` as `--`:
+(`collection/key`). The repository percent-encodes the path: every byte outside the allowed
+characters, plus `%` itself and `:` (reserved by SmartGraphs), is written as `%XX` in upper case
+hex. Two different paths never share a `_key`.
 
-| Contentia path   | `_key`             |
-| ---------------- | ------------------ |
-| `notes/hello.md` | `notes--hello.md`  |
-| `a/b/c/deep.md`  | `a--b--c--deep.md` |
+| Contentia path   | `_key`                   |
+| ---------------- | ------------------------ |
+| `notes/hello.md` | `notes%2Fhello.md`       |
+| `a/b/c/deep.md`  | `a%2Fb%2Fc%2Fdeep.md`    |
+| `a--b.md`        | `a--b.md`                |
+| `100%.md`        | `100%25.md`              |
+| `my notes/é.md`  | `my%20notes%2F%C3%A9.md` |
 
-`pathToKey` and `keyToPath` are exported. A path that already contains `--` maps to the same `_key`
-as its slashed form, so the two cannot coexist.
+`pathToKey` and `keyToPath` are exported. ArangoDB caps a `_key` at 254 bytes; a path whose encoded
+form is longer fails with errorNum 1221 (`ERROR_ARANGO_DOCUMENT_KEY_BAD`), as `InternalError`.
 
 ## Operation mapping
 
-| Contentia operation         | ArangoDB call(s)                                                             |
-| --------------------------- | ---------------------------------------------------------------------------- |
-| `getObject(key)`            | 1 × AQL `FOR … FILTER … LIMIT 1 RETURN`                                      |
-| `createObject(key, …)`      | 1 × probe + 1 × AQL `INSERT @doc INTO … RETURN NEW` + readback               |
-| `updateObject(key, …)`      | 1 × probe + 1 × AQL `UPDATE @key WITH @changes IN …` + readback              |
-| `createOrUpdateObject`      | 1 × probe + 1 × `POST /_api/document?overwriteMode=replace` + readback       |
-| `createFolder(key)`         | 1 × `POST /_api/document?overwriteMode=ignore` + readback                    |
-| `removeAtoms([k₁…kₙ])`      | n × probe + 1 × AQL `FOR … FILTER doc.path IN @paths REMOVE …` for the files |
-| `listAtomSummaries(folder)` | 2 × AQL `FOR … FILTER doc.parent == @parent RETURN doc` per folder level     |
-| `getCapabilities()`         | no I/O                                                                       |
+| Contentia operation         | ArangoDB call(s)                                                                                                     |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `getObject(key)`            | 1 × AQL `FOR … FILTER … LIMIT 1 RETURN`                                                                              |
+| `getAtom(key)`              | the `getObject` lookup, then `getFolder` if it is not an object                                                      |
+| `createObject(key, …)`      | 1 × lookup + 1 × folder AQL `INSERT … OPTIONS { overwriteMode: "ignore" }` + 1 × AQL `INSERT @doc INTO …` + readback |
+| `updateObject(key, …)`      | 1 × lookup + 1 × AQL `UPDATE … WITH @changes IN …` + readback                                                        |
+| `createOrUpdateObject`      | 1 × lookup + 1 × folder AQL insert + 1 × `POST /_api/document?overwriteMode=replace` + readback                      |
+| `createFolder(key)`         | 1 × folder AQL insert + readback                                                                                     |
+| `removeAtoms([k₁…kₙ])`      | a lookup per key, then 1 × AQL `FOR … FILTER doc.path IN @paths REMOVE …` for the objects                            |
+| `listAtomSummaries(folder)` | 2 × AQL `FOR … FILTER doc.parent == @parent RETURN doc` per folder level                                             |
+| `getCapabilities()`         | no I/O                                                                                                               |
 
 AQL responses come back as a cursor envelope (`{ result, hasMore, id, … }`). When `hasMore` is
 `true`, the data source follows the cursor with `POST /_api/cursor/{id}` until it is drained.
 
 ## Behaviour notes
 
-- **Atomic deletes.** All objects passed to `removeAtoms` are removed by one AQL query, and a single
-  AQL query runs as one transaction. Keys that match no object are looked up as folders: an empty
-  folder document is removed with its own query, a folder document with children is skipped with a
-  recoverable `ForbiddenError`, and anything else is skipped with a recoverable `NotFoundError`.
-- **Folders.** Listings show folders that have a document in the folder collection. `createObject`
-  does not create one for its parent, so use `createFolder` for every folder that should appear in a
-  listing. `getFolder` also succeeds for a folder with no document as long as an object sits
-  directly inside it.
-- **`revisionId`** is the document's `_rev`. Writes are unconditional: the repository sends no
-  `If-Match`, so the last writer wins.
-- **Errors.** HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, 404 → `NotFoundError`, 409
-  or errorNum 1210 → `EntryAlreadyExistsError`, 429 → `TooManyRequestsError`, 5xx or an unreachable
-  server → `ServiceUnavailableError`, anything else → `InternalError`.
+- **Folders.** Writing an object writes a folder document for every folder above it, in one AQL
+  query that leaves existing ones alone, so `createObject('a/b/c')` makes `a` and `a/b` show up in
+  listings. `createFolder` does the same for the folder and the folders above it. `getFolder` also
+  succeeds for a folder with no document while something sits directly inside it.
+- **Deletes.** `removeAtoms` resolves every key before it deletes anything, and a failed lookup
+  fails the whole call. All objects are removed by one AQL query, which runs as one transaction;
+  only the documents it reports back count as removed. A key that is not an object is treated as a
+  folder: one with an object or folder in it is skipped with a recoverable `ForbiddenError`, an
+  empty folder document is removed with its own query, and anything else is skipped with a
+  recoverable `NotFoundError`.
+- **`revisionId`** is the document's `_rev`, which ArangoDB changes on every write. Pass it back as
+  `metadata.revisionId` to `updateObject` and the update sends it as `_rev` with
+  `ignoreRevs: false`: if the document changed in the meantime, the update fails with
+  `VersionMismatchError`. Without a `revisionId` the last writer wins.
+- **Errors.** The ArangoDB `errorNum` decides first: 1210 → `EntryAlreadyExistsError`, 1200
+  (`ERROR_ARANGO_CONFLICT`) → `VersionMismatchError`, 1202 (`ERROR_ARANGO_DOCUMENT_NOT_FOUND`) →
+  `NotFoundError`. Otherwise HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, any other 404
+  (a missing collection or database) → `InternalError`, any other 409 → `ConflictError`, 429 →
+  `TooManyRequestsError`, 410, 5xx or an unreachable server → `ServiceUnavailableError`, and
+  anything else, including an unreadable response, → `InternalError`. A lookup that fails never
+  reads as "not found".
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full listing. Cursor
   pagination and `subscribeChanges` are not supported.
 
@@ -149,4 +171,5 @@ AQL responses come back as a cursor envelope (`{ result, hasMore, id, … }`). W
 
 - No graph edges. Folders are linked to their contents by a `parent` field, not edge collections.
 - No transactions spanning several AQL queries. Each query is its own transaction; ArangoDB's
-  streaming transactions (`POST /_api/transaction/begin`) are not used.
+  streaming transactions (`POST /_api/transaction/begin`) are not used. Writing the folders above an
+  object and the object itself are two queries.

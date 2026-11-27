@@ -48,31 +48,36 @@ await repo.createObject({ type: 'object', key: 'notes/hello', content: { body: '
 
 ### Index setup and API key
 
-On first use, the repository creates the index with primary key `id` if it doesn't exist, and sets
-its filterable attributes to `type`, `parent`, `name` and `extension`. The API key therefore needs
-the `indexes.get`, `indexes.create` and `settings.update` actions as well as `documents.get`,
-`documents.add`, `documents.delete`, `search` and `tasks.get`.
+On first use, the repository creates the index with primary key `id` if it doesn't exist (another
+client creating it first is fine), and sets its filterable attributes to `type`, `parent`, `name`
+and `extension`. The API key therefore needs the `indexes.get`, `indexes.create` and
+`settings.update` actions as well as `documents.get`, `documents.add`, `documents.delete` and
+`tasks.get`.
 
 ## Document shape
 
 ```json
 {
-  "id": "file:notes/hello.md",
+  "id": "f_bm90ZXMvaGVsbG8ubWQ",
   "type": "file",
   "parent": "notes",
   "name": "hello",
+  "path": "notes/hello.md",
   "extension": "md",
   "content": "...",
+  "revision": "…",
   "createdAt": "2026-…",
   "updatedAt": "2026-…"
 }
 ```
 
-A folder document has `"id": "folder:notes"`, `"type": "folder"`, `parent`, `name` and the two
-timestamps, without `extension` or `content`.
+A Meilisearch id may only hold `A-Z a-z 0-9 - _` and at most 511 bytes, so the id is `f_` (file) or
+`d_` (folder) followed by the path in unpadded base64url. A path too long for that fails with
+`BadRequestError`. A folder document has `"type": "folder"`, `parent`, `name`, `path` and the two
+timestamps, without `extension`, `content` or `revision`. Entries at the root have `"parent": "/"`.
 
-Lookups and listings are searches with Meilisearch's filter syntax
-(`type = "file" AND parent = "notes" AND name = "hello"`). `eqFilter`, `andFilter` and
+Objects and folders are looked up by id. Listings page through `POST /indexes/{uid}/documents/fetch`
+with Meilisearch's filter syntax (`parent = "notes"`). `eqFilter`, `andFilter` and
 `escapeFilterString` are exported for your own queries.
 
 ## Behaviour notes
@@ -81,17 +86,21 @@ Lookups and listings are searches with Meilisearch's filter syntax
   uid. `MeiliDataSource` polls `GET /tasks/{uid}` until the task succeeds, fails or is canceled, or
   until `taskTimeoutMs` passes, so a write has been applied when the repository call returns.
 - **Timestamps and revisions.** `createdAt` and `updatedAt` are stored on the document; `createdAt`
-  survives updates. `metadata.revisionId` is the document's `updatedAt`.
-- **Folders.** A folder exists if it has a folder document or any document has it as `parent`.
-  Creating an object doesn't create documents for its ancestors, so a folder only appears in its
-  parent's listing after `createFolder`. Listing a folder that doesn't exist completes empty, with
-  no warning.
-- **Listing size.** Each folder level is one search with `limit: 1000`, so a folder lists at most
-  1000 direct children.
+  survives updates. `metadata.revisionId` is the document's `revision`, a random token written with
+  every write.
+- **Folders.** Creating an object or a folder also writes a folder document for every ancestor that
+  doesn't have one, so `a/b/leaf` makes `a` and `a/b` show up in listings and `getFolder`.
+  `createFolder` on an existing folder writes nothing. Listing a folder that doesn't exist completes
+  empty, with no warning.
+- **Complete listings.** Each folder level pages through `documents/fetch` 1000 documents at a time
+  until a page comes back short. Search would stop at the index's `pagination.maxTotalHits` (1000 by
+  default); `documents/fetch` isn't capped. Filters compare strings case-insensitively, so a listing
+  keeps only documents whose `parent` matches exactly.
 - **Deletes.** `removeAtoms` looks each key up, then deletes all of them with one
-  `POST /indexes/{uid}/documents/delete-batch` task. Missing keys are skipped with a recoverable
-  `NotFoundError`. Only objects are resolved, so a folder key is reported as missing.
-- **Capabilities.** Pagination is in-memory offset/page slicing over the search results. Cursor
+  `POST /indexes/{uid}/documents/delete-batch` task. A folder is deleted only when it has no
+  children; a non-empty folder is skipped with a recoverable `ForbiddenError`, and a missing key
+  with a recoverable `NotFoundError`. Deleting an object leaves its folders in place.
+- **Capabilities.** Pagination is in-memory offset/page slicing over the full listing. Cursor
   pagination and `subscribeChanges` are not supported.
 
 ## Errors
@@ -105,11 +114,10 @@ Lookups and listings are searches with Meilisearch's filter syntax
 | 409                                        | `EntryAlreadyExistsError` |
 | 429                                        | `TooManyRequestsError`    |
 | 5xx                                        | `ServiceUnavailableError` |
-| other non-2xx                              | `InternalError`           |
+| other non-2xx, or a body that isn't JSON   | `InternalError`           |
 | task failed with an `*already_exists` code | `EntryAlreadyExistsError` |
 | task failed otherwise, or canceled         | `InternalError`           |
 | task still running after `taskTimeoutMs`   | `ServiceUnavailableError` |
 
-The object lookup behind `getObject`, `updateObject` and `removeAtoms` treats a failed search as a
-missing document, so a search error there surfaces as `NotFoundError`. `getAtom` on a key that is
-neither an object nor a folder fails with `BadRequestError`.
+`getObject`, `getFolder` and `getAtom` fail with `NotFoundError` only when nothing exists at the
+key. A failed lookup fails them with its own error, and `createObject` does not write after one.

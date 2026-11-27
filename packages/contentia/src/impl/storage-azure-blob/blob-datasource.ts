@@ -205,32 +205,46 @@ export class AzureBlobDataSource {
     return key;
   }
 
-  /** Try each registered extension and return the first that exists on-bucket. */
-  private async resolveKeyWithExtension(key: string): Promise<string | null> {
+  /**
+   * Try each registered extension and return the first blob that exists, as
+   * its full name and extension. `null` means no blob exists; a failed probe
+   * is returned as its mapped error, never as `null`.
+   */
+  private async findBlob(key: string): Promise<ContentiaResult<{ name: string, extension: string } | null>> {
     const base = this.stripExtension(trimSlashes(key));
-    for (const ext of this.availableExtensions) {
-      const candidate = this.fullKey(`${base}.${ext}`);
-      const exists = await this.ops.exists(candidate);
-      if (exists) return candidate;
+    for (const extension of this.availableExtensions) {
+      const name = this.fullKey(`${base}.${extension}`);
+      try {
+        if (await this.ops.exists(name)) return Result.succeed({ name, extension });
+      } catch (error) {
+        return Result.fail(mapAzureError(error, key));
+      }
     }
-    return null;
+    return Result.succeed(null);
   }
 
-  async findExistingObjectExtension(key: string): Promise<string | null> {
-    const base = this.stripExtension(trimSlashes(key));
-    for (const ext of this.availableExtensions) {
-      const exists = await this.ops.exists(this.fullKey(`${base}.${ext}`));
-      if (exists) return ext;
-    }
-    return null;
+  /** The full blob name stored for `key`, `null` if there is none. */
+  private async resolveKeyWithExtension(key: string): Promise<ContentiaResult<string | null>> {
+    const found = await this.findBlob(key);
+    if (Result.isFailure(found)) return Result.fail(found.failure);
+    return Result.succeed(found.success?.name ?? null);
+  }
+
+  /** The extension of the blob stored for `key`, `null` if there is none. */
+  async findExistingObjectExtension(key: string): Promise<ContentiaResult<string | null>> {
+    const found = await this.findBlob(key);
+    if (Result.isFailure(found)) return Result.fail(found.failure);
+    return Result.succeed(found.success?.extension ?? null);
   }
 
   async getObjectContents(
     key: string,
   ): Promise<ContentiaResult<{ content: string, key: string, extension: string }>> {
+    const found = await this.resolveKeyWithExtension(key);
+    if (Result.isFailure(found)) return Result.fail(found.failure);
+    const resolved = found.success;
+    if (!resolved) return Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
     try {
-      const resolved = await this.resolveKeyWithExtension(key);
-      if (!resolved) return Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
       const content = await this.ops.download(resolved);
       const lastDot = resolved.lastIndexOf('.');
       const extension = lastDot > 0 ? resolved.slice(lastDot + 1) : '';
@@ -253,9 +267,11 @@ export class AzureBlobDataSource {
       etag: string,
     }>
   > {
+    const found = await this.resolveKeyWithExtension(key);
+    if (Result.isFailure(found)) return Result.fail(found.failure);
+    const resolved = found.success;
+    if (!resolved) return Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
     try {
-      const resolved = await this.resolveKeyWithExtension(key);
-      if (!resolved) return Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
       const props = await this.ops.getProperties(resolved);
       if (!props) return Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
       const lastDot = resolved.lastIndexOf('.');
@@ -328,12 +344,17 @@ export class AzureBlobDataSource {
 
   async *deleteObjects(keys: readonly string[]): AsyncGenerator<ContentiaResult<string>> {
     for (const key of keys) {
+      const found = await this.resolveKeyWithExtension(key);
+      if (Result.isFailure(found)) {
+        yield Result.fail(found.failure);
+        continue;
+      }
+      const resolved = found.success;
+      if (!resolved) {
+        yield Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
+        continue;
+      }
       try {
-        const resolved = await this.resolveKeyWithExtension(key);
-        if (!resolved) {
-          yield Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
-          continue;
-        }
         await this.ops.delete(resolved);
         yield Result.succeed(this.stripExtension(this.relativeKey(resolved)));
       } catch (error) {
@@ -342,18 +363,22 @@ export class AzureBlobDataSource {
     }
   }
 
-  async isFile(key: string): Promise<boolean> {
-    return (await this.resolveKeyWithExtension(key)) !== null;
+  /** Whether a blob exists for `key`. A failed probe is returned as its mapped error. */
+  async isFile(key: string): Promise<ContentiaResult<boolean>> {
+    const resolved = await this.resolveKeyWithExtension(key);
+    if (Result.isFailure(resolved)) return Result.fail(resolved.failure);
+    return Result.succeed(resolved.success !== null);
   }
 
-  async isDirectory(key: string): Promise<boolean> {
+  /** Whether anything exists under `<key>/`. A failed listing is returned as its mapped error. */
+  async isDirectory(key: string): Promise<ContentiaResult<boolean>> {
     const prefix = this.fullKey(key);
     const search = prefix === '' ? '' : `${prefix}/`;
     try {
-      for await (const _ of this.ops.listByHierarchy(search, '/')) return true;
-      return false;
-    } catch {
-      return false;
+      for await (const _ of this.ops.listByHierarchy(search, '/')) return Result.succeed(true);
+      return Result.succeed(false);
+    } catch (error) {
+      return Result.fail(mapAzureError(error, key || '<root>'));
     }
   }
 }

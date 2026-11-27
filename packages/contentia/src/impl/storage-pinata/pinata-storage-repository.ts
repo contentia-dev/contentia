@@ -38,12 +38,7 @@ import {
 } from 'contentia/storage';
 
 import { unsupportedChanges } from 'contentia/storage';
-import {
-  PinataDataSource,
-  type PinataDataSourceOptions,
-  type PinataKeyValues,
-  type PinataPinRow,
-} from './pinata-datasource.js';
+import { PinataDataSource, type PinataDataSourceOptions, type PinataPinRow } from './pinata-datasource.js';
 
 export interface PinataStorageRepositoryOptions extends PinataDataSourceOptions {
   readonly serializerRegistry: StorageSerializerRegistry;
@@ -196,7 +191,6 @@ export class PinataStorageRepository extends StorageRepository {
     const segments = trimmed.split('/');
     for (let i = 0; i < segments.length; i++) {
       const ancestorParent = segments.slice(0, i).join('/');
-      const ancestorName = segments[i];
       const ancestorPath = segments.slice(0, i + 1).join('/');
       const existing = await this.findFolder(ancestorPath);
       if (Result.isFailure(existing)) return Result.fail(existing.failure);

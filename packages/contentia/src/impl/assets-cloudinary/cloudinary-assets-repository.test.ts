@@ -1,13 +1,36 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import { runAssetsRepositoryContract } from 'contentia/assets/testing';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  InternalError,
+  NotFoundError,
+  NotImplementedError,
+  ServiceUnavailableError,
+} from 'contentia/core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { CloudinaryAssetsRepository, DEFAULT_VARIATIONS } from './cloudinary-assets-repository.js';
 import { signParams } from './cloudinary-datasource.js';
 
 // ---------------------------------------------------------------------------
-// In-memory Cloudinary mock — verifies signatures and folder semantics for
-// the subset of the API the repository touches: signed upload, admin
-// resource get/list/delete, folder CRUD.
+// In-memory Cloudinary behind `fetch`, for the part of the API the repository
+// uses, in the request forms Cloudinary documents (fixed folder mode):
+//
+//   POST   /<cloud>/image/upload                 signed upload; refuses an
+//                                                 existing id with overwrite=false
+//   GET    /<cloud>/resources/image/upload/<id>  one resource; 404 when missing
+//   GET    /<cloud>/resources/image/upload       list; `prefix` is a plain string
+//                                                 prefix, max_results default 10,
+//                                                 max 500, paged by next_cursor
+//   DELETE /<cloud>/resources/image/upload       form body `public_ids[]`, at
+//                                                 most 100; a verdict per id
+//   GET    /<cloud>/folders[/<path>]             root folders, or subfolders
+//                                                 (max_results default 10, max 500)
+//   POST / DELETE /<cloud>/folders/<path>        create / delete an empty folder
+//
+// Public ids and folder paths go in the URL with literal `/`, as in
+// Cloudinary's docs and SDKs; an encoded `%2F` is refused. Anything else
+// answers 501, so a datasource change that relies on more of the API fails.
 // ---------------------------------------------------------------------------
 
 interface StoredResource {
@@ -32,14 +55,29 @@ const DELIVERY_URL = 'https://mock-res.cloudinary.test';
 const createMockCloudinary = () => {
   const resources = new Map<string, StoredResource>();
   const folders = new Set<string>(['']); // root always exists
+  const requests: Array<{ method: string, url: URL, body: string }> = [];
   let versionCounter = 1000;
 
   const json = (body: unknown, init?: ResponseInit) =>
     new Response(JSON.stringify(body), { ...init, headers: { 'Content-Type': 'application/json' } });
+  const apiError = (status: number, message: string) => json({ error: { message } }, { status });
+
+  /** One page of `items` per the Admin API's `max_results` / `next_cursor` rules. */
+  const paginate = <T>(items: T[], url: URL): { page: T[], next_cursor?: string } | Response => {
+    const max = Number(url.searchParams.get('max_results') ?? '10');
+    if (!Number.isInteger(max) || max < 1 || max > 500) return apiError(400, 'max_results must be 1-500');
+    const start = Number(url.searchParams.get('next_cursor') ?? '0');
+    const page = items.slice(start, start + max);
+    return start + max < items.length ? { page, next_cursor: String(start + max) } : { page };
+  };
+
+  /** Decode a URL path tail with literal `/` separators; `null` for an encoded `%2F`. */
+  const decodePath = (tail: string): string | null =>
+    /%2f/i.test(tail) ? null : tail.split('/').map(decodeURIComponent).join('/');
 
   const directSubfolders = (parent: string): Array<{ name: string, path: string }> => {
     const out: Array<{ name: string, path: string }> = [];
-    for (const p of folders) {
+    for (const p of [...folders].sort()) {
       if (p === '' || p === parent) continue;
       const trimmedParent = parent === '' ? '' : `${parent}/`;
       if (!p.startsWith(trimmedParent)) continue;
@@ -50,17 +88,24 @@ const createMockCloudinary = () => {
     return out;
   };
 
+  const addFolders = (path: string) => {
+    const segments = path.split('/');
+    for (let i = 1; i <= segments.length; i++) folders.add(segments.slice(0, i).join('/'));
+  };
+
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
     const path = url.pathname;
     const method = (init?.method ?? 'GET').toUpperCase();
+    const body = typeof init?.body === 'string' ? init.body : '';
+    requests.push({ method, url, body });
     const cloudPrefix = `/v1_1/${CLOUD}`;
-    if (!path.startsWith(cloudPrefix)) return new Response('{"error":"bad cloud"}', { status: 400 });
+    if (!path.startsWith(cloudPrefix)) return apiError(400, 'bad cloud');
     const rest = path.slice(cloudPrefix.length);
 
     // ---- Signed upload --------------------------------------------------
     if (rest === '/image/upload' && method === 'POST') {
-      const form = new URLSearchParams((init?.body as string) ?? '');
+      const form = new URLSearchParams(body);
       // Reconstruct the signable subset and verify the signature client-side.
       const signable: Record<string, string> = {};
       for (const [k, v] of form) {
@@ -68,18 +113,12 @@ const createMockCloudinary = () => {
         signable[k] = v;
       }
       const expected = await signParams(signable, API_SECRET);
-      if (expected !== form.get('signature')) {
-        return json({ error: { message: 'invalid signature' } }, { status: 401 });
-      }
+      if (expected !== form.get('signature')) return apiError(401, 'invalid signature');
       const publicId = form.get('public_id')!;
       const overwrite = form.get('overwrite') !== 'false';
-      if (resources.has(publicId) && !overwrite) {
-        return json({ error: { message: 'Resource already exists' } }, { status: 400 });
-      }
-      const body = form.get('file') ?? '';
-      const dataPayload = body.startsWith('data:')
-        ? body.slice(body.indexOf(',') + 1)
-        : body;
+      if (resources.has(publicId) && !overwrite) return apiError(400, 'Resource already exists');
+      const file = form.get('file') ?? '';
+      const dataPayload = file.startsWith('data:') ? file.slice(file.indexOf(',') + 1) : file;
       versionCounter += 1;
       const resource: StoredResource = {
         public_id: publicId,
@@ -94,46 +133,41 @@ const createMockCloudinary = () => {
         etag: `etag-${versionCounter}`,
       };
       resources.set(publicId, resource);
-      // Cloudinary auto-creates ancestor folders when an upload's public_id
-      // contains `/`. Mirror that here so listings include the implicit folders.
-      const segments = publicId.split('/').slice(0, -1);
-      for (let i = 1; i <= segments.length; i++) {
-        folders.add(segments.slice(0, i).join('/'));
-      }
+      // In fixed folder mode an upload whose public_id contains `/` creates the ancestor folders.
+      const parent = publicId.split('/').slice(0, -1).join('/');
+      if (parent !== '') addFolders(parent);
       return json(resource);
+    }
+
+    // ---- Admin: list resources / bulk delete ---------------------------
+    if (rest === '/resources/image/upload' && method === 'GET') {
+      const prefix = url.searchParams.get('prefix') ?? '';
+      const matched = [...resources.values()]
+        .filter(r => r.public_id.startsWith(prefix))
+        .sort((a, b) => (a.public_id < b.public_id ? -1 : 1));
+      const paged = paginate(matched, url);
+      if (paged instanceof Response) return paged;
+      return json({ resources: paged.page, next_cursor: paged.next_cursor });
+    }
+    if (rest === '/resources/image/upload' && method === 'DELETE') {
+      const ids = new URLSearchParams(body).getAll('public_ids[]');
+      if (ids.length === 0) return apiError(400, 'Must specify public_ids, prefix or all');
+      if (ids.length > 100) return apiError(400, 'Too many public_ids (maximum 100)');
+      const deleted: Record<string, string> = {};
+      for (const id of ids) {
+        deleted[id] = resources.delete(id) ? 'deleted' : 'not_found';
+      }
+      return json({ deleted, partial: false });
     }
 
     // ---- Admin: single resource ---------------------------------------
     const singleMatch = rest.match(/^\/resources\/image\/upload\/(.+)$/);
     if (singleMatch && method === 'GET') {
-      const id = decodeURIComponent(singleMatch[1]);
+      const id = decodePath(singleMatch[1]);
+      if (id === null) return apiError(400, 'Invalid public_id path');
       const resource = resources.get(id);
-      if (!resource) return json({ error: { message: 'Not found' } }, { status: 404 });
+      if (!resource) return apiError(404, `Resource not found - ${id}`);
       return json(resource);
-    }
-
-    // ---- Admin: bulk delete -------------------------------------------
-    if (rest === '/resources/image/upload' && method === 'DELETE') {
-      const result: Record<string, string> = {};
-      for (const id of url.searchParams.getAll('public_ids[]')) {
-        if (resources.has(id)) {
-          resources.delete(id);
-          result[id] = 'deleted';
-        } else {
-          result[id] = 'not_found';
-        }
-      }
-      return json({ deleted: result });
-    }
-
-    // ---- Admin: list resources ----------------------------------------
-    if (rest === '/resources/image' && method === 'GET') {
-      const prefix = url.searchParams.get('prefix') ?? '';
-      const all = [...resources.values()];
-      const matched = prefix === ''
-        ? all
-        : all.filter(r => r.public_id === prefix || r.public_id.startsWith(`${prefix}/`));
-      return json({ resources: matched });
     }
 
     // ---- Admin: folders -----------------------------------------------
@@ -141,33 +175,30 @@ const createMockCloudinary = () => {
       return json({ folders: directSubfolders('') });
     }
     const folderMatch = rest.match(/^\/folders\/(.+)$/);
-    if (folderMatch && method === 'GET') {
-      const path = decodeURIComponent(folderMatch[1]);
-      if (!folders.has(path)) return json({ error: { message: 'Not found' } }, { status: 404 });
-      return json({ folders: directSubfolders(path) });
+    const folderPath = folderMatch ? decodePath(folderMatch[1]) : null;
+    if (folderMatch && folderPath === null) return apiError(400, 'Invalid folder path');
+    if (folderPath !== null && method === 'GET') {
+      if (!folders.has(folderPath)) return apiError(404, `Can't find folder with path ${folderPath}`);
+      const paged = paginate(directSubfolders(folderPath), url);
+      if (paged instanceof Response) return paged;
+      return json({ folders: paged.page, next_cursor: paged.next_cursor });
     }
-    if (folderMatch && method === 'POST') {
-      const path = decodeURIComponent(folderMatch[1]);
-      // Auto-create ancestor folders for parity with Cloudinary's behaviour.
-      const segments = path.split('/');
-      for (let i = 1; i <= segments.length; i++) {
-        folders.add(segments.slice(0, i).join('/'));
-      }
-      return json({ success: true });
+    if (folderPath !== null && method === 'POST') {
+      addFolders(folderPath);
+      return json({ success: true, path: folderPath, name: folderPath.split('/').pop() });
     }
-    if (folderMatch && method === 'DELETE') {
-      const path = decodeURIComponent(folderMatch[1]);
-      const hasChildren = [...folders].some(p => p !== path && p.startsWith(`${path}/`))
-        || [...resources.keys()].some(p => p.startsWith(`${path}/`));
-      if (hasChildren) return json({ error: { message: 'Folder not empty' } }, { status: 409 });
-      folders.delete(path);
-      return json({ success: true });
+    if (folderPath !== null && method === 'DELETE') {
+      const hasChildren = [...folders].some(p => p !== folderPath && p.startsWith(`${folderPath}/`))
+        || [...resources.keys()].some(p => p.startsWith(`${folderPath}/`));
+      if (hasChildren) return apiError(409, 'Folder is not empty');
+      folders.delete(folderPath);
+      return json({ deleted: [folderPath] });
     }
 
     return new Response(`{"unhandled":"${method} ${path}"}`, { status: 501 });
   };
 
-  return { resources, folders, fetch: fetchImpl };
+  return { resources, folders, requests, fetch: fetchImpl };
 };
 
 // ---------------------------------------------------------------------------
@@ -185,13 +216,47 @@ afterEach(() => {
   mock.folders.add('');
 });
 
-const makeRepo = () =>
+const repoOn = (fetchImpl: typeof fetch) =>
   new CloudinaryAssetsRepository({
     auth: { cloudName: CLOUD, apiKey: API_KEY, apiSecret: API_SECRET },
     apiUrl: API_URL,
     deliveryUrl: DELIVERY_URL,
-    fetch: mock.fetch,
+    fetch: fetchImpl,
   });
+
+const makeRepo = () => repoOn(mock.fetch);
+
+/** `mock.fetch`, answering `respond(...)` instead whenever it returns a response. */
+const intercept = (respond: (method: string, url: URL) => Response | undefined): typeof fetch => async (input, init) =>
+  respond((init?.method ?? 'GET').toUpperCase(), new URL(String(input))) ?? mock.fetch(input, init);
+
+runAssetsRepositoryContract({
+  name: 'CloudinaryAssetsRepository (in-memory Cloudinary)',
+  makeRepo: () => repoOn(createMockCloudinary().fetch),
+  // updateAsset fails with NotImplementedError; see its tests below.
+  skip: ['updateAsset'],
+});
+
+/** Store a resource (and its folders) directly, bypassing the API. */
+const seedResource = (publicId: string) => {
+  mock.resources.set(publicId, {
+    public_id: publicId,
+    format: 'png',
+    resource_type: 'image',
+    type: 'upload',
+    version: 1,
+    bytes: 1,
+    width: 1,
+    height: 1,
+    created_at: '2026-01-01T00:00:00Z',
+    etag: `etag-${publicId}`,
+  });
+  const segments = publicId.split('/').slice(0, -1);
+  for (let i = 1; i <= segments.length; i++) mock.folders.add(segments.slice(0, i).join('/'));
+};
+
+const deleteRequests = () =>
+  mock.requests.filter(r => r.method === 'DELETE' && r.url.pathname.endsWith('/resources/image/upload'));
 
 const samplePng = (): Uint8Array => {
   // Tiny PNG header so the payload has a recognisable shape, but the mock
@@ -265,6 +330,97 @@ describe('CloudinaryAssetsRepository asset operations', () => {
     expect(collected.done.skipped).toBe(1);
     expect(collected.recoverableErrors).toHaveLength(1);
     expect(collected.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+  });
+});
+
+describe('CloudinaryAssetsRepository deletes', () => {
+  it('deleteAssets sends at most 100 public ids per request', async () => {
+    const keys = Array.from({ length: 150 }, (_, i) => `bulk/${String(i).padStart(3, '0')}`);
+    for (const key of keys) seedResource(key);
+
+    const collected = await ContentiaStream.runPromiseCollect(makeRepo().deleteAssets(keys));
+    expect(collected.done).toEqual({ removed: 150, skipped: 0 });
+    expect(mock.resources.size).toBe(0);
+    expect(deleteRequests().map(r => new URLSearchParams(r.body).getAll('public_ids[]').length)).toEqual([100, 50]);
+  });
+
+  it('deleteAssets reports a failed request once and skips only its keys', async () => {
+    const keys = Array.from({ length: 103 }, (_, i) => `bulk/${String(i).padStart(3, '0')}`);
+    for (const key of keys) seedResource(key);
+    let calls = 0;
+    const repo = repoOn(
+      intercept(method =>
+        method === 'DELETE' && ++calls === 2 ? new Response('upstream down', { status: 503 }) : undefined
+      ),
+    );
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.deleteAssets(keys));
+    expect(collected.done).toEqual({ removed: 100, skipped: 3 });
+    expect(collected.recoverableErrors).toHaveLength(1);
+    expect(collected.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+    expect([...mock.resources.keys()].sort()).toEqual(keys.slice(100));
+  });
+
+  it('deleteAssets skips a key Cloudinary does not confirm with an InternalError', async () => {
+    const repo = repoOn(intercept(method =>
+      method === 'DELETE'
+        ? new Response(JSON.stringify({ deleted: { a: 'queued' } }), { status: 200 })
+        : undefined
+    ));
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.deleteAssets(['a', 'b']));
+    expect(collected.done).toEqual({ removed: 0, skipped: 2 });
+    expect(collected.recoverableErrors).toHaveLength(2);
+    for (const error of collected.recoverableErrors) expect(error).toBeInstanceOf(InternalError);
+  });
+
+  it('deleteAsset treats a missing asset as deleted, and an unconfirmed delete as an InternalError', async () => {
+    await ContentiaTask.runPromise(makeRepo().deleteAsset('never-existed'));
+
+    const repo = repoOn(
+      intercept(method =>
+        method === 'DELETE' ? new Response(JSON.stringify({ deleted: {} }), { status: 200 }) : undefined
+      ),
+    );
+    await expect(ContentiaTask.runPromise(repo.deleteAsset('a'))).rejects.toBeInstanceOf(InternalError);
+  });
+});
+
+describe('CloudinaryAssetsRepository lookups and updates', () => {
+  it('sends public ids and folder paths with literal slashes', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(
+      repo.createAsset({ key: 'photos/sub/hero', content: samplePng(), mimeType: 'image/png' }),
+    );
+
+    expect((await ContentiaTask.runPromise(repo.getAsset('photos/sub/hero'))).key).toBe('photos/sub/hero');
+    expect((await ContentiaTask.runPromise(repo.getFolder('photos/sub'))).key).toBe('photos/sub');
+    const paths = mock.requests.filter(r => r.method === 'GET').map(r => r.url.pathname);
+    expect(paths).toContain(`/v1_1/${CLOUD}/resources/image/upload/photos/sub/hero`);
+    expect(paths).toContain(`/v1_1/${CLOUD}/folders/photos/sub`);
+  });
+
+  it('getResource propagates a failed lookup instead of falling back to folders', async () => {
+    seedResource('photo');
+    const repo = repoOn(
+      intercept((method, url) =>
+        method === 'GET' && url.pathname.endsWith('/resources/image/upload/photo')
+          ? new Response('upstream down', { status: 503 })
+          : undefined
+      ),
+    );
+
+    await expect(ContentiaTask.runPromise(repo.getResource('photo'))).rejects.toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('updateAsset fails with NotImplementedError without sending a request', async () => {
+    seedResource('photo');
+    const before = mock.requests.length;
+
+    await expect(
+      ContentiaTask.runPromise(makeRepo().updateAsset({ key: 'photo', customMetadata: { alt: 'x' } })),
+    ).rejects.toBeInstanceOf(NotImplementedError);
+    expect(mock.requests.length).toBe(before);
   });
 });
 
@@ -352,6 +508,33 @@ describe('CloudinaryAssetsRepository folders + listing', () => {
     expect(types['photos/hero']).toBe('asset');
     expect(types['photos/sub']).toBe('folder');
     expect(types['photos/sub/nested']).toBeUndefined(); // nested asset is filtered out
+  });
+
+  it("listResources keeps only the folder's own children, not ids that merely start with its name", async () => {
+    seedResource('photos/hero');
+    seedResource('photos-hero');
+    seedResource('photosynthesis/leaf');
+
+    const collected = await ContentiaStream.runPromiseCollect(
+      makeRepo().listResources('photos', { pagination: { offset: 0, limit: 100 }, depth: 1 }),
+    );
+
+    expect(collected.data.map(r => r.key)).toEqual(['photos/hero']);
+    const list = mock.requests.find(r => r.method === 'GET' && r.url.pathname.endsWith('/resources/image/upload'));
+    expect(list?.url.searchParams.get('prefix')).toBe('photos/');
+  });
+
+  it('listResources returns every subfolder and resource, across pages', async () => {
+    for (let i = 0; i < 12; i++) mock.folders.add(`photos/album-${String(i).padStart(2, '0')}`);
+    for (let i = 0; i < 501; i++) seedResource(`photos/${String(i).padStart(3, '0')}`);
+
+    const collected = await ContentiaStream.runPromiseCollect(
+      makeRepo().listResources('photos', { pagination: { offset: 0, limit: 1000 }, depth: 1 }),
+    );
+
+    expect(collected.done.total).toBe(513);
+    expect(collected.data.filter(r => r.type === 'folder')).toHaveLength(12);
+    expect(collected.data.filter(r => r.type === 'asset')).toHaveLength(501);
   });
 
   it('listResources on a missing folder surfaces a recoverable NotFoundError', async () => {

@@ -1,6 +1,6 @@
 import * as Result from 'effect/Result';
 
-import type { ContentiaResult } from 'contentia/core';
+import type { ContentiaError, ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
   EntryAlreadyExistsError,
@@ -9,6 +9,7 @@ import {
   NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
+  VersionMismatchError,
 } from 'contentia/core';
 
 // ---------------------------------------------------------------------------
@@ -128,6 +129,8 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
     case 409:
       // `nameAlreadyExists` is the canonical conflict code on PUT/POST.
       return Result.fail(new EntryAlreadyExistsError(`Microsoft Graph conflict: ${code}${detail}`));
+    case 412:
+      return Result.fail(new VersionMismatchError(`Microsoft Graph precondition failed for ${context}${detail}`));
     case 429:
       return Result.fail(new TooManyRequestsError(`Microsoft Graph rate-limited request for ${context}`));
     default:
@@ -135,6 +138,21 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
         return Result.fail(new ServiceUnavailableError(`Microsoft Graph returned HTTP ${status} for ${context}`));
       }
       return Result.fail(new InternalError(`Microsoft Graph returned HTTP ${status} for ${context}${detail}`));
+  }
+};
+
+/** The error a failed `$batch` sub-response stands for. */
+export const errorForBatchResponse = (response: BatchResponse, context: string): ContentiaError => {
+  const body = typeof response.body === 'string' ? response.body : JSON.stringify(response.body ?? '');
+  const result = errorForResponse<never>(response.status, body, context);
+  return Result.isFailure(result) ? result.failure : new InternalError(`Unexpected $batch status for ${context}`);
+};
+
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed(await response.json() as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`Microsoft Graph returned a body that is not JSON for ${context}`, { cause }));
   }
 };
 
@@ -188,13 +206,13 @@ export class OneDriveDataSource {
   async getItem(path: string): Promise<ContentiaResult<OneDriveItem | null>> {
     let response: Response;
     try {
-      response = await this.request('GET', this.pathUrl(path));
+      response = await this.request('GET', this.itemUrl(path));
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Microsoft Graph unreachable', { cause }));
     }
     if (response.status === 404) return Result.succeed(null);
     if (!response.ok) return errorForResponse(response.status, await safeText(response), path || '<root>');
-    return Result.succeed(await response.json() as OneDriveItem);
+    return readJson<OneDriveItem>(response, path || '<root>');
   }
 
   /** Fetch content bytes from a pre-signed `@microsoft.graph.downloadUrl`. */
@@ -211,19 +229,33 @@ export class OneDriveDataSource {
     return Result.succeed(await response.text());
   }
 
-  /** List the immediate children of a folder. */
+  /**
+   * List the immediate children of a folder, following `@odata.nextLink`
+   * until Graph returns the last page. A missing folder is a `NotFoundError`.
+   */
   async listChildren(path: string): Promise<ContentiaResult<OneDriveItem[]>> {
-    const url = this.pathUrl(path, '/children');
-    let response: Response;
-    try {
-      response = await this.request('GET', url);
-    } catch (cause) {
-      return Result.fail(new ServiceUnavailableError('Microsoft Graph unreachable', { cause }));
+    const items: OneDriveItem[] = [];
+    let url: string | undefined = this.itemUrl(path, '/children');
+    const context = path || '<root>';
+    while (url) {
+      let response: Response;
+      try {
+        response = await this.request('GET', url);
+      } catch (cause) {
+        return Result.fail(new ServiceUnavailableError('Microsoft Graph unreachable', { cause }));
+      }
+      if (response.status === 404) return Result.fail(new NotFoundError(`Folder not found: ${context}`));
+      if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
+      const body = await readJson<{ value?: OneDriveItem[], '@odata.nextLink'?: string }>(response, context);
+      if (Result.isFailure(body)) return Result.fail(body.failure);
+      items.push(...(body.success.value ?? []));
+      const next: string | undefined = body.success['@odata.nextLink'];
+      if (next === url) {
+        return Result.fail(new InternalError(`Microsoft Graph returned the same nextLink twice for ${context}`));
+      }
+      url = next;
     }
-    if (response.status === 404) return Result.fail(new NotFoundError(`Folder not found: ${path || '<root>'}`));
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), path);
-    const body = await response.json() as { value?: OneDriveItem[] };
-    return Result.succeed(body.value ?? []);
+    return Result.succeed(items);
   }
 
   /** PUT content to a file. Creates or overwrites. */
@@ -235,7 +267,7 @@ export class OneDriveDataSource {
     // The conflictBehavior lives in the `@microsoft.graph.conflictBehavior`
     // query parameter on the URL.
     const conflict = options.conflictBehavior ?? 'replace';
-    const url = `${this.pathUrl(path, '/content')}?@microsoft.graph.conflictBehavior=${conflict}`;
+    const url = `${this.itemUrl(path, '/content')}?@microsoft.graph.conflictBehavior=${conflict}`;
     let response: Response;
     try {
       response = await this.request('PUT', url, {
@@ -246,15 +278,15 @@ export class OneDriveDataSource {
       return Result.fail(new ServiceUnavailableError('Microsoft Graph unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), path);
-    return Result.succeed(await response.json() as OneDriveItem);
+    return readJson<OneDriveItem>(response, path);
   }
 
-  /** Create a folder under `parentPath`. */
+  /** Create a folder under `parentPath`. Fails with `EntryAlreadyExistsError` if it exists. */
   async createFolder(
     parentPath: string,
     name: string,
   ): Promise<ContentiaResult<OneDriveItem>> {
-    const url = this.pathUrl(parentPath, '/children');
+    const url = this.itemUrl(parentPath, '/children');
     let response: Response;
     try {
       response = await this.request('POST', url, {
@@ -270,7 +302,7 @@ export class OneDriveDataSource {
       return Result.fail(new ServiceUnavailableError('Microsoft Graph unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), `${parentPath}/${name}`);
-    return Result.succeed(await response.json() as OneDriveItem);
+    return readJson<OneDriveItem>(response, `${parentPath}/${name}`);
   }
 
   /**
@@ -297,19 +329,19 @@ export class OneDriveDataSource {
       return Result.fail(new ServiceUnavailableError('Microsoft Graph unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), '$batch');
-    const body = await response.json() as { responses?: BatchResponse[] };
-    return Result.succeed(body.responses ?? []);
+    const body = await readJson<{ responses?: BatchResponse[] }>(response, '$batch');
+    if (Result.isFailure(body)) return Result.fail(body.failure);
+    return Result.succeed(body.success.responses ?? []);
   }
 
-  // ───────────────────────── plumbing ─────────────────────────
-
   /**
-   * Build a path-addressed URL fragment of the form
-   * `{drive}/root:/<encoded-path>:{suffix}`. When `suffix` is empty (eg.
-   * for metadata GETs), the trailing colon is preserved — that's the
-   * Microsoft Graph path-syntax convention.
+   * The path-addressed URL of an item in this data source's drive, relative
+   * to the API root: `{drivePath}/root:/<encoded-path>:{suffix}`. When
+   * `suffix` is empty (eg. for metadata GETs), the trailing colon is
+   * preserved — that's the Microsoft Graph path-syntax convention. Use it for
+   * `$batch` sub-request URLs, so they address the same drive.
    */
-  private pathUrl(path: string, suffix: string = ''): string {
+  itemUrl(path: string, suffix: string = ''): string {
     const encoded = encodeDrivePath(path);
     if (encoded === '') {
       // Root has no path segment — just `/root` for the suffix-less case,

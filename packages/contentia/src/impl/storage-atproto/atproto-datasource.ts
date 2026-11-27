@@ -9,6 +9,7 @@ import {
   NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
+  VersionMismatchError,
 } from 'contentia/core';
 
 // ---------------------------------------------------------------------------
@@ -39,6 +40,9 @@ import {
 //      create/update/delete actions in one batch.
 
 const DEFAULT_PDS_URL = 'https://bsky.social';
+
+/** `com.atproto.repo.listRecords` accepts at most 100 records per page. */
+const LIST_RECORDS_PAGE_SIZE = 100;
 
 export interface AtprotoAuth {
   /** JWT from `POST /xrpc/com.atproto.server.createSession` (`accessJwt` field). */
@@ -104,35 +108,53 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
-const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
-  let detail = '';
-  let code = '';
+/** The XRPC error body: `{ error, message }`, `error` being a lexicon error name. */
+const parseXrpcError = (body: string): { code: string, detail: string } => {
   try {
-    const parsed = JSON.parse(body) as { error?: string, message?: string };
-    if (parsed.error) code = parsed.error;
-    if (parsed.message) detail = `: ${parsed.message}`;
-  } catch { /* not JSON */ }
+    const parsed = JSON.parse(body) as { error?: unknown, message?: unknown };
+    return {
+      code: typeof parsed.error === 'string' ? parsed.error : '',
+      detail: typeof parsed.message === 'string' ? `: ${parsed.message}` : '',
+    };
+  } catch {
+    return { code: '', detail: '' };
+  }
+};
+
+const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
+  const { code, detail } = parseXrpcError(body);
+  // Lexicon error names are more specific than the status: the reference PDS
+  // answers both of these with HTTP 400.
+  if (code === 'RecordNotFound') {
+    return Result.fail(new NotFoundError(`AT Protocol record not found: ${context}`));
+  }
+  if (code === 'InvalidSwap') {
+    return Result.fail(new VersionMismatchError(`AT Protocol record changed since it was read: ${context}${detail}`));
+  }
   switch (status) {
     case 401:
       return Result.fail(new AuthenticationError(`AT Protocol authentication failed for ${context}${detail}`));
     case 403:
       return Result.fail(new ForbiddenError(`AT Protocol access denied for ${context}${detail}`));
     case 404:
-      return Result.fail(new NotFoundError(`AT Protocol record not found: ${context}`));
+      return Result.fail(new NotFoundError(`AT Protocol returned HTTP 404 for ${context}${detail}`));
     case 409:
       return Result.fail(new EntryAlreadyExistsError(`AT Protocol conflict (${code}): ${context}${detail}`));
     case 429:
       return Result.fail(new TooManyRequestsError(`AT Protocol rate-limited request for ${context}`));
     default:
-      // AT Protocol returns 400 with `error: 'RecordAlreadyExists'` for
-      // duplicate create — handle that here.
-      if (status === 400 && code === 'RecordAlreadyExists') {
-        return Result.fail(new EntryAlreadyExistsError(`AT Protocol record already exists: ${context}`));
-      }
       if (status >= 500) {
         return Result.fail(new ServiceUnavailableError(`AT Protocol returned HTTP ${status} for ${context}`));
       }
       return Result.fail(new InternalError(`AT Protocol returned HTTP ${status} for ${context}${detail}`));
+  }
+};
+
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed(await response.json() as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`AT Protocol returned a body that is not JSON for ${context}`, { cause }));
   }
 };
 
@@ -141,9 +163,9 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
  * carry the work:
  *
  *  - `GET  /xrpc/com.atproto.repo.getRecord`    — fetch by `(repo, collection, rkey)`
- *  - `GET  /xrpc/com.atproto.repo.listRecords`  — paginated list with optional `rkeyStart`/`rkeyEnd` range
- *  - `POST /xrpc/com.atproto.repo.createRecord` — create-only (fails on duplicate rkey)
- *  - `POST /xrpc/com.atproto.repo.putRecord`    — upsert; supports `swapRecord` CAS via prior CID
+ *  - `GET  /xrpc/com.atproto.repo.listRecords`  — one collection, in pages of up to 100 records, by `cursor`
+ *  - `POST /xrpc/com.atproto.repo.createRecord` — create
+ *  - `POST /xrpc/com.atproto.repo.putRecord`    — upsert; `swapRecord` makes it a compare-and-swap
  *  - `POST /xrpc/com.atproto.repo.deleteRecord` — delete by triple; supports `swapRecord` CAS
  *  - `POST /xrpc/com.atproto.repo.applyWrites`  — atomic batch of create/update/delete actions
  */
@@ -173,7 +195,10 @@ export class AtprotoDataSource {
     this.pdsUrl = (options.pdsUrl ?? DEFAULT_PDS_URL).replace(/\/+$/, '');
   }
 
-  /** Fetch a single record. `null` on 404. */
+  /**
+   * Fetch a single record. `null` when the PDS answers `RecordNotFound`; every
+   * other failure is returned as its mapped error.
+   */
   async getRecord<T = Record<string, unknown>>(
     collection: string,
     rkey: string,
@@ -188,27 +213,29 @@ export class AtprotoDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('AT Protocol PDS unreachable', { cause }));
     }
-    if (response.status === 404) return Result.succeed(null);
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), `${collection}/${rkey}`);
-    return Result.succeed(await response.json() as AtprotoRecord<T>);
+    const context = `${collection}/${rkey}`;
+    if (!response.ok) {
+      const body = await safeText(response);
+      if (parseXrpcError(body).code === 'RecordNotFound') return Result.succeed(null);
+      return errorForResponse(response.status, body, context);
+    }
+    return readJson<AtprotoRecord<T>>(response, context);
   }
 
   /**
-   * List records in a collection, optionally bounded by `[rkeyStart, rkeyEnd)`.
-   * AT Protocol's `listRecords` supports rkey range bounds — same idiom as
-   * etcd's [key, range_end) prefix scan, but on the rkey alphabet.
+   * One page of a collection's records. The PDS returns at most 100 per call
+   * and a `cursor` for the next page; use {@link listAllRecords} to read the
+   * whole collection.
    */
   async listRecords<T = Record<string, unknown>>(
     collection: string,
-    options: { rkeyStart?: string, rkeyEnd?: string, limit?: number, cursor?: string, reverse?: boolean } = {},
+    options: { limit?: number, cursor?: string, reverse?: boolean } = {},
   ): Promise<ContentiaResult<{ records: AtprotoRecord<T>[], cursor?: string }>> {
     const url = new URL(`${this.pdsUrl}/xrpc/com.atproto.repo.listRecords`);
     url.searchParams.set('repo', this.repo);
     url.searchParams.set('collection', collection);
     if (options.limit !== undefined) url.searchParams.set('limit', String(options.limit));
     if (options.cursor) url.searchParams.set('cursor', options.cursor);
-    if (options.rkeyStart) url.searchParams.set('rkeyStart', options.rkeyStart);
-    if (options.rkeyEnd) url.searchParams.set('rkeyEnd', options.rkeyEnd);
     if (options.reverse) url.searchParams.set('reverse', 'true');
 
     let response: Response;
@@ -217,12 +244,39 @@ export class AtprotoDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('AT Protocol PDS unreachable', { cause }));
     }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), `listRecords(${collection})`);
-    const body = await response.json() as { records?: AtprotoRecord<T>[], cursor?: string };
-    return Result.succeed({ records: body.records ?? [], cursor: body.cursor });
+    const context = `listRecords(${collection})`;
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
+    const body = await readJson<{ records?: AtprotoRecord<T>[], cursor?: string }>(response, context);
+    if (Result.isFailure(body)) return Result.fail(body.failure);
+    return Result.succeed({ records: body.success.records ?? [], cursor: body.success.cursor });
   }
 
-  /** Create a record. Fails with `RecordAlreadyExists` if `rkey` is taken. */
+  /**
+   * Every record in a collection, following `cursor` until the PDS returns an
+   * empty page or no cursor.
+   */
+  async listAllRecords<T = Record<string, unknown>>(
+    collection: string,
+  ): Promise<ContentiaResult<AtprotoRecord<T>[]>> {
+    const all: AtprotoRecord<T>[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      const page = await this.listRecords<T>(collection, { limit: LIST_RECORDS_PAGE_SIZE, cursor });
+      if (Result.isFailure(page)) return Result.fail(page.failure);
+      all.push(...page.success.records);
+      if (page.success.records.length === 0 || !page.success.cursor) return Result.succeed(all);
+      if (page.success.cursor === cursor) {
+        return Result.fail(new InternalError(`AT Protocol listRecords(${collection}) returned the same cursor twice`));
+      }
+      cursor = page.success.cursor;
+    }
+  }
+
+  /**
+   * Create a record at `rkey`. The reference PDS answers a taken `rkey` with a
+   * bare HTTP 500; to create only when the key is free, use {@link putRecord}
+   * with `swapRecord: null`, which fails with `InvalidSwap` instead.
+   */
   async createRecord(
     collection: string,
     rkey: string,
@@ -231,19 +285,24 @@ export class AtprotoDataSource {
     return this.writeRecord('createRecord', { repo: this.repo, collection, rkey, record: value });
   }
 
-  /** Upsert a record by `(collection, rkey)`. Optional `swapRecord` CAS by prior CID. */
+  /**
+   * Upsert a record by `(collection, rkey)`. `swapRecord` is a compare-and-swap
+   * precondition: a CID means "the record is currently this version", `null`
+   * means "the record does not exist yet". A failed precondition comes back as
+   * `InvalidSwap`, mapped to `VersionMismatchError`.
+   */
   async putRecord(
     collection: string,
     rkey: string,
     value: Record<string, unknown>,
-    options: { swapRecord?: string } = {},
+    options: { swapRecord?: string | null } = {},
   ): Promise<ContentiaResult<{ uri: string, cid: string }>> {
     return this.writeRecord('putRecord', {
       repo: this.repo,
       collection,
       rkey,
       record: value,
-      ...(options.swapRecord ? { swapRecord: options.swapRecord } : {}),
+      ...(options.swapRecord !== undefined ? { swapRecord: options.swapRecord } : {}),
     });
   }
 
@@ -296,8 +355,9 @@ export class AtprotoDataSource {
       return Result.fail(new ServiceUnavailableError('AT Protocol PDS unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), 'applyWrites');
-    const body = await response.json() as { results?: ApplyWritesResult[] };
-    return Result.succeed(body.results ?? []);
+    const body = await readJson<{ results?: ApplyWritesResult[] }>(response, 'applyWrites');
+    if (Result.isFailure(body)) return Result.fail(body.failure);
+    return Result.succeed(body.success.results ?? []);
   }
 
   // ───────────────────────── plumbing ─────────────────────────
@@ -315,13 +375,11 @@ export class AtprotoDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('AT Protocol PDS unreachable', { cause }));
     }
-    if (!response.ok) {
-      const collection = body['collection'] ?? '';
-      const rkey = body['rkey'] ?? '';
-      return errorForResponse(response.status, await safeText(response), `${collection}/${rkey}`);
-    }
-    const out = await response.json() as { uri: string, cid: string };
-    return Result.succeed({ uri: out.uri, cid: out.cid });
+    const context = `${String(body['collection'] ?? '')}/${String(body['rkey'] ?? '')}`;
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
+    const out = await readJson<{ uri: string, cid: string }>(response, context);
+    if (Result.isFailure(out)) return Result.fail(out.failure);
+    return Result.succeed({ uri: out.success.uri, cid: out.success.cid });
   }
 
   private async accessToken(): Promise<string> {

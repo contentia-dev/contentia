@@ -1,218 +1,17 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
+import * as Result from 'effect/Result';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { pocketbaseContractCase } from './testing/index.js';
-
 import { PocketBaseStorageRepository } from './pocketbase-storage-repository.js';
-
-// ---------------------------------------------------------------------------
-// In-memory PocketBase mock. The trickiest bit is faithfully evaluating
-// PocketBase's filter syntax — we ship a small recursive-descent parser for
-// the subset the repository emits (`=`, `!=`, `&&`, `||`, parens, quoted
-// literals). Matches the wire shape PocketBase itself documents.
-// ---------------------------------------------------------------------------
-
-interface PbRecord {
-  id: string;
-  collectionName: string;
-  created: string;
-  updated: string;
-  parent?: string;
-  name?: string;
-  path?: string;
-  type?: string;
-  extension?: string;
-  content?: string;
-  [key: string]: unknown;
-}
-
-const COLLECTION = 'contentia_storage';
-const URL_BASE = 'https://mock.pb.test';
-
-// ---- Filter parser/evaluator ------------------------------------------
-
-type Expr =
-  | { kind: 'cmp', field: string, op: '=' | '!=', value: string }
-  | { kind: 'and', left: Expr, right: Expr }
-  | { kind: 'or', left: Expr, right: Expr };
-
-class FilterParser {
-  private i = 0;
-  constructor(private readonly s: string) {}
-
-  parse(): Expr {
-    const expr = this.parseOr();
-    this.skipWs();
-    if (this.i < this.s.length) throw new Error(`unexpected trailing: ${this.s.slice(this.i)}`);
-    return expr;
-  }
-  private parseOr(): Expr {
-    let left = this.parseAnd();
-    while (this.consume('||')) {
-      const right = this.parseAnd();
-      left = { kind: 'or', left, right };
-    }
-    return left;
-  }
-  private parseAnd(): Expr {
-    let left = this.parseAtom();
-    while (this.consume('&&')) {
-      const right = this.parseAtom();
-      left = { kind: 'and', left, right };
-    }
-    return left;
-  }
-  private parseAtom(): Expr {
-    this.skipWs();
-    if (this.consume('(')) {
-      const inner = this.parseOr();
-      this.skipWs();
-      if (!this.consume(')')) throw new Error('expected )');
-      return inner;
-    }
-    // identifier op "value"
-    const field = this.parseIdent();
-    this.skipWs();
-    const op = this.consume('!=') ? '!=' : this.consume('=') ? '=' : '';
-    if (op === '') throw new Error(`expected = or != at ${this.i}`);
-    this.skipWs();
-    const value = this.parseString();
-    return { kind: 'cmp', field, op, value };
-  }
-  private parseIdent(): string {
-    this.skipWs();
-    const m = this.s.slice(this.i).match(/^[A-Za-z_][A-Za-z0-9_]*/);
-    if (!m) throw new Error(`expected identifier at ${this.i}`);
-    this.i += m[0].length;
-    return m[0];
-  }
-  private parseString(): string {
-    if (this.s[this.i] !== '"') throw new Error(`expected " at ${this.i}`);
-    this.i += 1;
-    let out = '';
-    while (this.i < this.s.length && this.s[this.i] !== '"') {
-      if (this.s[this.i] === '\\') {
-        out += this.s[this.i + 1] ?? '';
-        this.i += 2;
-      } else {
-        out += this.s[this.i];
-        this.i += 1;
-      }
-    }
-    if (this.s[this.i] !== '"') throw new Error('unterminated string');
-    this.i += 1;
-    return out;
-  }
-  private skipWs() {
-    while (this.i < this.s.length && /\s/.test(this.s[this.i])) this.i += 1;
-  }
-  private consume(token: string): boolean {
-    this.skipWs();
-    if (this.s.startsWith(token, this.i)) {
-      this.i += token.length;
-      return true;
-    }
-    return false;
-  }
-}
-
-const evalExpr = (expr: Expr, record: PbRecord): boolean => {
-  if (expr.kind === 'and') return evalExpr(expr.left, record) && evalExpr(expr.right, record);
-  if (expr.kind === 'or') return evalExpr(expr.left, record) || evalExpr(expr.right, record);
-  const recordValue = record[expr.field];
-  const lhs = recordValue === undefined ? '' : String(recordValue);
-  return expr.op === '=' ? lhs === expr.value : lhs !== expr.value;
-};
-
-const matchFilter = (filter: string, record: PbRecord): boolean => {
-  if (filter === '') return true;
-  const parsed = new FilterParser(filter).parse();
-  return evalExpr(parsed, record);
-};
-
-// ---- Mock ------------------------------------------------------------
-
-const createMockPb = () => {
-  const records = new Map<string, PbRecord>();
-  let idCounter = 0;
-  const newId = (): string => `r${(++idCounter).toString().padStart(14, '0')}`;
-
-  const json = (body: unknown, init?: ResponseInit) =>
-    new Response(JSON.stringify(body), { ...init, headers: { 'Content-Type': 'application/json' } });
-
-  const fetchImpl: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input.toString());
-    const method = (init?.method ?? 'GET').toUpperCase();
-    const prefix = `/api/collections/${COLLECTION}/records`;
-    if (!url.pathname.startsWith(prefix)) return new Response('not found', { status: 404 });
-    const tail = url.pathname.slice(prefix.length);
-
-    // GET /records — paginated list
-    if (tail === '' && method === 'GET') {
-      const filter = url.searchParams.get('filter') ?? '';
-      const page = Number(url.searchParams.get('page') ?? '1');
-      const perPage = Number(url.searchParams.get('perPage') ?? '30');
-      let matched: PbRecord[];
-      try {
-        matched = [...records.values()].filter(r => matchFilter(filter, r));
-      } catch (error) {
-        return json({ message: `bad filter: ${(error as Error).message}` }, { status: 400 });
-      }
-      const start = (page - 1) * perPage;
-      const items = matched.slice(start, start + perPage);
-      return json({
-        items,
-        page,
-        perPage,
-        totalItems: matched.length,
-        totalPages: Math.max(1, Math.ceil(matched.length / perPage)),
-      });
-    }
-
-    // POST /records — create
-    if (tail === '' && method === 'POST') {
-      const body = JSON.parse((init?.body as string) ?? '{}') as Record<string, unknown>;
-      const id = newId();
-      const now = new Date().toISOString();
-      const record: PbRecord = {
-        id,
-        collectionName: COLLECTION,
-        created: now,
-        updated: now,
-        ...body,
-      };
-      records.set(id, record);
-      return json(record);
-    }
-
-    // PATCH / DELETE / GET /records/{id}
-    const recordMatch = tail.match(/^\/([^/]+)$/);
-    if (recordMatch) {
-      const id = decodeURIComponent(recordMatch[1]);
-      const existing = records.get(id);
-      if (method === 'GET') {
-        if (!existing) return json({ message: 'not found' }, { status: 404 });
-        return json(existing);
-      }
-      if (method === 'PATCH') {
-        if (!existing) return json({ message: 'not found' }, { status: 404 });
-        const body = JSON.parse((init?.body as string) ?? '{}') as Record<string, unknown>;
-        const updated: PbRecord = { ...existing, ...body, updated: new Date().toISOString() };
-        records.set(id, updated);
-        return json(updated);
-      }
-      if (method === 'DELETE') {
-        records.delete(id);
-        return new Response(null, { status: 204 });
-      }
-    }
-
-    return new Response(`{"unhandled":"${method} ${url.pathname}"}`, { status: 501 });
-  };
-
-  return { records, fetch: fetchImpl };
-};
+import { COLLECTION, createMockPb, matchFilter, pocketbaseContractCase, URL_BASE } from './testing/index.js';
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -227,11 +26,11 @@ afterEach(() => {
   mock.records.clear();
 });
 
-const makeRepo = () =>
+const makeRepo = (fetchImpl: typeof fetch = mock.fetch) =>
   new PocketBaseStorageRepository({
     url: URL_BASE,
     auth: { token: 'pb-test-jwt' },
-    fetch: mock.fetch,
+    fetch: fetchImpl,
     serializerRegistry: {
       md: {
         format: { mediaType: 'text/markdown' } as never,
@@ -315,6 +114,54 @@ describe('PocketBaseStorageRepository CRUD', () => {
         repo.createObject({ type: 'object', key: 'hello', content: { body: 'two' } }),
       ),
     ).rejects.toThrow(/already exists/i);
+  });
+});
+
+describe('PocketBaseStorageRepository revisions', () => {
+  it('changes revisionId on update even when PocketBase stamps the same `updated` millisecond', async () => {
+    const frozen = new Date('2026-01-01T00:00:00.000Z');
+    const repo = makeRepo(createMockPb({ now: () => frozen }).fetch);
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'two' } }));
+    expect(created.metadata?.revisionId).toBeDefined();
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+  });
+
+  it('fails an update against a stale revisionId with VersionMismatchError and leaves the content', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'two' } }));
+
+    const stale = await ContentiaTask.runPromiseResult(
+      repo.updateObject({ key: 'hello', content: { body: 'three' }, metadata: created.metadata }),
+    );
+    expect(Result.isFailure(stale) && stale.failure).toBeInstanceOf(VersionMismatchError);
+    expect([...mock.records.values()].find(r => r.name === 'hello.md')?.content).toBe('two');
+  });
+
+  it('applies an update whose revisionId is current', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    const updated = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'hello', content: { body: 'two' }, metadata: created.metadata }),
+    );
+    expect(updated.content).toEqual({ body: 'two' });
+  });
+});
+
+describe('PocketBaseStorageRepository response parsing', () => {
+  it('fails a lookup whose response is not JSON with InternalError, not a defect or NotFoundError', async () => {
+    const repo = makeRepo(async () => new Response('<html>proxy</html>', { status: 200 }));
+    const result = await ContentiaTask.runPromiseResult(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'x' } }),
+    );
+    expect(Result.isFailure(result) && result.failure.code).toBe(InternalError.CODE);
   });
 });
 
@@ -420,6 +267,28 @@ describe('PocketBaseStorageRepository folder semantics', () => {
     expect([...mock.records.values()].some(r => r.type === 'folder' && r.path === 'notes')).toBe(true);
   });
 
+  it('checks a folder for children with one request (perPage=1, skipTotal), however many it has', async () => {
+    const repo = makeRepo();
+    for (const name of ['a', 'b', 'c']) {
+      await ContentiaTask.runPromise(
+        repo.createObject({ type: 'object', key: `notes/${name}`, content: { body: name } }),
+      );
+    }
+
+    const before = mock.requests.length;
+    const attempt = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(attempt.done).toEqual({ removed: 0, skipped: 1 });
+    expect(attempt.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+
+    const sent = mock.requests.slice(before);
+    // One lookup by path, one child probe.
+    expect(sent).toHaveLength(2);
+    const probe = sent[1]!.url.searchParams;
+    expect(probe.get('filter')).toBe('parent = "notes"');
+    expect(probe.get('perPage')).toBe('1');
+    expect(probe.get('skipTotal')).toBe('1');
+  });
+
   it('refuses to delete the storage root', async () => {
     const attempt = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['']));
     expect(attempt.done.skipped).toBe(1);
@@ -436,44 +305,20 @@ describe('PocketBaseStorageRepository removeAtoms round-trip count (LCMS-121)', 
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'readme', content: { body: 'hi' } }));
 
     // Count HTTP calls made by removeAtoms.
-    let getListCalls = 0;
-    let deleteCalls = 0;
-
-    const instrumentedFetch: typeof fetch = async (input, init) => {
-      const url = new URL(typeof input === 'string' ? input : input.toString());
-      const method = (init?.method ?? 'GET').toUpperCase();
-      if (method === 'GET') getListCalls += 1;
-      if (method === 'DELETE') deleteCalls += 1;
-      return mock.fetch(input, init);
-    };
-
-    const instrumentedRepo = new PocketBaseStorageRepository({
-      url: URL_BASE,
-      auth: { token: 'pb-test-jwt' },
-      fetch: instrumentedFetch,
-      serializerRegistry: {
-        md: {
-          format: { mediaType: 'text/markdown' } as never,
-          serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
-          deserializeDocumentFileContents: async raw => ({ body: raw }),
-        },
-      },
-      defaultFileExtension: 'md',
-    });
+    const before = mock.requests.length;
 
     // Remove one file atom ('readme') + one folder atom ('docs').
-    const result = await ContentiaStream.runPromiseCollect(
-      instrumentedRepo.removeAtoms(['readme', 'docs']),
-    );
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['readme', 'docs']));
     expect(result.done).toEqual({ removed: 2, skipped: 0 });
 
     // file 'readme': findOne(path=readme) → not a folder → findExistingFile (findOne with extension candidates) → DELETE
     //   = 2 GET + 1 DELETE
-    // folder 'docs': findOne(path=docs) → folder → list(parent=docs, perPage=1) → DELETE
+    // folder 'docs': findOne(path=docs) → folder → findOne(parent=docs) child probe → DELETE
     //   = 2 GET + 1 DELETE
     // total: 4 GET, 2 DELETE
-    expect(getListCalls).toBe(4);
-    expect(deleteCalls).toBe(2);
+    const sent = mock.requests.slice(before);
+    expect(sent.filter(r => r.method === 'GET')).toHaveLength(4);
+    expect(sent.filter(r => r.method === 'DELETE')).toHaveLength(2);
   });
 });
 

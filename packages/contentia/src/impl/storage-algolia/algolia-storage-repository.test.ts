@@ -1,104 +1,43 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError, ServiceUnavailableError } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
-import { type AlgoliaRecord, PARENT_ATTR, TYPE_ATTR } from './algolia-datasource.js';
+import { PARENT_ATTR, REVISION_ATTR, ROOT_PARENT, TYPE_ATTR } from './algolia-datasource.js';
 import { AlgoliaStorageRepository } from './algolia-storage-repository.js';
-import { algoliaContractCase } from './testing/index.js';
+import {
+  ALGOLIA_TEST_API_KEY,
+  ALGOLIA_TEST_API_URL,
+  ALGOLIA_TEST_APP_ID,
+  ALGOLIA_TEST_INDEX,
+  algoliaContractCase,
+  createMockAlgolia,
+  type MockAlgolia,
+} from './testing/index.js';
 
 runStorageRepositoryContract(algoliaContractCase);
 
-// ---------------------------------------------------------------------------
-// In-memory Algolia mock — handles the four endpoints the repository hits:
-// single-record GET/PUT/DELETE plus the `query` endpoint with a `_parent`
-// filter. The filter parser intentionally only supports what the repository
-// actually emits: `_parent:"<value>"`.
-// ---------------------------------------------------------------------------
-
-const APP_ID = 'app';
-const API_KEY = 'admin-key';
-const INDEX = 'contentia-storage';
-const API_URL = 'https://mock.algolia.test';
-
-const createMockAlgolia = () => {
-  const records = new Map<string, AlgoliaRecord>();
-
-  const json = (body: unknown, init?: ResponseInit) =>
-    new Response(JSON.stringify(body), { ...init, headers: { 'Content-Type': 'application/json' } });
-
-  const parseParents = (params: string): string | null => {
-    const decoded = new URLSearchParams(params).get('filters') ?? '';
-    const match = decoded.match(/^_parent:"([^"]*)"$/);
-    return match ? match[1] : null;
-  };
-
-  const fetchImpl: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input.toString());
-    const method = (init?.method ?? 'GET').toUpperCase();
-    const prefix = `/1/indexes/${INDEX}`;
-    if (!url.pathname.startsWith(prefix)) return json({ message: 'bad index' }, { status: 404 });
-    const rest = url.pathname.slice(prefix.length);
-
-    // Verify auth headers — surface a 401 if they're missing/wrong.
-    const hdrs = (init?.headers as Record<string, string> | undefined) ?? {};
-    if (hdrs['X-Algolia-Application-Id'] !== APP_ID || hdrs['X-Algolia-API-Key'] !== API_KEY) {
-      return json({ message: 'bad auth' }, { status: 401 });
-    }
-
-    // ---- Record CRUD ---------------------------------------------------
-    const recordMatch = rest.match(/^\/(.+)$/);
-    if (recordMatch && rest !== '/query' && rest !== '/deleteByQuery') {
-      const objectID = decodeURIComponent(recordMatch[1]);
-      if (method === 'GET') {
-        const record = records.get(objectID);
-        if (!record) return json({ message: 'ObjectID does not exist' }, { status: 404 });
-        return json(record);
-      }
-      if (method === 'PUT') {
-        const body = JSON.parse((init?.body as string) ?? '{}') as AlgoliaRecord;
-        records.set(objectID, body);
-        return json({ objectID, taskID: Math.floor(Math.random() * 1000) });
-      }
-      if (method === 'DELETE') {
-        records.delete(objectID);
-        return json({ taskID: Math.floor(Math.random() * 1000) });
-      }
-    }
-
-    // ---- Query --------------------------------------------------------
-    if (rest === '/query' && method === 'POST') {
-      const body = JSON.parse((init?.body as string) ?? '{}') as { params: string };
-      const parent = parseParents(body.params ?? '');
-      if (parent === null) return json({ message: 'unsupported filter' }, { status: 400 });
-      const hits = [...records.values()].filter(r => r[PARENT_ATTR] === parent);
-      return json({ hits, nbPages: 1, page: 0, nbHits: hits.length });
-    }
-
-    return new Response(`{"unhandled":"${method} ${url.pathname}"}`, { status: 501 });
-  };
-
-  return { records, fetch: fetchImpl };
-};
+const APP_ID = ALGOLIA_TEST_APP_ID;
+const API_KEY = ALGOLIA_TEST_API_KEY;
+const INDEX = ALGOLIA_TEST_INDEX;
+const API_URL = ALGOLIA_TEST_API_URL;
 
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
 
-let mock: ReturnType<typeof createMockAlgolia>;
+let mock: MockAlgolia;
 
 beforeEach(() => {
   mock = createMockAlgolia();
 });
-afterEach(() => {
-  mock.records.clear();
-});
 
-const makeRepo = () =>
+const makeRepo = (fetchImpl: typeof fetch = mock.fetch) =>
   new AlgoliaStorageRepository({
     auth: { applicationId: APP_ID, apiKey: API_KEY },
     indexName: INDEX,
     apiUrl: API_URL,
-    fetch: mock.fetch,
+    fetch: fetchImpl,
+    taskPollIntervalMs: 0,
     serializerRegistry: {
       md: {
         format: { mediaType: 'text/markdown' } as never,
@@ -114,7 +53,7 @@ const seedFile = (parent: string, name: string, body: string, ext = 'md') => {
   mock.records.set(objectID, {
     objectID,
     [TYPE_ATTR]: 'file',
-    [PARENT_ATTR]: parent,
+    [PARENT_ATTR]: parent === '' ? ROOT_PARENT : parent,
     _extension: ext,
     _content: body,
     _createdAt: '2026-05-01T00:00:00.000Z',
@@ -127,7 +66,7 @@ const seedFolder = (parent: string, name: string) => {
   mock.records.set(objectID, {
     objectID,
     [TYPE_ATTR]: 'folder',
-    [PARENT_ATTR]: parent,
+    [PARENT_ATTR]: parent === '' ? ROOT_PARENT : parent,
     _createdAt: '2026-05-01T00:00:00.000Z',
     _updatedAt: '2026-05-01T00:00:00.000Z',
   });
@@ -251,7 +190,7 @@ describe('AlgoliaStorageRepository CRUD', () => {
 });
 
 describe('AlgoliaStorageRepository auth', () => {
-  it('sends both headers on every request — wrong credentials surface as AuthenticationError', async () => {
+  it('sends both headers on every request — wrong credentials surface as ForbiddenError (Algolia answers 403)', async () => {
     const repo = new AlgoliaStorageRepository({
       auth: { applicationId: APP_ID, apiKey: 'WRONG' },
       indexName: INDEX,
@@ -267,8 +206,119 @@ describe('AlgoliaStorageRepository auth', () => {
       defaultFileExtension: 'md',
     });
 
-    await expect(
-      ContentiaTask.runPromise(repo.getObject('whatever')),
-    ).rejects.toThrow(/authentication/i);
+    const error = await ContentiaTask.runPromise(repo.getObject('whatever')).catch(e => e);
+    expect(error).toBeInstanceOf(ForbiddenError);
+  });
+});
+
+describe('AlgoliaStorageRepository indexing lag', () => {
+  it('a write has published before the call returns, so the next read sees it', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'one' } }));
+    expect(mock.pendingWrites()).toBe(0);
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/a', content: { body: 'two' } }));
+    const fetched = await ContentiaTask.runPromise(repo.getObject('notes/a'));
+    expect(fetched.content).toEqual({ body: 'two' });
+
+    await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a']));
+    expect(mock.pendingWrites()).toBe(0);
+    const error = await ContentiaTask.runPromise(repo.getObject('notes/a')).catch(e => e);
+    expect(error).toBeInstanceOf(NotFoundError);
+  });
+
+  it('a task that never publishes fails the write with ServiceUnavailableError', async () => {
+    const neverPublished: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (/\/task\/\d+$/.test(new URL(url).pathname)) {
+        return new Response(JSON.stringify({ status: 'notPublished' }), { status: 200 });
+      }
+      return mock.fetch(input, init);
+    };
+    const repo = new AlgoliaStorageRepository({
+      auth: { applicationId: APP_ID, apiKey: API_KEY },
+      indexName: INDEX,
+      apiUrl: API_URL,
+      fetch: neverPublished,
+      taskPollIntervalMs: 0,
+      taskTimeoutMs: 20,
+      serializerRegistry: {
+        md: {
+          format: { mediaType: 'text/markdown' } as never,
+          serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
+          deserializeDocumentFileContents: async raw => ({ body: raw }),
+        },
+      },
+      defaultFileExtension: 'md',
+    });
+    const error = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'hi' } }),
+    ).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+});
+
+describe('AlgoliaStorageRepository revisions', () => {
+  it('writes a fresh _revision on every write and reports it as revisionId', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'two' } }));
+    const upserted = await ContentiaTask.runPromise(
+      repo.createOrUpdateObject({ type: 'object', key: 'hello', content: { body: 'three' } }),
+    );
+    const revisions = [created, updated, upserted].map(o => o.metadata?.revisionId);
+    expect(new Set(revisions).size).toBe(3);
+    expect(revisions[2]).toBe(mock.records.get('hello.md')?.[REVISION_ATTR]);
+  });
+});
+
+describe('AlgoliaStorageRepository listing completeness', () => {
+  it('lists every child of a folder past the 1000-hit search cap', async () => {
+    seedFolder('', 'big');
+    for (let i = 0; i < 1500; i++) seedFile('big', `item-${i}`, 'x');
+    const collected = await ContentiaStream.runPromiseCollect(
+      makeRepo().listAtomSummaries('big', { depth: 1, pagination: { offset: 0, limit: 5000 } }),
+    );
+    expect(collected.data).toHaveLength(1500);
+    expect(collected.done.total).toBe(1500);
+  });
+
+  it('lists objects created at the root (Algolia cannot filter on an empty _parent)', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'top', content: { body: 'x' } }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    const collected = await ContentiaStream.runPromiseCollect(
+      repo.listAtomSummaries('', { depth: 1, pagination: { offset: 0, limit: 100 } }),
+    );
+    expect(collected.data.map(s => s.key).sort()).toEqual(['notes', 'top']);
+  });
+
+  it('does not list a sibling whose folder name differs only in case (facet matching is case-insensitive)', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'Notes/b', content: { body: 'b' } }));
+    const collected = await ContentiaStream.runPromiseCollect(
+      repo.listAtomSummaries('notes', { depth: 1, pagination: { offset: 0, limit: 100 } }),
+    );
+    expect(collected.data.map(s => s.key)).toEqual(['notes/a']);
+  });
+});
+
+describe('AlgoliaStorageRepository lookup failures', () => {
+  const failing: typeof fetch = async () => new Response('{"message":"Internal"}', { status: 500 });
+
+  it('getAtom surfaces a failed lookup as the mapped error, not NotFoundError', async () => {
+    const error = await ContentiaTask.runPromise(makeRepo(failing).getAtom('notes/a')).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('createObject does not write when the existence probe fails', async () => {
+    const error = await ContentiaTask.runPromise(
+      makeRepo(failing).createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
+    ).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+    expect(mock.records.size).toBe(0);
+    expect(mock.pendingWrites()).toBe(0);
   });
 });

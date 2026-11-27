@@ -11,6 +11,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -38,7 +39,7 @@ import {
 } from 'contentia/storage';
 
 import { unsupportedChanges } from 'contentia/storage';
-import { HygraphDataSource, type HygraphDataSourceOptions } from './hygraph-datasource.js';
+import { HygraphDataSource, type HygraphDataSourceOptions, type HygraphStage } from './hygraph-datasource.js';
 
 export interface HygraphStorageRepositoryOptions extends HygraphDataSourceOptions {
   readonly serializerRegistry: StorageSerializerRegistry;
@@ -77,6 +78,16 @@ interface FolderNode {
   createdAt?: string;
 }
 
+interface Connection<T> {
+  edges: Array<{ node: T }>;
+  pageInfo: { hasNextPage: boolean, endCursor?: string | null };
+}
+
+interface ChildrenPage {
+  contentiaObjectsConnection?: Connection<FileNode>;
+  contentiaFoldersConnection?: Connection<FolderNode>;
+}
+
 // -----------------------------------------------------------------------
 // GraphQL fragments — kept as constants so the test mock can dispatch by
 // operationName, and so the diff between operations is easy to read.
@@ -101,10 +112,36 @@ const GET_FOLDER_QUERY = `
   }
 `;
 
+/** Hygraph caps `first` at 100 (projects created before 14-06-2022 at 1000). */
+const PAGE_SIZE = 100;
+
+/**
+ * One page of a folder's children: both models in one request, each with its
+ * own cursor. `@include` drops a model once its pages are exhausted.
+ */
 const LIST_CHILDREN_QUERY = `
-  query ListContentiaChildren($parent: String!, $stage: Stage!) {
-    contentiaObjects(where: { parent: $parent }, stage: $stage) { ${FILE_FIELDS} }
-    contentiaFolders(where: { parent: $parent }, stage: $stage) { ${FOLDER_FIELDS} }
+  query ListContentiaChildren(
+    $parent: String!, $stage: Stage!, $first: Int!,
+    $afterObject: String, $afterFolder: String,
+    $withObjects: Boolean!, $withFolders: Boolean!
+  ) {
+    contentiaObjectsConnection(where: { parent: $parent }, stage: $stage, first: $first, after: $afterObject)
+      @include(if: $withObjects) {
+      edges { node { ${FILE_FIELDS} } }
+      pageInfo { hasNextPage endCursor }
+    }
+    contentiaFoldersConnection(where: { parent: $parent }, stage: $stage, first: $first, after: $afterFolder)
+      @include(if: $withFolders) {
+      edges { node { ${FOLDER_FIELDS} } }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+`;
+
+const HAS_CHILDREN_QUERY = `
+  query HasContentiaChildren($parent: String!, $stage: Stage!) {
+    contentiaObjects(where: { parent: $parent }, first: 1, stage: $stage) { id }
+    contentiaFolders(where: { parent: $parent }, first: 1, stage: $stage) { id }
   }
 `;
 
@@ -138,6 +175,18 @@ const DELETE_FOLDER_MUTATION = `
   }
 `;
 
+const PUBLISH_FILE_MUTATION = `
+  mutation PublishContentiaObject($id: ID!) {
+    publishContentiaObject(where: { id: $id }, to: PUBLISHED) { id }
+  }
+`;
+
+const PUBLISH_FOLDER_MUTATION = `
+  mutation PublishContentiaFolder($id: ID!) {
+    publishContentiaFolder(where: { id: $id }, to: PUBLISHED) { id }
+  }
+`;
+
 const FIND_FOLDER_BY_PARENT_NAME_QUERY = `
   query FindContentiaFolderByParentName($parent: String!, $name: String!, $stage: Stage!) {
     contentiaFolders(where: { parent: $parent, name: $name }, first: 1, stage: $stage) {
@@ -166,13 +215,15 @@ const FIND_FOLDER_BY_PARENT_NAME_QUERY = `
  *       path    String
  *     }
  *
- * Queries read the configured stage (`DRAFT` by default). Mutations take no
- * stage and the repository never calls `publish<Object|Folder>`, so writes
- * land in `DRAFT`; publishing is up to the caller.
+ * Reads use the configured stage (`DRAFT` by default). Hygraph mutations
+ * only ever change `DRAFT`, so with `stage: 'PUBLISHED'` the repository
+ * publishes each entry it writes, and the read-back sees the write. Checks
+ * that must see every entry (does this key exist, is this folder empty) read
+ * `DRAFT`, which holds all of them.
  *
- * **Listing a folder is one GraphQL operation** that asks for both child
- * files and child folders in a single round-trip — the schema's two
- * top-level fields are queried in parallel inside the same request.
+ * **Listing a folder is one GraphQL operation per page** that asks for both
+ * child files and child folders in a single round-trip, each through its
+ * Relay connection, following `endCursor` until `hasNextPage` is false.
  *
  * Runtime-agnostic — only depends on `fetch`. Caller owns PAT refresh via
  * `auth.tokenProvider`.
@@ -199,7 +250,7 @@ export class HygraphStorageRepository extends StorageRepository {
   // Helpers
   // -----------------------------------------------------------------------
 
-  private get stage() {
+  private get stage(): HygraphStage {
     return this.dataSource.stage;
   }
 
@@ -236,14 +287,31 @@ export class HygraphStorageRepository extends StorageRepository {
     return serializer.deserializeDocumentFileContents(raw, {});
   }
 
-  /** Find an extension-free file with one GraphQL query (`name_in: [...]`). */
-  private async findExistingFile(key: string): Promise<ContentiaResult<FileNode | null>> {
+  /**
+   * A file's revision: a digest of `updatedAt` and the stored content. Hygraph
+   * has no version counter, and two writes can share an `updatedAt`; the
+   * content digest still tells them apart.
+   */
+  private async revisionOf(node: FileNode): Promise<string> {
+    const bytes = new TextEncoder().encode(`${node.updatedAt ?? ''}\n${node.content}`);
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    return [...digest.slice(0, 16)].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  /**
+   * Find an extension-free file with one GraphQL query (`name_in: [...]`), in
+   * `stage` (the configured one unless the caller needs every entry).
+   */
+  private async findExistingFile(
+    key: string,
+    stage: HygraphStage = this.stage,
+  ): Promise<ContentiaResult<FileNode | null>> {
     const { parent, name } = splitKey(key);
     if (name === '') return Result.succeed(null);
     const names = this.availableExtensions.map(ext => `${name}.${ext}`);
     const result = await this.dataSource.graphql<{ contentiaObjects: FileNode[] }>(
       FIND_FILE_QUERY,
-      { parent, names, stage: this.stage },
+      { parent, names, stage },
       'FindContentiaObject',
     );
     if (Result.isFailure(result)) return Result.fail(result.failure);
@@ -253,10 +321,43 @@ export class HygraphStorageRepository extends StorageRepository {
     return Result.succeed(hit);
   }
 
+  private findFolder(path: string): Effect.Effect<FolderNode | undefined, ContentiaError> {
+    return liftResult(this.dataSource.graphql<{ contentiaFolders: FolderNode[] }>(
+      GET_FOLDER_QUERY,
+      { path, stage: this.stage },
+      'GetContentiaFolder',
+    )).pipe(Effect.map(result => result.contentiaFolders[0]));
+  }
+
+  /** With `stage: 'PUBLISHED'`, publish an entry just written to `DRAFT`. */
+  private async publishIfNeeded(model: 'object' | 'folder', id: string): Promise<ContentiaResult<void>> {
+    if (this.stage !== 'PUBLISHED') return Result.succeed(undefined);
+    const result = await this.dataSource.graphql(
+      model === 'object' ? PUBLISH_FILE_MUTATION : PUBLISH_FOLDER_MUTATION,
+      { id },
+      model === 'object' ? 'PublishContentiaObject' : 'PublishContentiaFolder',
+    );
+    return Result.isFailure(result) ? Result.fail(result.failure) : Result.succeed(undefined);
+  }
+
+  private async findFolderByParentName(
+    parent: string,
+    name: string,
+    stage: HygraphStage,
+  ): Promise<ContentiaResult<FolderNode | undefined>> {
+    const result = await this.dataSource.graphql<{ contentiaFolders: FolderNode[] }>(
+      FIND_FOLDER_BY_PARENT_NAME_QUERY,
+      { parent, name, stage },
+      'FindContentiaFolderByParentName',
+    );
+    return Result.isFailure(result) ? Result.fail(result.failure) : Result.succeed(result.success.contentiaFolders[0]);
+  }
+
   /**
    * Ensure folder records exist for every ancestor of `folderKey`. Walks
    * top-down, fetching by `(parent, name)` and creating any missing rung —
-   * idempotent so retries are safe.
+   * idempotent so retries are safe. With `stage: 'PUBLISHED'`, a rung that
+   * isn't published yet is published.
    */
   private async ensureFolderChain(folderKey: string): Promise<ContentiaResult<void>> {
     const trimmed = trimSlashes(folderKey);
@@ -264,21 +365,28 @@ export class HygraphStorageRepository extends StorageRepository {
     const segments = trimmed.split('/');
     for (let i = 0; i < segments.length; i++) {
       const ancestorParent = segments.slice(0, i).join('/');
-      const ancestorName = segments[i];
+      const ancestorName = segments[i]!;
       const ancestorPath = segments.slice(0, i + 1).join('/');
-      const existing = await this.dataSource.graphql<{ contentiaFolders: FolderNode[] }>(
-        FIND_FOLDER_BY_PARENT_NAME_QUERY,
-        { parent: ancestorParent, name: ancestorName, stage: this.stage },
-        'FindContentiaFolderByParentName',
-      );
-      if (Result.isFailure(existing)) return Result.fail(existing.failure);
-      if (existing.success.contentiaFolders.length > 0) continue;
-      const created = await this.dataSource.graphql<{ createContentiaFolder: FolderNode }>(
-        CREATE_FOLDER_MUTATION,
-        { data: { parent: ancestorParent, name: ancestorName, path: ancestorPath } },
-        'CreateContentiaFolder',
-      );
-      if (Result.isFailure(created)) return Result.fail(created.failure);
+      if (this.stage !== 'DRAFT') {
+        const visible = await this.findFolderByParentName(ancestorParent, ancestorName, this.stage);
+        if (Result.isFailure(visible)) return Result.fail(visible.failure);
+        if (visible.success) continue;
+      }
+      // DRAFT holds every entry, so it is the stage that says whether one exists.
+      const draft = await this.findFolderByParentName(ancestorParent, ancestorName, 'DRAFT');
+      if (Result.isFailure(draft)) return Result.fail(draft.failure);
+      let id = draft.success?.id;
+      if (id === undefined) {
+        const created = await this.dataSource.graphql<{ createContentiaFolder: FolderNode }>(
+          CREATE_FOLDER_MUTATION,
+          { data: { parent: ancestorParent, name: ancestorName, path: ancestorPath } },
+          'CreateContentiaFolder',
+        );
+        if (Result.isFailure(created)) return Result.fail(created.failure);
+        id = created.success.createContentiaFolder.id;
+      }
+      const published = await this.publishIfNeeded('folder', id);
+      if (Result.isFailure(published)) return published;
     }
     return Result.succeed(undefined);
   }
@@ -293,13 +401,14 @@ export class HygraphStorageRepository extends StorageRepository {
         const found = yield* liftResult(this.findExistingFile(key));
         if (!found) return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         const content = yield* Effect.promise(() => this.deserialize(found.extension, found.content));
+        const revisionId = yield* Effect.promise(() => this.revisionOf(found));
         return {
           type: 'object',
           key: trimSlashes(key),
           createdAt: found.createdAt,
           updatedAt: found.updatedAt,
           content,
-          metadata: { extension: found.extension, revisionId: found.updatedAt },
+          metadata: { extension: found.extension, revisionId },
         } satisfies StorageObject;
       })
     );
@@ -310,12 +419,7 @@ export class HygraphStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const trimmed = trimSlashes(key);
         if (trimmed === '') return { type: 'folder', key: '' } satisfies Folder;
-        const result = yield* liftResult(this.dataSource.graphql<{ contentiaFolders: FolderNode[] }>(
-          GET_FOLDER_QUERY,
-          { path: trimmed, stage: this.stage },
-          'GetContentiaFolder',
-        ));
-        const folder = result.contentiaFolders[0];
+        const folder = yield* this.findFolder(trimmed);
         if (!folder) return yield* Effect.fail(new NotFoundError(`No folder found at key "${key}"`));
         return {
           type: 'folder',
@@ -331,20 +435,8 @@ export class HygraphStorageRepository extends StorageRepository {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
         const trimmed = trimSlashes(key);
-        if (trimmed === '') {
-          return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit) as Effect.Effect<
-            Atom,
-            ContentiaError
-          >;
-        }
-        const folderResult = yield* Effect.result(
-          liftResult(this.dataSource.graphql<{ contentiaFolders: FolderNode[] }>(
-            GET_FOLDER_QUERY,
-            { path: trimmed, stage: this.stage },
-            'GetContentiaFolder',
-          )),
-        );
-        if (Result.isSuccess(folderResult) && folderResult.success.contentiaFolders.length > 0) {
+        const folder = trimmed === '' ? undefined : yield* this.findFolder(trimmed);
+        if (trimmed === '' || folder) {
           return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit) as Effect.Effect<
             Atom,
             ContentiaError
@@ -364,7 +456,8 @@ export class HygraphStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
         }
-        const existing = yield* liftResult(this.findExistingFile(create.key));
+        // DRAFT holds every entry, published or not.
+        const existing = yield* liftResult(this.findExistingFile(create.key, 'DRAFT'));
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -380,7 +473,7 @@ export class HygraphStorageRepository extends StorageRepository {
         const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
         if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
 
-        yield* liftResult(this.dataSource.graphql(
+        const created = yield* liftResult(this.dataSource.graphql<{ createContentiaObject: FileNode }>(
           CREATE_FILE_MUTATION,
           {
             data: {
@@ -393,6 +486,7 @@ export class HygraphStorageRepository extends StorageRepository {
           },
           'CreateContentiaObject',
         ));
+        yield* liftResult(this.publishIfNeeded('object', created.createContentiaObject.id));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -405,6 +499,17 @@ export class HygraphStorageRepository extends StorageRepository {
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
+        // Hygraph mutations take no precondition, so this check and the
+        // write are two requests; a write landing between them goes unseen.
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined) {
+          const current = yield* Effect.promise(() => this.revisionOf(existing));
+          if (current !== expected) {
+            return yield* Effect.fail(
+              new VersionMismatchError(`Object "${update.key}" is at revision ${current}, not ${expected}`),
+            );
+          }
+        }
         if (update.content) {
           const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
           yield* liftResult(this.dataSource.graphql(
@@ -412,6 +517,7 @@ export class HygraphStorageRepository extends StorageRepository {
             { id: existing.id, data: { content: serialized } },
             'UpdateContentiaObject',
           ));
+          yield* liftResult(this.publishIfNeeded('object', existing.id));
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -456,25 +562,20 @@ export class HygraphStorageRepository extends StorageRepository {
           }
 
           // Folder?
-          const folderQuery = yield* Effect.result(
-            liftResult(this.dataSource.graphql<{ contentiaFolders: FolderNode[] }>(
-              GET_FOLDER_QUERY,
-              { path: trimmed, stage: this.stage },
-              'GetContentiaFolder',
-            )),
-          );
+          const folderQuery = yield* Effect.result(this.findFolder(trimmed));
           if (Result.isFailure(folderQuery)) {
             yield* emit.recoverableError(folderQuery.failure);
             skipped += 1;
             continue;
           }
-          const folder = folderQuery.success.contentiaFolders[0];
+          const folder = folderQuery.success;
           if (folder) {
+            // DRAFT, so a child that isn't published yet still counts.
             const children = yield* Effect.result(
-              liftResult(this.dataSource.graphql<{ contentiaObjects: FileNode[], contentiaFolders: FolderNode[] }>(
-                LIST_CHILDREN_QUERY,
-                { parent: trimmed, stage: this.stage },
-                'ListContentiaChildren',
+              liftResult(this.dataSource.graphql<{ contentiaObjects: unknown[], contentiaFolders: unknown[] }>(
+                HAS_CHILDREN_QUERY,
+                { parent: trimmed, stage: 'DRAFT' },
+                'HasContentiaChildren',
               )),
             );
             if (Result.isFailure(children)) {
@@ -577,12 +678,8 @@ export class HygraphStorageRepository extends StorageRepository {
     return Effect.gen({ self: this }, function*() {
       const trimmed = trimSlashes(folderKey);
       if (trimmed !== '') {
-        const folder = yield* liftResult(this.dataSource.graphql<{ contentiaFolders: FolderNode[] }>(
-          GET_FOLDER_QUERY,
-          { path: trimmed, stage: this.stage },
-          'GetContentiaFolder',
-        ));
-        if (folder.contentiaFolders.length === 0) {
+        const folder = yield* this.findFolder(trimmed);
+        if (!folder) {
           return {
             summaries: [] as ReadonlyArray<AtomSummary>,
             missingFolder: new NotFoundError(`No folder found at key "${folderKey}"`),
@@ -597,25 +694,51 @@ export class HygraphStorageRepository extends StorageRepository {
     });
   }
 
+  /** Every child of one folder, paging both connections until neither has a next page. */
   private listFolderLevel(folderKey: string): Effect.Effect<AtomSummary[], ContentiaError> {
     return Effect.gen({ self: this }, function*() {
-      const children = yield* liftResult(this.dataSource.graphql<{
-        contentiaObjects: FileNode[],
-        contentiaFolders: FolderNode[],
-      }>(
-        LIST_CHILDREN_QUERY,
-        { parent: folderKey, stage: this.stage },
-        'ListContentiaChildren',
-      ));
+      const files: FileNode[] = [];
+      const folders: FolderNode[] = [];
+      let afterObject: string | undefined;
+      let afterFolder: string | undefined;
+      let withObjects = true;
+      let withFolders = true;
+      while (withObjects || withFolders) {
+        const page: ChildrenPage = yield* liftResult(this.dataSource.graphql<ChildrenPage>(
+          LIST_CHILDREN_QUERY,
+          {
+            parent: folderKey,
+            stage: this.stage,
+            first: PAGE_SIZE,
+            afterObject,
+            afterFolder,
+            withObjects,
+            withFolders,
+          },
+          'ListContentiaChildren',
+        ));
+        if (withObjects) {
+          const connection: Connection<FileNode> | undefined = page.contentiaObjectsConnection;
+          files.push(...(connection?.edges ?? []).map(e => e.node));
+          afterObject = connection?.pageInfo.endCursor ?? undefined;
+          withObjects = connection?.pageInfo.hasNextPage === true && afterObject !== undefined;
+        }
+        if (withFolders) {
+          const connection: Connection<FolderNode> | undefined = page.contentiaFoldersConnection;
+          folders.push(...(connection?.edges ?? []).map(e => e.node));
+          afterFolder = connection?.pageInfo.endCursor ?? undefined;
+          withFolders = connection?.pageInfo.hasNextPage === true && afterFolder !== undefined;
+        }
+      }
 
       const summaries: AtomSummary[] = [];
-      for (const folder of children.contentiaFolders) {
+      for (const folder of folders) {
         summaries.push({
           type: 'folder-summary',
           key: folderKey === '' ? folder.name : `${folderKey}/${folder.name}`,
         });
       }
-      for (const file of children.contentiaObjects) {
+      for (const file of files) {
         const fullKey = folderKey === '' ? file.name : `${folderKey}/${file.name}`;
         const ext = file.extension;
         const bareKey = ext && fullKey.endsWith(`.${ext}`)
@@ -637,7 +760,8 @@ export class HygraphStorageRepository extends StorageRepository {
       },
       pagination: {
         supported: true,
-        description: 'In-memory slicing over GraphQL list queries; cursor pagination is not exposed.',
+        description:
+          'In-memory slicing over GraphQL connections, read to the last page; cursor pagination is not exposed.',
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,

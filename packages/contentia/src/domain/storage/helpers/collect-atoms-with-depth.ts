@@ -1,7 +1,7 @@
 import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
-import type { ContentiaError } from 'contentia/core';
+import { type ContentiaError, NotFoundError } from 'contentia/core';
 
 import type { AtomSummary } from '../domain/entities/index.js';
 
@@ -26,10 +26,10 @@ export type ListFolderLevel = (
  * - `depth = 1`: direct children only (no recursion beyond the first call).
  * - `depth = 2`: children and their immediate sub-folders, etc.
  *
- * Failures from sub-folder listings are swallowed (the failing sub-tree is
- * silently omitted) to match the behaviour of all existing per-backend
- * implementations — a single inaccessible nested folder should not abort the
- * entire listing.
+ * A sub-folder whose listing fails with `NotFoundError` was removed after
+ * its parent was listed; it is left out, which is what the listing would
+ * show now. Any other failure (auth, network, a 5xx) fails the listing,
+ * like a failure listing `folderKey` itself.
  *
  * @param folderKey      - Root folder to start from.
  * @param listFolderLevel - Backend-specific flat lister (no recursion).
@@ -48,6 +48,7 @@ export function collectAtomSummariesWithDepth(
           collectAtomSummariesWithDepth(s.key, listFolderLevel, depth - 1),
         );
         if (Result.isSuccess(nested)) summaries.push(...nested.success);
+        else if (nested.failure.code !== NotFoundError.CODE) return yield* Effect.fail(nested.failure);
       }
     }
     return summaries;

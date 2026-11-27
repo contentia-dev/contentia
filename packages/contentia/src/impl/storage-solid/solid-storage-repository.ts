@@ -10,6 +10,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -28,7 +29,6 @@ import type {
 import {
   applyPagination,
   type Capabilities,
-  collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
   type DetermineExtension,
@@ -63,13 +63,6 @@ const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, C
 
 const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
-const splitPath = (key: string): { parent: string, name: string } => {
-  const k = stripSlashes(key);
-  const last = k.lastIndexOf('/');
-  if (last === -1) return { parent: '', name: k };
-  return { parent: k.slice(0, last), name: k.slice(last + 1) };
-};
-
 /**
  * A {@link StorageRepository} backed by a Solid Pod / LDP-compatible
  * server. Resources at URIs, folders at trailing-slash URIs, listings
@@ -85,8 +78,8 @@ const splitPath = (key: string): { parent: string, name: string } => {
  * with whoever provisioned the Pod. Five distinguishing traits:
  *
  *  - **URI-as-identity.** Every resource is at its canonical URL. The
- *    surfaced `revisionId` is the ETag from the server when present, or
- *    the URL itself as a fallback.
+ *    surfaced `revisionId` is the ETag from the server, or `undefined`
+ *    when it sends none.
  *
  *  - **Trailing-slash addressing.** Folder URLs end in `/`, file URLs do
  *    not. The repository builds these URLs deterministically from the
@@ -195,20 +188,31 @@ export class SolidStorageRepository extends StorageRepository {
   }
 
   /**
-   * Resolve an extension-free key to its `(url, extension)` pair via
+   * Resolve an extension-free key to its `(url, extension, etag)` via
    * parallel HEADs across the registered extensions. With small N
-   * (a few formats) this is wall-clock single-round-trip latency.
+   * (a few formats) this is wall-clock single-round-trip latency. Only
+   * 404/410 count as a miss: if any probe fails otherwise, the lookup
+   * fails, so a caller never treats an unreadable key as free.
    */
-  private async resolveFile(key: string): Promise<{ url: string, extension: string } | null> {
+  private async resolveFile(
+    key: string,
+  ): Promise<ContentiaResult<{ url: string, extension: string, etag?: string } | null>> {
     const stripped = this.stripExtension(stripSlashes(key));
     const probes = await Promise.all(
-      this.availableExtensions.map(async ext => {
-        const url = this.fileUrl(stripped, ext);
-        const r = await this.dataSource.head(url);
-        return Result.isSuccess(r) && r.success ? { url, extension: ext } : null;
-      }),
+      this.availableExtensions.map(async extension => ({
+        extension,
+        head: await this.dataSource.head(this.fileUrl(stripped, extension)),
+      })),
     );
-    return probes.find(p => p !== null) ?? null;
+    for (const { head } of probes) {
+      if (Result.isFailure(head)) return Result.fail(head.failure);
+    }
+    for (const { extension, head } of probes) {
+      if (Result.isSuccess(head) && head.success) {
+        return Result.succeed({ url: head.success.url, extension, etag: head.success.etag });
+      }
+    }
+    return Result.succeed(null);
   }
 
   /** Ensure every ancestor container exists. */
@@ -220,7 +224,8 @@ export class SolidStorageRepository extends StorageRepository {
       const url = this.folderUrl(partial);
       // HEAD probe — if it exists, skip; otherwise create.
       const exists = await this.dataSource.head(url);
-      if (Result.isSuccess(exists) && exists.success) continue;
+      if (Result.isFailure(exists)) return Result.fail(exists.failure);
+      if (exists.success) continue;
       const create = await this.dataSource.createContainer(url);
       if (Result.isFailure(create)) {
         // 412 / EntryAlreadyExists is fine — race condition or pre-existing.
@@ -235,7 +240,7 @@ export class SolidStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const resolved = yield* Effect.promise(() => this.resolveFile(key));
+        const resolved = yield* liftResult(this.resolveFile(key));
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`Solid resource not found: ${key}`));
         }
@@ -250,12 +255,8 @@ export class SolidStorageRepository extends StorageRepository {
           createdAt: resource.lastModified ?? new Date(0).toISOString(),
           updatedAt: resource.lastModified ?? new Date(0).toISOString(),
           content,
-          metadata: {
-            extension: resolved.extension,
-            // URI as identity — the URL IS the revisionId for backends
-            // without ETags. When the server emits an ETag we prefer that.
-            revisionId: resource.etag ?? resolved.url,
-          },
+          // The ETag is the only per-write version a Pod reports; without one there is no revision.
+          metadata: { extension: resolved.extension, revisionId: resource.etag },
         } satisfies StorageObject;
       })
     );
@@ -278,11 +279,10 @@ export class SolidStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.resolveFile(key));
+        const file = yield* liftResult(this.resolveFile(key));
         if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        // Neither a resource nor a container: getFolder fails with NotFoundError.
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -293,7 +293,7 @@ export class SolidStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* liftResult(this.resolveFile(create.key));
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -320,14 +320,26 @@ export class SolidStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(update.key));
+        const existing = yield* liftResult(this.resolveFile(update.key));
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`Solid resource not found: ${update.key}`));
+        }
+        // Optimistic concurrency. The probe's ETag catches a stale revision even on a server
+        // that ignores `If-Match` (the Solid Protocol doesn't require conditional requests);
+        // `If-Match` closes the gap between the probe and the PUT where the server supports it.
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && existing.etag !== undefined && existing.etag !== expected) {
+          return yield* Effect.fail(
+            new VersionMismatchError(
+              `Solid resource "${update.key}" is at revision ${existing.etag}, not ${expected}`,
+            ),
+          );
         }
         if (update.content) {
           const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
           yield* liftResult(this.dataSource.putResource(existing.url, serialized, {
             contentType: contentTypeFor(existing.extension),
+            ifMatch: expected,
           }));
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
@@ -338,7 +350,7 @@ export class SolidStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* liftResult(this.resolveFile(create.key));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
           ? yield* Effect.promise(() => this.serialize(extension, create.content!))
@@ -370,10 +382,11 @@ export class SolidStorageRepository extends StorageRepository {
    * supported) could do this in one statement on some backends, but it
    * isn't part of the core Solid spec.
    *
-   * Per-resource failure semantics:
-   *   - 204 / 200 → removed
-   *   - 404       → skipped (not found)
-   *   - other 4xx → recoverable error
+   * Per-key outcomes, each failure a recoverable error:
+   *   - resource or empty container deleted → removed
+   *   - 404 / 410 on every probe            → skipped, `NotFoundError`
+   *   - container with children (or a 409)  → skipped, `ForbiddenError`
+   *   - any other failed request            → skipped, with that request's error
    */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
@@ -387,33 +400,32 @@ export class SolidStorageRepository extends StorageRepository {
           return { removed: 0, skipped: skipped0 };
         }
 
-        const results = yield* Effect.promise(async () => {
-          // Resolve + delete in parallel per key.
-          return await Promise.all(cleanKeys.map(async k => {
-            const r = await this.resolveFile(k);
-            if (r) {
-              const del = await this.dataSource.deleteResource(r.url);
-              return Result.isSuccess(del)
-                ? { key: k, outcome: 'removed' as const }
-                : { key: k, outcome: 'failed' as const, error: del.failure };
-            }
-            // Probe folder container.
-            const containerUrl = this.folderUrl(k);
-            const headResult = await this.dataSource.head(containerUrl);
-            if (!Result.isSuccess(headResult) || !headResult.success) {
-              return { key: k, outcome: 'missing' as const };
-            }
-            // Container exists — check for children before deleting.
-            const children = await this.dataSource.listContainer(containerUrl);
-            if (Result.isSuccess(children) && children.success.length > 0) {
-              return { key: k, outcome: 'non-empty-folder' as const };
-            }
-            const del = await this.dataSource.deleteResource(containerUrl);
-            return Result.isSuccess(del)
-              ? { key: k, outcome: 'removed' as const }
-              : { key: k, outcome: 'failed' as const, error: del.failure };
-          }));
-        });
+        type Outcome =
+          | { key: string, outcome: 'removed' }
+          | { key: string, outcome: 'missing' }
+          | { key: string, outcome: 'non-empty-folder' }
+          | { key: string, outcome: 'failed', error: ContentiaError };
+
+        const removeOne = async (k: string): Promise<Outcome> => {
+          const deleted = (del: ContentiaResult<void>): Outcome =>
+            Result.isSuccess(del) ? { key: k, outcome: 'removed' } : { key: k, outcome: 'failed', error: del.failure };
+          const file = await this.resolveFile(k);
+          if (Result.isFailure(file)) return { key: k, outcome: 'failed', error: file.failure };
+          if (file.success) return deleted(await this.dataSource.deleteResource(file.success.url));
+          // Probe folder container.
+          const containerUrl = this.folderUrl(k);
+          const head = await this.dataSource.head(containerUrl);
+          if (Result.isFailure(head)) return { key: k, outcome: 'failed', error: head.failure };
+          if (!head.success) return { key: k, outcome: 'missing' };
+          // Container exists — check for children before deleting.
+          const children = await this.dataSource.listContainer(containerUrl);
+          if (Result.isFailure(children)) return { key: k, outcome: 'failed', error: children.failure };
+          if (children.success.length > 0) return { key: k, outcome: 'non-empty-folder' };
+          return deleted(await this.dataSource.deleteResource(containerUrl));
+        };
+
+        // Resolve + delete in parallel per key.
+        const results = yield* Effect.promise(() => Promise.all(cleanKeys.map(removeOne)));
 
         let removed = 0;
         let skipped = skipped0;
@@ -443,8 +455,8 @@ export class SolidStorageRepository extends StorageRepository {
   ): ContentiaStream.ContentiaStream<AtomSummary, ListAtomsDone> {
     return ContentiaStream.make<AtomSummary, ListAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const { summaries, aggregateTotal, missingFolder } = yield* this.collectFilteredSummaries(folderKey, options);
-        if (missingFolder) yield* emit.recoverableError(missingFolder);
+        const { summaries, aggregateTotal, warnings } = yield* this.collectFilteredSummaries(folderKey, options);
+        for (const warning of warnings) yield* emit.recoverableError(warning);
         if (summaries.length > 0) yield* emit.dataMany(summaries);
         return { total: aggregateTotal };
       })
@@ -454,8 +466,8 @@ export class SolidStorageRepository extends StorageRepository {
   listAtoms(folderKey: string, options: ListAtomsOptions): ContentiaStream.ContentiaStream<Atom, ListAtomsDone> {
     return ContentiaStream.make<Atom, ListAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const { summaries, aggregateTotal, missingFolder } = yield* this.collectFilteredSummaries(folderKey, options);
-        if (missingFolder) yield* emit.recoverableError(missingFolder);
+        const { summaries, aggregateTotal, warnings } = yield* this.collectFilteredSummaries(folderKey, options);
+        for (const warning of warnings) yield* emit.recoverableError(warning);
         for (const summary of summaries) {
           if (summary.type === 'object-summary') {
             const result = yield* Effect.result(ContentiaTask.runValueForwarding(this.getObject(summary.key), emit));
@@ -473,32 +485,43 @@ export class SolidStorageRepository extends StorageRepository {
   }
 
   /**
-   * One LDP container GET — the Turtle response carries every child via
-   * `ldp:contains` triples, no client-side hierarchy reconstruction needed.
+   * One LDP container GET per level — the Turtle response carries every
+   * child via `ldp:contains` triples, no client-side hierarchy
+   * reconstruction needed.
+   *
+   * A container that 404s, whether the requested one or one removed
+   * mid-walk, lists as empty with a recoverable `NotFoundError`. Any other
+   * failure, at any depth, fails the listing.
    */
   private collectFilteredSummaries(
     folderKey: string,
     options: ListAtomsOptions,
   ): Effect.Effect<
-    { summaries: ReadonlyArray<AtomSummary>, aggregateTotal: number, missingFolder?: ContentiaError },
+    { summaries: ReadonlyArray<AtomSummary>, aggregateTotal: number, warnings: ReadonlyArray<ContentiaError> },
     ContentiaError
   > {
     return Effect.gen({ self: this }, function*() {
-      // A missing *requested* container lists as empty with a recoverable warning, like the other
-      // path-addressed backends; a 404 deeper in the walk still fails the listing.
-      let missingFolder: ContentiaError | undefined;
-      const listLevel = (key: string): Effect.Effect<AtomSummary[], ContentiaError> =>
-        key !== folderKey ? this.listFolderLevel(key) : Effect.gen({ self: this }, function*() {
+      const warnings: ContentiaError[] = [];
+      const walk = (key: string, depth: number): Effect.Effect<AtomSummary[], ContentiaError> =>
+        Effect.gen({ self: this }, function*() {
           const level = yield* Effect.result(this.listFolderLevel(key));
-          if (Result.isSuccess(level)) return level.success;
-          if (level.failure.code !== NotFoundError.CODE) return yield* Effect.fail(level.failure);
-          missingFolder = level.failure;
-          return [];
+          if (Result.isFailure(level)) {
+            if (level.failure.code !== NotFoundError.CODE) return yield* Effect.fail(level.failure);
+            warnings.push(level.failure);
+            return [];
+          }
+          const summaries = [...level.success];
+          if (depth > 1) {
+            for (const child of level.success) {
+              if (child.type === 'folder-summary') summaries.push(...(yield* walk(child.key, depth - 1)));
+            }
+          }
+          return summaries;
         });
-      const all = yield* collectAtomSummariesWithDepth(folderKey, listLevel, options.depth);
-      const sorted = [...all].sort((a, b) => naturalCompare(a.key, b.key));
+      const all = yield* walk(folderKey, options.depth);
+      const sorted = all.sort((a, b) => naturalCompare(a.key, b.key));
       const aggregateTotal = sorted.length;
-      return { summaries: applyPagination(sorted, options.pagination), aggregateTotal, missingFolder };
+      return { summaries: applyPagination(sorted, options.pagination), aggregateTotal, warnings };
     });
   }
 

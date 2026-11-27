@@ -10,12 +10,14 @@ import {
 type Cond =
   | { kind: 'eq', key: string }
   | { kind: 'startsWith', prefix: string }
+  | { kind: 'depthGt', depth: number }
   | { kind: 'depthLte', depth: number }
   | { kind: 'and', children: Cond[] };
 
 const matches = (row: StorageModel, cond: Cond): boolean => {
   if (cond.kind === 'eq') return row.key === cond.key;
   if (cond.kind === 'startsWith') return row.key.startsWith(cond.prefix);
+  if (cond.kind === 'depthGt') return row.depth > cond.depth;
   if (cond.kind === 'depthLte') return row.depth <= cond.depth;
   return cond.children.every(c => matches(row, c));
 };
@@ -32,6 +34,7 @@ const makeInMemoryStore = () => {
   const queryBuilders: DrizzleStorageQueryBuilders = {
     keyEquals: value => ({ kind: 'eq', key: value }) as Cond,
     keyStartsWith: prefix => ({ kind: 'startsWith', prefix }) as Cond,
+    depthGt: value => ({ kind: 'depthGt', depth: value }) as Cond,
     depthLte: value => ({ kind: 'depthLte', depth: value }) as Cond,
     and: (...children) => ({ kind: 'and', children: children as Cond[] }) as Cond,
   };

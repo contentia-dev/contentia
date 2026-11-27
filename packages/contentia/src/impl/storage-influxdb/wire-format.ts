@@ -199,20 +199,80 @@ export const parseLineProtocolPoint = (line: string): LinePoint => {
 // ---------------------------------------------------------------------------
 
 /**
- * Parse InfluxDB's annotated-CSV response into an array of data rows.
- * Annotation rows (lines starting with `#`) are processed for type info
- * but not surfaced. Each data row maps column name → string value.
+ * Split CSV text into records of cells. Quoted cells may hold commas, `""`
+ * escapes and line breaks. An empty line comes back as an empty record, which
+ * marks a table boundary in InfluxDB's CSV.
+ */
+const parseCsvRecords = (text: string): string[][] => {
+  const records: string[][] = [];
+  let record: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+  let lineHasContent = false;
+  for (let pos = 0; pos < text.length; pos += 1) {
+    const ch = text[pos]!;
+    if (inQuotes) {
+      if (ch === '"' && text[pos + 1] === '"') {
+        cell += '"';
+        pos += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      lineHasContent = true;
+    } else if (ch === ',') {
+      record.push(cell);
+      cell = '';
+      lineHasContent = true;
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[pos + 1] === '\n') pos += 1;
+      if (lineHasContent || cell !== '') record.push(cell);
+      records.push(record);
+      record = [];
+      cell = '';
+      lineHasContent = false;
+    } else {
+      cell += ch;
+      lineHasContent = true;
+    }
+  }
+  if (inQuotes) throw new Error('Unterminated quoted cell in CSV response');
+  if (lineHasContent || cell !== '') {
+    record.push(cell);
+    records.push(record);
+  }
+  return records;
+};
+
+/**
+ * Parse InfluxDB's CSV response into an array of data rows, with or without
+ * annotations. Each table starts with its own header row (after its
+ * `#datatype` / `#group` / `#default` annotation rows, when present), and an
+ * empty line separates tables, so the header is re-read for every table.
+ * Annotation rows are skipped. Each data row maps column name → string value.
+ *
+ * A query that fails after the response has started still answers HTTP 200,
+ * with a table whose columns are `error` and `reference`. That table throws
+ * an `Error` carrying the message.
  */
 export const parseAnnotatedCsv = (text: string): Array<Record<string, string>> => {
-  const lines = text.split(/\r?\n/).filter(l => l.length > 0);
-  if (lines.length === 0) return [];
-
   let header: string[] | null = null;
   const rows: Array<Record<string, string>> = [];
 
-  for (const line of lines) {
-    if (line.startsWith('#')) continue; // annotation row — skip
-    const cells = parseCsvRow(line);
+  for (const cells of parseCsvRecords(text)) {
+    if (cells.length === 0) {
+      header = null; // table boundary
+      continue;
+    }
+    if (cells[0]!.startsWith('#')) {
+      header = null; // annotation rows precede a new header
+      continue;
+    }
     if (header === null) {
       header = cells;
       continue;
@@ -223,43 +283,13 @@ export const parseAnnotatedCsv = (text: string): Array<Record<string, string>> =
       if (colName === '' || colName === 'result' || colName === 'table') continue;
       row[colName] = cells[i] ?? '';
     }
+    const named = header.filter(c => c !== '' && c !== 'result' && c !== 'table');
+    if (named.length === 2 && named.includes('error') && named.includes('reference')) {
+      throw new Error(`Flux query failed: ${row['error'] ?? 'unknown error'}`);
+    }
     rows.push(row);
   }
   return rows;
-};
-
-/** Parse one CSV row, honouring `""` escape inside quoted strings. */
-const parseCsvRow = (line: string): string[] => {
-  const cells: string[] = [];
-  let pos = 0;
-  while (pos < line.length) {
-    if (line[pos] === '"') {
-      pos += 1;
-      let str = '';
-      while (pos < line.length) {
-        if (line[pos] === '"' && line[pos + 1] === '"') {
-          str += '"';
-          pos += 2;
-        } else if (line[pos] === '"') {
-          pos += 1;
-          break;
-        } else {
-          str += line[pos];
-          pos += 1;
-        }
-      }
-      cells.push(str);
-    } else {
-      let raw = '';
-      while (pos < line.length && line[pos] !== ',') {
-        raw += line[pos];
-        pos += 1;
-      }
-      cells.push(raw);
-    }
-    if (line[pos] === ',') pos += 1;
-  }
-  return cells;
 };
 
 // ---------------------------------------------------------------------------

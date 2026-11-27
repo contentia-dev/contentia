@@ -69,6 +69,12 @@ const TYPE_FOLDER = 'folder';
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
 
+const parseStored = (kv: EtcdKv): Effect.Effect<StoredAtom, ContentiaError> =>
+  Effect.try({
+    try: () => JSON.parse(kv.value) as StoredAtom,
+    catch: () => new InternalError(`etcd value at ${kv.key} is not valid JSON`),
+  });
+
 const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
 /**
@@ -203,22 +209,41 @@ export class EtcdStorageRepository extends StorageRepository {
   /**
    * Resolve an extension-free key to its `(etcd-key, EtcdKv)` pair via a
    * single prefix scan of `/<base>/f/<key>.` — the dot suffix prevents
-   * matching `notes/foo` against `notes/foo/bar.md`.
+   * matching `notes/foo` against `notes/foo/bar.md`. `null` means the key
+   * doesn't exist; a failed scan is returned as its error.
    */
-  private async resolveFile(key: string): Promise<{ etcdKey: string, kv: EtcdKv, extension: string } | null> {
+  private async resolveFile(
+    key: string,
+  ): Promise<ContentiaResult<{ etcdKey: string, kv: EtcdKv, extension: string } | null>> {
     const prefix = `${this.filePrefix(key)}.`;
     const scanned = await this.dataSource.listPrefix(prefix);
-    if (Result.isFailure(scanned)) return null;
+    if (Result.isFailure(scanned)) return Result.fail(scanned.failure);
     for (const kv of scanned.success) {
       // Tail after the prefix must be exactly `<ext>` — no slashes (would
       // mean a deeper subkey, not this key).
       const tail = kv.key.slice(prefix.length);
       if (tail.includes('/')) continue;
       if (this.availableExtensions.includes(tail)) {
-        return { etcdKey: kv.key, kv, extension: tail };
+        return Result.succeed({ etcdKey: kv.key, kv, extension: tail });
       }
     }
-    return null;
+    return Result.succeed(null);
+  }
+
+  /**
+   * Whether a folder exists: an explicit `/d/<k>` marker, or any file or
+   * folder marker below it.
+   */
+  private async folderExists(k: string): Promise<ContentiaResult<boolean>> {
+    const [explicit, files, folders] = await Promise.all([
+      this.dataSource.get(this.folderKey(k)),
+      this.dataSource.listPrefix(`${this.filePrefix(k)}/`, { limit: 1 }),
+      this.dataSource.listPrefix(`${this.folderKey(k)}/`, { limit: 1 }),
+    ]);
+    if (Result.isFailure(explicit)) return Result.fail(explicit.failure);
+    if (Result.isFailure(files)) return Result.fail(files.failure);
+    if (Result.isFailure(folders)) return Result.fail(folders.failure);
+    return Result.succeed(explicit.success !== null || files.success.length > 0 || folders.success.length > 0);
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -226,14 +251,11 @@ export class EtcdStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const resolved = yield* Effect.promise(() => this.resolveFile(key));
+        const resolved = yield* liftResult(this.resolveFile(key));
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`etcd key not found: ${key}`));
         }
-        const stored = yield* Effect.try({
-          try: () => JSON.parse(resolved.kv.value) as StoredAtom,
-          catch: () => new InternalError(`etcd value at ${resolved.etcdKey} is not valid JSON`),
-        });
+        const stored = yield* parseStored(resolved.kv);
         const content = yield* Effect.promise(() => this.deserialize(resolved.extension, stored.content ?? ''));
         return {
           type: 'object',
@@ -262,7 +284,7 @@ export class EtcdStorageRepository extends StorageRepository {
         }
         const explicit = yield* liftResult(this.dataSource.get(this.folderKey(k)));
         if (explicit) {
-          const stored = JSON.parse(explicit.value) as StoredAtom;
+          const stored = yield* parseStored(explicit);
           return {
             type: 'folder',
             key: k,
@@ -270,11 +292,8 @@ export class EtcdStorageRepository extends StorageRepository {
             updatedAt: stored.updatedAt,
           } satisfies Folder;
         }
-        // Implicit folder — any descendant file under `/f/<k>/`?
-        const childProbe = yield* liftResult(
-          this.dataSource.listPrefix(`${this.filePrefix(k)}/`, { limit: 1 }),
-        );
-        if (childProbe.length > 0) {
+        // Implicit folder — anything below it under `/f/<k>/` or `/d/<k>/`?
+        if (yield* liftResult(this.folderExists(k))) {
           const now = new Date().toISOString();
           return { type: 'folder', key: k, createdAt: now, updatedAt: now } satisfies Folder;
         }
@@ -286,11 +305,11 @@ export class EtcdStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.resolveFile(key));
+        const file = yield* liftResult(this.resolveFile(key));
         if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        // getFolder fails with NotFoundError when nothing is there, and with
+        // the mapped error when a lookup fails.
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -301,7 +320,7 @@ export class EtcdStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* liftResult(this.resolveFile(create.key));
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -340,12 +359,12 @@ export class EtcdStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(update.key));
+        const existing = yield* liftResult(this.resolveFile(update.key));
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`etcd key not found: ${update.key}`));
         }
         if (update.content) {
-          const stored = JSON.parse(existing.kv.value) as StoredAtom;
+          const stored = yield* parseStored(existing.kv);
           const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
           const newValue: StoredAtom = {
             ...stored,
@@ -362,16 +381,14 @@ export class EtcdStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* liftResult(this.resolveFile(create.key));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
           ? yield* Effect.promise(() => this.serialize(extension, create.content!))
           : '';
         const now = new Date().toISOString();
         const etcdKey = existing?.etcdKey ?? this.fileKey(create.key, extension);
-        const existingStored = existing
-          ? (JSON.parse(existing.kv.value) as StoredAtom)
-          : null;
+        const existingStored = existing ? yield* parseStored(existing.kv) : null;
         const newValue: StoredAtom = {
           type: TYPE_FILE,
           extension,
@@ -420,28 +437,28 @@ export class EtcdStorageRepository extends StorageRepository {
           | { kind: 'file', key: string, etcdKey: string }
           | { kind: 'empty-folder', key: string, etcdKey: string }
           | { kind: 'non-empty-folder', key: string }
-          | { kind: 'missing', key: string };
+          | { kind: 'missing', key: string }
+          | { kind: 'failed', key: string, error: ContentiaError };
 
         const resolved = yield* Effect.promise(async (): Promise<ResolvedEntry[]> => {
-          return await Promise.all(cleanKeys.map(async k => {
+          return await Promise.all(cleanKeys.map(async (k): Promise<ResolvedEntry> => {
             const r = await this.resolveFile(k);
-            if (r) return { kind: 'file', key: k, etcdKey: r.etcdKey };
-            // Not a file — check for folder (explicit marker or implicit from files).
+            if (Result.isFailure(r)) return { kind: 'failed', key: k, error: r.failure };
+            if (r.success) return { kind: 'file', key: k, etcdKey: r.success.etcdKey };
+            // Not a file — check for folder (explicit marker or implicit from children).
             const folderEtcdKey = this.folderKey(k);
             const [explicitKv, fileChildren, folderChildren] = await Promise.all([
               this.dataSource.get(folderEtcdKey),
               this.dataSource.listPrefix(`${this.filePrefix(k)}/`, { limit: 1 }),
               this.dataSource.listPrefix(`${folderEtcdKey}/`, { limit: 1 }),
             ]);
-            const isFolder = (Result.isSuccess(explicitKv) && explicitKv.success !== null)
-              || (Result.isSuccess(fileChildren) && fileChildren.success.length > 0)
-              || (Result.isSuccess(folderChildren) && folderChildren.success.length > 0);
-            if (!isFolder) return { kind: 'missing', key: k };
-            // Folder exists — check for children under /d/<k>/ or /f/<k>/.
-            const hasChildren = (Result.isSuccess(fileChildren) && fileChildren.success.length > 0)
-              || (Result.isSuccess(folderChildren) && folderChildren.success.length > 0);
+            if (Result.isFailure(explicitKv)) return { kind: 'failed', key: k, error: explicitKv.failure };
+            if (Result.isFailure(fileChildren)) return { kind: 'failed', key: k, error: fileChildren.failure };
+            if (Result.isFailure(folderChildren)) return { kind: 'failed', key: k, error: folderChildren.failure };
+            const hasChildren = fileChildren.success.length > 0 || folderChildren.success.length > 0;
             if (hasChildren) return { kind: 'non-empty-folder', key: k };
-            return { kind: 'empty-folder', key: k, etcdKey: folderEtcdKey };
+            if (explicitKv.success !== null) return { kind: 'empty-folder', key: k, etcdKey: folderEtcdKey };
+            return { kind: 'missing', key: k };
           }));
         });
 
@@ -451,6 +468,9 @@ export class EtcdStorageRepository extends StorageRepository {
         );
         const nonEmptyFolders = resolved.filter(r => r.kind === 'non-empty-folder');
         const missingEntries = resolved.filter(r => r.kind === 'missing');
+        const failedEntries = resolved.filter(
+          (r): r is Extract<ResolvedEntry, { kind: 'failed' }> => r.kind === 'failed',
+        );
 
         // ── Round-trip 2: ONE etcd Txn with N `requestDeleteRange` ops for
         //    files and empty folders. etcd transactions are linearisable.
@@ -469,7 +489,11 @@ export class EtcdStorageRepository extends StorageRepository {
         for (const m of missingEntries) {
           yield* emit.recoverableError(new NotFoundError(`etcd key not found: ${m.key}`));
         }
-        return { removed: deletable.length, skipped: skipped0 + nonEmptyFolders.length + missingEntries.length };
+        for (const f of failedEntries) yield* emit.recoverableError(f.error);
+        return {
+          removed: deletable.length,
+          skipped: skipped0 + nonEmptyFolders.length + missingEntries.length + failedEntries.length,
+        };
       })
     );
   }

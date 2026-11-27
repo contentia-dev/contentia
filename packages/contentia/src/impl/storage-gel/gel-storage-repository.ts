@@ -3,13 +3,15 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  type ContentiaError,
+  ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
+  InternalError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -68,6 +70,13 @@ const DEFAULT_IGNORE_LIST = [
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
 
+/** Run a serializer call. A `ContentiaError` it throws is kept; anything else becomes `InternalError`. */
+const attempt = <A>(thunk: () => Promise<A>, message: string): Effect.Effect<A, ContentiaError> =>
+  Effect.tryPromise({
+    try: thunk,
+    catch: cause => (cause instanceof ContentiaError ? cause : new InternalError(message, { cause })),
+  });
+
 const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
 const splitPath = (key: string): { parent: string, name: string } => {
@@ -75,6 +84,14 @@ const splitPath = (key: string): { parent: string, name: string } => {
   const last = k.lastIndexOf('/');
   if (last === -1) return { parent: '', name: k };
   return { parent: k.slice(0, last), name: k.slice(last + 1) };
+};
+
+/** `'a/b/c'` → `['a', 'a/b', 'a/b/c']`; `''` → `[]`. */
+const folderChain = (folder: string): string[] => {
+  const k = stripSlashes(folder);
+  if (k === '') return [];
+  const parts = k.split('/');
+  return parts.map((_, i) => parts.slice(0, i + 1).join('/'));
 };
 
 /** EdgeQL identifier guard — type names and module names. */
@@ -95,6 +112,8 @@ interface StoredRow {
   name: string;
   extension?: string | null;
   content?: string | null;
+  /** Write counter: 1 on insert, incremented by every update in the same statement. */
+  revision?: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -105,10 +124,11 @@ interface StoredRow {
  *
  * - Writes are shape literals with typed parameters: `INSERT ContentiaFile { path := <str>$path, … }`.
  * - Reads name the properties they load: `SELECT ContentiaFile { id, path, parent, content }`.
- * - `createFolder` inserts with `UNLESS CONFLICT ON .path`, so an existing folder is left as it is,
- *   and a file upsert adds `ELSE ( UPDATE … )`.
- * - `removeAtoms` is one `FOR p IN array_unpack(<array<str>>$paths) UNION ( DELETE … )` query: one
- *   statement, one transaction.
+ * - Every write to a file sets `revision` (1, then `.revision + 1`), which is the `revisionId`.
+ *   `updateObject` with a `revisionId` adds `.revision = <int64>$revision` to its filter.
+ * - Writing an object, or a folder, also writes a `ContentiaFolder` for every folder above it with
+ *   `UNLESS CONFLICT ON .path`, so an existing folder is left as it is.
+ * - `removeAtoms` is one `FOR p IN array_unpack(<array<str>>$paths) UNION ( DELETE … )` statement.
  */
 export class GelStorageRepository extends StorageRepository {
   private readonly dataSource: GelDataSource;
@@ -206,21 +226,89 @@ export class GelStorageRepository extends StorageRepository {
   /**
    * Resolve an extension-free key to its file row via one EdgeQL query:
    *
-   *     SELECT ContentiaFile { id, path, parent, name, extension, content, createdAt, updatedAt }
+   *     SELECT ContentiaFile { id, path, parent, name, extension, content, revision, createdAt, updatedAt }
    *     FILTER .parent = <str>$parent AND .name = <str>$name LIMIT 1
    *
-   * Indexed on `(parent, name)` if the user has declared the suggested
-   * schema index.
+   * `null` only when the query succeeds and matches nothing; a failed query
+   * fails with its mapped error.
    */
-  private async findFileRow(key: string): Promise<StoredRow | null> {
+  private findFileRow(key: string): Effect.Effect<StoredRow | null, ContentiaError> {
     const { parent, name } = splitPath(this.stripExtension(key));
-    const r = await this.dataSource.one<StoredRow>(
-      `SELECT ${this.qualifyType(this.fileType)} { id, path, parent, name, extension, content, createdAt, updatedAt }
+    return liftResult(this.dataSource.one<StoredRow>(
+      `SELECT ${this.qualifyType(this.fileType)} {
+         id, path, parent, name, extension, content, revision, createdAt, updatedAt
+       }
        FILTER .parent = <str>$parent AND .name = <str>$name LIMIT 1`,
       { parent, name },
-    );
-    if (Result.isFailure(r)) return null;
-    return r.success;
+    ));
+  }
+
+  private findFolderRow(path: string): Effect.Effect<StoredRow | null, ContentiaError> {
+    return liftResult(this.dataSource.one<StoredRow>(
+      `SELECT ${this.qualifyType(this.folderType)} { id, path, parent, name, createdAt, updatedAt }
+       FILTER .path = <str>$path LIMIT 1`,
+      { path },
+    ));
+  }
+
+  /** Whether any object or folder sits directly inside `folder`. */
+  private hasChildren(folder: string): Effect.Effect<boolean, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      for (const type of [this.fileType, this.folderType]) {
+        const child = yield* liftResult(this.dataSource.one<{ id: string }>(
+          `SELECT ${this.qualifyType(type)} { id } FILTER .parent = <str>$parent LIMIT 1`,
+          { parent: folder },
+        ));
+        if (child) return true;
+      }
+      return false;
+    });
+  }
+
+  /**
+   * Insert a `ContentiaFolder` for `folder` and every folder above it, top
+   * down, one statement each. `UNLESS CONFLICT ON .path` leaves existing
+   * folders as they are.
+   */
+  private ensureFolders(folder: string): Effect.Effect<void, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const now = new Date().toISOString();
+      for (const path of folderChain(folder)) {
+        const { parent, name } = splitPath(path);
+        yield* liftResult(this.dataSource.query(
+          `INSERT ${this.qualifyType(this.folderType)} {
+             path := <str>$path,
+             parent := <str>$parent,
+             name := <str>$name,
+             createdAt := <str>$now,
+             updatedAt := <str>$now
+           }
+           UNLESS CONFLICT ON .path`,
+          { path, parent, name, now },
+        ));
+      }
+    });
+  }
+
+  private toObject(key: string, row: StoredRow): Effect.Effect<StorageObject, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const extension = row.extension ?? this.defaultFileExtension;
+      const content = yield* attempt(
+        () => this.deserialize(extension, row.content ?? ''),
+        `Could not deserialize Gel object ${key}`,
+      );
+      return {
+        type: 'object',
+        key: stripSlashes(key),
+        createdAt: row.createdAt ?? new Date(0).toISOString(),
+        updatedAt: row.updatedAt ?? new Date(0).toISOString(),
+        content,
+        metadata: {
+          extension,
+          ...(typeof row.revision === 'number' ? { revisionId: String(row.revision) } : {}),
+        },
+      } satisfies StorageObject;
+    });
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -228,21 +316,11 @@ export class GelStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const row = yield* Effect.promise(() => this.findFileRow(key));
+        const row = yield* this.findFileRow(key);
         if (!row) {
           return yield* Effect.fail(new NotFoundError(`Gel row not found: ${key}`));
         }
-        const extension = row.extension ?? this.defaultFileExtension;
-        const content = yield* Effect.promise(() => this.deserialize(extension, row.content ?? ''));
-        return {
-          type: 'object',
-          key: stripSlashes(key),
-          createdAt: row.createdAt ?? new Date(0).toISOString(),
-          updatedAt: row.updatedAt ?? new Date(0).toISOString(),
-          content,
-          // Gel auto-generates UUID ids for every object — surface as revisionId.
-          metadata: { extension, revisionId: row.id ?? row.path },
-        } satisfies StorageObject;
+        return yield* this.toObject(key, row);
       })
     );
   }
@@ -252,27 +330,18 @@ export class GelStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(key);
         if (k === '') {
-          const probe = yield* liftResult(this.dataSource.one<{ id: string }>(
-            `SELECT ${this.qualifyType(this.fileType)} { id } LIMIT 1`,
-          ));
-          if (probe) {
-            const now = new Date().toISOString();
-            return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
-          }
-          const folderProbe = yield* liftResult(this.dataSource.one<{ id: string }>(
-            `SELECT ${this.qualifyType(this.folderType)} { id } LIMIT 1`,
-          ));
-          if (folderProbe) {
-            const now = new Date().toISOString();
-            return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
+          for (const type of [this.fileType, this.folderType]) {
+            const probe = yield* liftResult(this.dataSource.one<{ id: string }>(
+              `SELECT ${this.qualifyType(type)} { id } LIMIT 1`,
+            ));
+            if (probe) {
+              const now = new Date().toISOString();
+              return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
+            }
           }
           return yield* Effect.fail(new NotFoundError('Gel root folder is empty'));
         }
-        const explicit = yield* liftResult(this.dataSource.one<StoredRow>(
-          `SELECT ${this.qualifyType(this.folderType)} { id, path, parent, name, createdAt, updatedAt }
-           FILTER .path = <str>$path LIMIT 1`,
-          { path: k },
-        ));
+        const explicit = yield* this.findFolderRow(k);
         if (explicit) {
           return {
             type: 'folder',
@@ -281,12 +350,8 @@ export class GelStorageRepository extends StorageRepository {
             updatedAt: explicit.updatedAt ?? new Date(0).toISOString(),
           } satisfies Folder;
         }
-        // Implicit folder: any descendant file with this as parent?
-        const childProbe = yield* liftResult(this.dataSource.one<{ id: string }>(
-          `SELECT ${this.qualifyType(this.fileType)} { id } FILTER .parent = <str>$parent LIMIT 1`,
-          { parent: k },
-        ));
-        if (childProbe) {
+        // A folder with no row of its own still exists while something sits in it.
+        if (yield* this.hasChildren(k)) {
           const now = new Date().toISOString();
           return { type: 'folder', key: k, createdAt: now, updatedAt: now } satisfies Folder;
         }
@@ -298,11 +363,10 @@ export class GelStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.findFileRow(key));
-        if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        const file = yield* this.findFileRow(key);
+        if (file) return yield* this.toObject(key, file);
+        // Fails with NotFoundError when the key is neither an object nor a folder.
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -313,7 +377,7 @@ export class GelStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.findFileRow(create.key));
+        const existing = yield* this.findFileRow(create.key);
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -324,11 +388,16 @@ export class GelStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* attempt(
+          () => this.serialize(extension, create.content),
+          `Could not serialize Gel object ${create.key}`,
+        );
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const fullPath = this.filePath(create.key, extension);
         const now = new Date().toISOString();
+        yield* this.ensureFolders(parent);
         // `:=` is the EdgeQL assignment operator (not `=`, which is comparison).
+        // A concurrent create of the same path loses on `constraint exclusive` → EntryAlreadyExistsError.
         yield* liftResult(this.dataSource.query(
           `INSERT ${this.qualifyType(this.fileType)} {
              path := <str>$path,
@@ -336,6 +405,7 @@ export class GelStorageRepository extends StorageRepository {
              name := <str>$name,
              extension := <str>$extension,
              content := <str>$content,
+             revision := 1,
              createdAt := <str>$now,
              updatedAt := <str>$now
            }`,
@@ -349,19 +419,50 @@ export class GelStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileRow(update.key));
+        const existing = yield* this.findFileRow(update.key);
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`Gel row not found: ${update.key}`));
         }
+        const expected = update.metadata?.revisionId;
+        const current = typeof existing.revision === 'number' ? String(existing.revision) : undefined;
+        if (expected !== undefined && expected !== current) {
+          return yield* Effect.fail(
+            new VersionMismatchError(`Gel object ${update.key} is at revision ${current}, not ${expected}`),
+          );
+        }
         if (update.content) {
+          const content = update.content;
           const extension = existing.extension ?? this.defaultFileExtension;
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
-          yield* liftResult(this.dataSource.query(
-            `UPDATE ${this.qualifyType(this.fileType)}
-             FILTER .path = <str>$path
-             SET { content := <str>$content, updatedAt := <str>$now }`,
-            { path: existing.path, content: serialized, now: new Date().toISOString() },
-          ));
+          const serialized = yield* attempt(
+            () => this.serialize(extension, content),
+            `Could not serialize Gel object ${update.key}`,
+          );
+          const variables = { path: existing.path, content: serialized, now: new Date().toISOString() };
+          // With a revision, the filter itself carries it, so a write that lands
+          // between the read above and this statement matches no row.
+          const updated = yield* liftResult(
+            expected === undefined
+              ? this.dataSource.query<{ id: string }>(
+                `UPDATE ${this.qualifyType(this.fileType)}
+                 FILTER .path = <str>$path
+                 SET { content := <str>$content, updatedAt := <str>$now, revision := .revision + 1 }`,
+                variables,
+              )
+              : this.dataSource.query<{ id: string }>(
+                `UPDATE ${this.qualifyType(this.fileType)}
+                 FILTER .path = <str>$path AND .revision = <int64>$revision
+                 SET { content := <str>$content, updatedAt := <str>$now, revision := .revision + 1 }`,
+                { ...variables, revision: Number(expected) },
+              ),
+          );
+          if (updated.length === 0) {
+            const stillThere = yield* this.findFileRow(update.key);
+            return yield* Effect.fail(
+              stillThere && expected !== undefined
+                ? new VersionMismatchError(`Gel object ${update.key} changed since revision ${expected}`)
+                : new NotFoundError(`Gel row not found: ${update.key}`),
+            );
+          }
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -371,27 +472,29 @@ export class GelStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileRow(create.key));
+        const existing = yield* this.findFileRow(create.key);
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
-        const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+        const content = create.content;
+        const serialized = content
+          ? yield* attempt(() => this.serialize(extension, content), `Could not serialize Gel object ${create.key}`)
           : '';
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const fullPath = this.filePath(create.key, extension);
         const now = new Date().toISOString();
+        yield* this.ensureFolders(parent);
         // `UNLESS CONFLICT ON .path ELSE ( UPDATE … )` — EdgeQL's
-        // UPSERT idiom. On conflict the ELSE branch runs as the
-        // alternate action.
+        // UPSERT idiom. On conflict the ELSE branch runs against the
+        // existing object.
         yield* liftResult(this.dataSource.query(
           `INSERT ${this.qualifyType(this.fileType)} {
              path := <str>$path, parent := <str>$parent, name := <str>$name,
-             extension := <str>$extension, content := <str>$content,
+             extension := <str>$extension, content := <str>$content, revision := 1,
              createdAt := <str>$now, updatedAt := <str>$now
            }
            UNLESS CONFLICT ON .path
            ELSE (
              UPDATE ${this.qualifyType(this.fileType)}
-             SET { content := <str>$content, updatedAt := <str>$now }
+             SET { content := <str>$content, updatedAt := <str>$now, revision := .revision + 1 }
            )`,
           { path: fullPath, parent, name, extension, content: serialized, now },
         ));
@@ -405,123 +508,92 @@ export class GelStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(folderCreate.key);
         if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
-        const { parent, name } = splitPath(k);
-        const now = new Date().toISOString();
-        // UNLESS CONFLICT ON .path with no ELSE branch — idempotent
-        // insert; existing rows are left untouched.
-        yield* liftResult(this.dataSource.query(
-          `INSERT ${this.qualifyType(this.folderType)} {
-             path := <str>$path,
-             parent := <str>$parent,
-             name := <str>$name,
-             createdAt := <str>$now,
-             updatedAt := <str>$now
-           }
-           UNLESS CONFLICT ON .path`,
-          { path: k, parent, name, now },
-        ));
+        yield* this.ensureFolders(k);
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
     );
   }
 
+  /**
+   * Every key is resolved before anything is deleted, and a failed lookup
+   * fails the whole call. The objects are then deleted by one
+   * `FOR … UNION ( DELETE … )` statement. A key that is not an object is
+   * treated as a folder: one with something in it is skipped with a
+   * recoverable `ForbiddenError`, an empty `ContentiaFolder` is deleted, and
+   * anything else is skipped with a recoverable `NotFoundError`.
+   */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
         const cleanKeys = keys.map(s => stripSlashes(s)).filter(s => s !== '');
         const skipped0 = keys.length - cleanKeys.length;
-        if (cleanKeys.length === 0) {
-          for (let i = 0; i < skipped0; i++) {
-            yield* emit.recoverableError(new BadRequestError('Refusing to delete empty key'));
+        for (let i = 0; i < skipped0; i++) {
+          yield* emit.recoverableError(new BadRequestError('Refusing to delete empty key'));
+        }
+        if (cleanKeys.length === 0) return { removed: 0, skipped: skipped0 };
+
+        // ── Resolve every key: object, non-empty folder, empty folder row, or nothing.
+        const files: Array<{ key: string, row: StoredRow }> = [];
+        const emptyFolders: Array<{ key: string, path: string }> = [];
+        const nonEmptyFolders: string[] = [];
+        const missing: string[] = [];
+        for (const k of cleanKeys) {
+          const row = yield* this.findFileRow(k);
+          if (row) {
+            files.push({ key: k, row });
+            continue;
           }
-          return { removed: 0, skipped: skipped0 };
+          if (yield* this.hasChildren(k)) {
+            nonEmptyFolders.push(k);
+            continue;
+          }
+          const folder = yield* this.findFolderRow(k);
+          if (folder) emptyFolders.push({ key: k, path: folder.path });
+          else missing.push(k);
         }
 
-        // ── Round-trip 1: resolve every key to its full path via parallel SELECTs.
-        const resolved = yield* Effect.promise(async () => {
-          const out: Array<{ key: string, resolved: StoredRow | null }> = [];
-          for (const k of cleanKeys) {
-            out.push({ key: k, resolved: await this.findFileRow(k) });
-          }
-          return out;
-        });
-
-        const found = resolved.filter(r => r.resolved !== null) as Array<{ key: string, resolved: StoredRow }>;
-        const fileMissing = resolved.filter(r => r.resolved === null);
-
-        // ── Round-trip 1b: for keys with no matching ContentiaFile, probe ContentiaFolder.
-        interface FolderProbeResult {
-          key: string;
-          folderRow: StoredRow | null;
-          hasChildren: boolean;
-        }
-        const folderProbes = yield* Effect.promise(async (): Promise<FolderProbeResult[]> => {
-          const results: FolderProbeResult[] = [];
-          for (const m of fileMissing) {
-            const folderResult = await this.dataSource.one<StoredRow>(
-              `SELECT ${this.qualifyType(this.folderType)} { id, path, parent, name, createdAt, updatedAt }
-               FILTER .path = <str>$path LIMIT 1`,
-              { path: m.key },
-            );
-            const folderRow = Result.isSuccess(folderResult) ? (folderResult.success as StoredRow | null) : null;
-            let hasChildren = false;
-            if (folderRow) {
-              const childResult = await this.dataSource.one<{ id: string }>(
-                `SELECT ${this.qualifyType(this.fileType)} { id } FILTER .parent = <str>$parent LIMIT 1`,
-                { parent: m.key },
-              );
-              if (Result.isSuccess(childResult) && childResult.success) {
-                hasChildren = true;
-              } else {
-                const folderChildResult = await this.dataSource.one<{ id: string }>(
-                  `SELECT ${this.qualifyType(this.folderType)} { id } FILTER .parent = <str>$parent LIMIT 1`,
-                  { parent: m.key },
-                );
-                hasChildren = Result.isSuccess(folderChildResult) && folderChildResult.success !== null;
-              }
-            }
-            results.push({ key: m.key, folderRow, hasChildren });
-          }
-          return results;
-        });
-
-        const emptyFolders = folderProbes.filter(p => p.folderRow !== null && !p.hasChildren) as Array<
-          FolderProbeResult & { folderRow: StoredRow }
-        >;
-        const nonEmptyFolders = folderProbes.filter(p => p.folderRow !== null && p.hasChildren);
-        const trulyMissing = folderProbes.filter(p => p.folderRow === null);
-
-        // ── Round-trip 2: ONE EdgeQL `FOR ... UNION (...)` query for files.
-        // Single statement; one transaction. Iterates the unpacked
-        // <array<str>> parameter, running DELETE once per element.
-        if (found.length > 0) {
-          const paths = found.map(f => f.resolved.path);
-          yield* liftResult(this.dataSource.query(
+        // ── ONE `FOR ... UNION ( DELETE ... )` statement for every object. It
+        // returns the deleted objects; one deleted in the meantime is missing.
+        let removed = 0;
+        if (files.length > 0) {
+          const deleted = yield* liftResult(this.dataSource.query<{ id: string }>(
             `FOR p IN array_unpack(<array<str>>$paths) UNION (
                DELETE ${this.qualifyType(this.fileType)} FILTER .path = p
              )`,
-            { paths },
+            { paths: files.map(f => f.row.path) },
           ));
+          const deletedIds = new Set(deleted.map(d => d.id));
+          for (const f of files) {
+            if (f.row.id !== undefined && deletedIds.has(f.row.id)) {
+              removed += 1;
+              yield* emit.data(f.key);
+            } else {
+              missing.push(f.key);
+            }
+          }
         }
 
-        // ── Round-trip 3: delete empty folder records one by one.
+        // ── Empty folder rows, one statement each.
         for (const ef of emptyFolders) {
-          yield* liftResult(this.dataSource.query(
+          const deleted = yield* liftResult(this.dataSource.query<{ id: string }>(
             `DELETE ${this.qualifyType(this.folderType)} FILTER .path = <str>$path`,
-            { path: ef.folderRow.path },
+            { path: ef.path },
           ));
+          if (deleted.length > 0) {
+            removed += 1;
+            yield* emit.data(ef.key);
+          } else {
+            missing.push(ef.key);
+          }
         }
 
-        for (const f of found) yield* emit.data(f.key);
-        for (const ef of emptyFolders) yield* emit.data(ef.key);
-        for (const nef of nonEmptyFolders) {
-          yield* emit.recoverableError(new ForbiddenError(`Cannot remove non-empty folder: ${nef.key}`));
+        for (const k of nonEmptyFolders) {
+          yield* emit.recoverableError(new ForbiddenError(`Cannot remove non-empty folder: ${k}`));
         }
-        for (const m of trulyMissing) {
-          yield* emit.recoverableError(new NotFoundError(`Gel row not found: ${m.key}`));
+        for (const k of missing) {
+          yield* emit.recoverableError(new NotFoundError(`Gel row not found: ${k}`));
         }
-        const skipped = skipped0 + nonEmptyFolders.length + trulyMissing.length;
-        return { removed: found.length + emptyFolders.length, skipped };
+        return { removed, skipped: skipped0 + nonEmptyFolders.length + missing.length };
       })
     );
   }
@@ -560,9 +632,8 @@ export class GelStorageRepository extends StorageRepository {
   }
 
   /**
-   * Two parallel EdgeQL queries — one per type — with `FILTER .parent =
-   * <str>$parent`. Could be one query via a UNION but the two-statement
-   * form is clearer.
+   * Two EdgeQL queries per folder level, one per type, each filtered with
+   * `FILTER .parent = <str>$parent`.
    */
   private collectFilteredSummaries(
     folderKey: string,

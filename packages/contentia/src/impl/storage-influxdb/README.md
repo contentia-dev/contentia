@@ -56,38 +56,48 @@ retention period, entries whose latest point has expired disappear.
 
 ## Data model
 
-Each object or folder is a point in the measurement. Tags are indexed and used in filters and delete
-predicates; the content is a field:
+Each object or folder is a series in the measurement. Tags are indexed and used in filters and
+delete predicates; the content is a field:
 
-| Column                                | Kind  | Contents                                                      |
-| ------------------------------------- | ----- | ------------------------------------------------------------- |
-| `kind`                                | tag   | `file` or `folder`                                            |
-| `parent`, `name`, `extension`, `path` | tag   | parent folder, base name, extension, full path with extension |
-| `content`                             | field | serialized content (empty for folders)                        |
-| `_time`                               | time  | write time                                                    |
+| Column         | Kind  | Contents                                            |
+| -------------- | ----- | --------------------------------------------------- |
+| `kind`         | tag   | `file` or `folder`                                  |
+| `parent`       | tag   | parent folder path, `/` for the root                |
+| `name`, `path` | tag   | base name, full path (with the extension for files) |
+| `extension`    | tag   | file extension (files only)                         |
+| `content`      | field | serialized content as a JSON string (files only)    |
+| `revision`     | field | random token, new on every write                    |
+| `_time`        | time  | write time                                          |
+
+InfluxDB rejects empty tag values, so the root's `parent` is `/`, and folders carry no `extension`
+tag. Line protocol can't hold a newline inside a value, so `content` stores the serialized text
+JSON-encoded and reads decode it.
 
 Writes use line protocol (`POST /api/v2/write`), reads are Flux queries (`POST /api/v2/query`) whose
-annotated CSV responses are parsed by `parseAnnotatedCsv`, and deletes go through
-`POST /api/v2/delete` with an `_measurement="…" AND path="…"` predicate. The line protocol and CSV
-helpers are exported from the subpath as well. Requests authenticate with
-`Authorization: Token <token>`, not `Bearer`; a proxy that rewrites the scheme breaks them.
+CSV responses are parsed by `parseAnnotatedCsv`, and deletes go through `POST /api/v2/delete` with
+an `_measurement="…" AND kind="…" AND path="…"` predicate. The line protocol and CSV helpers are
+exported from the subpath as well. Requests authenticate with `Authorization: Token <token>`, not
+`Bearer`; a proxy that rewrites the scheme breaks them.
 
 ## Behaviour notes
 
 - **Versions.** `updateObject` and `createOrUpdateObject` write a new point; older points stay in
   the bucket until the entry is deleted or expires. Concurrent writes to the same entry produce two
-  points and the later one wins on read.
-- **Timestamps.** `createdAt`, `updatedAt` and `metadata.revisionId` are all the `_time` of the
-  latest point, so `createdAt` moves on every update. Timestamps are written as nanosecond strings
-  from `Date.now()`, so they have millisecond resolution.
-- **Folders.** A folder exists if it has a folder point or any entry has it as `parent`. Creating an
-  object does not write folder points for its ancestors, so a folder only appears in its parent's
-  listing after `createFolder`. Listing a folder that doesn't exist completes empty, with no
-  warning.
+  points and the later one wins on read. Two writes to the same entry in the same millisecond land
+  on the same timestamp, and InfluxDB keeps the newer field values.
+- **Timestamps and revisions.** `createdAt` and `updatedAt` are both the `_time` of the latest
+  point, so `createdAt` moves on every update. Timestamps are written as nanosecond strings from
+  `Date.now()`, so they have millisecond resolution. `metadata.revisionId` is the point's `revision`
+  field, so it changes on every write even within one millisecond.
+- **Folders.** Creating an object or a folder also writes a folder point for every ancestor that
+  doesn't have one, so `a/b/leaf` makes `a` and `a/b` show up in listings and `getFolder`.
+  `createFolder` on an existing folder writes nothing. Listing a folder that doesn't exist completes
+  empty, with no warning.
 - **Deletes.** `removeAtoms` looks up each key and then sends one delete request per key in
   parallel. InfluxDB's delete predicates only support `=` joined with `AND`, so there is no bulk
-  delete. Only objects are resolved: a missing key, or a key that names a folder, is reported as
-  skipped with a recoverable `NotFoundError`.
+  delete. A folder is deleted only when nothing has it as its parent; a non-empty folder is skipped
+  with a recoverable `ForbiddenError`, and a missing key with a recoverable `NotFoundError`.
+  Deleting an object leaves its folders in place.
 - **Cardinality.** Every entry is its own series. Large content sets can reach the bucket's series
   cardinality limit; split tenants across buckets if that becomes a problem.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the query result. Cursor
@@ -95,17 +105,17 @@ helpers are exported from the subpath as well. Requests authenticate with
 
 ## Errors
 
-| InfluxDB response    | Error                     |
-| -------------------- | ------------------------- |
-| network failure      | `ServiceUnavailableError` |
-| 401                  | `AuthenticationError`     |
-| 403                  | `ForbiddenError`          |
-| 404                  | `NotFoundError`           |
-| 429                  | `TooManyRequestsError`    |
-| 5xx                  | `ServiceUnavailableError` |
-| other non-2xx        | `InternalError`           |
-| unparseable CSV body | `InternalError`           |
+| InfluxDB response                                  | Error                     |
+| -------------------------------------------------- | ------------------------- |
+| network failure                                    | `ServiceUnavailableError` |
+| 401                                                | `AuthenticationError`     |
+| 403                                                | `ForbiddenError`          |
+| 404                                                | `NotFoundError`           |
+| 429                                                | `TooManyRequestsError`    |
+| 5xx                                                | `ServiceUnavailableError` |
+| other non-2xx                                      | `InternalError`           |
+| unparseable CSV body, or an `error` table in a 200 | `InternalError`           |
+| a point line protocol can't carry                  | `BadRequestError`         |
 
-The object lookup behind `getObject`, `updateObject` and `removeAtoms` treats a failed query as a
-missing object, so a query error there surfaces as `NotFoundError` rather than the mapped error.
-`getAtom` on a key that is neither an object nor a folder fails with `BadRequestError`.
+`getObject`, `getFolder` and `getAtom` fail with `NotFoundError` only when nothing exists at the
+key. A failed query fails them with its own error, and `createObject` does not write after one.

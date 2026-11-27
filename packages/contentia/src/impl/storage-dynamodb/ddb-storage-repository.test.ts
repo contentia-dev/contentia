@@ -1,4 +1,11 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  TooManyRequestsError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { describe, expect, it } from 'vitest';
 
@@ -8,6 +15,14 @@ import { ddbContractCase, inMemoryDynamoDBCommands, InMemoryDynamoDBDocumentClie
 runStorageRepositoryContract(ddbContractCase);
 
 const TABLE = 'storage-table';
+
+const serializerRegistry = {
+  md: {
+    format: { mediaType: 'text/markdown' } as never,
+    serializeDocumentFileContents: async (content: unknown) => String((content as { body?: string }).body ?? ''),
+    deserializeDocumentFileContents: async (raw: string) => ({ body: raw }),
+  },
+};
 
 const setup = (options: { partitionPrefix?: string, maxPageItems?: number } = {}) => {
   const client = new InMemoryDynamoDBDocumentClient({
@@ -20,13 +35,7 @@ const setup = (options: { partitionPrefix?: string, maxPageItems?: number } = {}
       commands: inMemoryDynamoDBCommands,
       tableName: TABLE,
       partitionPrefix,
-      serializerRegistry: {
-        md: {
-          format: { mediaType: 'text/markdown' } as never,
-          serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
-          deserializeDocumentFileContents: async raw => ({ body: raw }),
-        },
-      },
+      serializerRegistry,
       defaultFileExtension: 'md',
     });
   const rows = client.table(TABLE);
@@ -227,7 +236,80 @@ describe('DdbStorageRepository CRUD round-trip', () => {
     expect(attempt.data).toEqual([]);
     expect(attempt.done.skipped).toBe(1);
     expect(attempt.recoverableErrors).toHaveLength(1);
+    expect(attempt.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
     expect(rows.get('STORAGE#')?.get('notes')).toBeTruthy();
+  });
+
+  it('removes an empty folder and reports a missing key as skipped with NotFoundError', async () => {
+    const { repo, rows } = setup();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
+
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty', 'nope']));
+    expect(result.data).toEqual(['empty']);
+    expect(result.done).toEqual({ removed: 1, skipped: 1 });
+    expect(result.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+    expect(rows.get('STORAGE#')?.get('empty')).toBeUndefined();
+  });
+
+  it('does not overwrite an object when reading its current row fails', async () => {
+    const { client, rows, seedFile } = setup();
+    seedFile('', 'hello.md', 'one');
+    const throttled = new DdbStorageRepository({
+      client: {
+        send: async command => {
+          if (command instanceof inMemoryDynamoDBCommands.GetCommand) {
+            throw Object.assign(new Error('Rate exceeded'), {
+              name: 'ThrottlingException',
+              $metadata: { httpStatusCode: 400 },
+            });
+          }
+          return client.send(command);
+        },
+      },
+      commands: inMemoryDynamoDBCommands,
+      tableName: TABLE,
+      serializerRegistry,
+      defaultFileExtension: 'md',
+    });
+
+    await expect(
+      ContentiaTask.runPromise(throttled.updateObject({ key: 'hello', content: { body: 'two' } })),
+    ).rejects.toThrow(TooManyRequestsError);
+    expect(rows.get('STORAGE#')?.get('hello.md')?.Content).toBe('one');
+  });
+});
+
+describe('DdbStorageRepository with a table that does not exist', () => {
+  const missingTable = () => {
+    const { client } = setup();
+    return new DdbStorageRepository({
+      client,
+      commands: inMemoryDynamoDBCommands,
+      tableName: 'no-such-table',
+      serializerRegistry,
+      defaultFileExtension: 'md',
+    });
+  };
+
+  it('fails reads with InternalError, not NotFoundError', async () => {
+    const repo = missingTable();
+    const error = await ContentiaTask.runPromise(repo.getObject('hello')).catch(e => e);
+    expect(error).toBeInstanceOf(InternalError);
+    expect(String(error.message)).toMatch(/no-such-table/);
+    await expect(ContentiaTask.runPromise(repo.getAtom('hello'))).rejects.toThrow(InternalError);
+    await expect(
+      ContentiaStream.runPromiseCollect(repo.listAtomSummaries('', listAll)),
+    ).rejects.toThrow(InternalError);
+  });
+
+  it('fails writes and deletes with InternalError instead of treating the key as free or missing', async () => {
+    const repo = missingTable();
+    await expect(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'hello', content: { body: 'x' } })),
+    ).rejects.toThrow(InternalError);
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['hello']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(InternalError);
   });
 });
 

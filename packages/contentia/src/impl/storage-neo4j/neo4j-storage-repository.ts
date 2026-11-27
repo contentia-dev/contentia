@@ -10,6 +10,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -96,9 +97,17 @@ interface StoredNode {
   name: string;
   extension?: string;
   content?: string;
+  /** Write counter: 1 on create, +1 on every update. */
+  revision?: number;
   createdAt: string;
   updatedAt: string;
 }
+
+/** `notes/sub` → `{ name: 'sub', parent: 'notes' }`, for the folder records of a path. */
+const folderNames = (path: string): { name: string, parent: string } => {
+  const slash = path.lastIndexOf('/');
+  return slash === -1 ? { name: path, parent: '' } : { name: path.slice(slash + 1), parent: path.slice(0, slash) };
+};
 
 /**
  * A {@link StorageRepository} backed by Neo4j via the transactional HTTP
@@ -125,9 +134,13 @@ interface StoredNode {
  *    body with N statements — atomic at the endpoint, no `BEGIN`/`COMMIT`
  *    keywords needed.
  *
- *  - **`MERGE` for idempotent folder creation.** `MERGE (f:ContentiaFolder
- *    {path: $path})` either matches an existing node or creates a new
- *    one — Cypher's get-or-create primitive.
+ *  - **`MERGE` for idempotent folder creation.**
+ *    `MERGE (f:ContentiaFolder {path: $path})` either matches an existing
+ *    node or creates a new one — Cypher's get-or-create primitive. Writes MERGE every folder
+ *    above a key and its `[:CHILD_OF]` edge, so the whole chain is linked.
+ *
+ * File nodes carry a `revision` counter, set to 1 on create and raised by
+ * every update; it is the object's `metadata.revisionId`.
  */
 export class Neo4jStorageRepository extends StorageRepository {
   private readonly dataSource: Neo4jDataSource;
@@ -223,16 +236,57 @@ export class Neo4jStorageRepository extends StorageRepository {
    *     MATCH (f:ContentiaFile {parent: $parent, name: $name}) RETURN f LIMIT 1
    *
    * Indexed lookup on `(parent, name)` if the user has defined the
-   * recommended index (see README).
+   * recommended index (see README). A failed request is returned, never
+   * read as a miss.
    */
-  private async findFileNode(key: string): Promise<StoredNode | null> {
+  private async findFileNode(key: string): Promise<ContentiaResult<StoredNode | null>> {
     const { parent, name } = splitPath(this.stripExtension(key));
     const r = await this.dataSource.run(
       `MATCH (f:${this.fileLabel} {parent: $parent, name: $name}) RETURN f LIMIT 1`,
       { parent, name },
     );
-    if (Result.isFailure(r)) return null;
-    return firstNodeProps<StoredNode>(r.success);
+    if (Result.isFailure(r)) return Result.fail(r.failure);
+    return Result.succeed(firstNodeProps<StoredNode>(r.success));
+  }
+
+  /** Any file or folder whose `parent` is `folderKey`. Only this repository's labels count. */
+  private hasChild(folderKey: string): Effect.Effect<boolean, ContentiaError> {
+    return liftResult(this.dataSource.run(
+      `MATCH (c) WHERE (c:${this.fileLabel} OR c:${this.folderLabel}) AND c.parent = $parent RETURN c LIMIT 1`,
+      { parent: folderKey },
+    )).pipe(Effect.map(result => result.data.length > 0));
+  }
+
+  /**
+   * Statements that MERGE the folder at `folderPath` and every folder above
+   * it, each linked to its parent by `[:CHILD_OF]`. Idempotent.
+   */
+  private folderChainStatements(folderPath: string, now: string): CypherStatement[] {
+    const segments = stripSlashes(folderPath).split('/').filter(s => s !== '');
+    const statements: CypherStatement[] = [];
+    for (let i = 1; i <= segments.length; i += 1) {
+      const path = segments.slice(0, i).join('/');
+      const { name, parent } = folderNames(path);
+      statements.push({
+        statement: `MERGE (f:${this.folderLabel} {path: $path})
+             ON CREATE SET f.name = $name, f.parent = $parent, f.createdAt = $now, f.updatedAt = $now`,
+        parameters: { path, name, parent, now },
+      });
+      if (parent !== '') statements.push(this.linkToParentStatement(this.folderLabel, path, parent, now));
+    }
+    return statements;
+  }
+
+  /** Link the node at `path` to the folder at `parent`, creating that folder if needed. */
+  private linkToParentStatement(label: string, path: string, parent: string, now: string): CypherStatement {
+    const names = folderNames(parent);
+    return {
+      statement: `MATCH (f:${label} {path: $path})
+             MERGE (p:${this.folderLabel} {path: $parent})
+               ON CREATE SET p.name = $parentName, p.parent = $parentParent, p.createdAt = $now, p.updatedAt = $now
+             MERGE (f)-[:${this.relationshipType}]->(p)`,
+      parameters: { path, parent, parentName: names.name, parentParent: names.parent, now },
+    };
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -240,7 +294,7 @@ export class Neo4jStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const node = yield* Effect.promise(() => this.findFileNode(key));
+        const node = yield* liftResult(this.findFileNode(key));
         if (!node) {
           return yield* Effect.fail(new NotFoundError(`Neo4j file node not found: ${key}`));
         }
@@ -252,10 +306,8 @@ export class Neo4jStorageRepository extends StorageRepository {
           createdAt: node.createdAt ?? new Date(0).toISOString(),
           updatedAt: node.updatedAt ?? new Date(0).toISOString(),
           content,
-          // The node's logical id — `<label>:<path>` — surfaces as revisionId.
-          // Neo4j has element-ids (`elementId(f)`) but they're per-instance,
-          // not stable across restores. Path is the stable identifier.
-          metadata: { extension, revisionId: `${this.fileLabel}:${node.path}` },
+          // A node written by something other than this repository may have no counter.
+          metadata: { extension, revisionId: typeof node.revision === 'number' ? String(node.revision) : undefined },
         } satisfies StorageObject;
       })
     );
@@ -291,12 +343,8 @@ export class Neo4jStorageRepository extends StorageRepository {
             updatedAt: node.updatedAt ?? new Date(0).toISOString(),
           } satisfies Folder;
         }
-        // Implicit folder — any descendant?
-        const implicit = yield* liftResult(this.dataSource.run(
-          `MATCH (c) WHERE c.parent = $parent RETURN c LIMIT 1`,
-          { parent: k },
-        ));
-        if (implicit.data.length > 0) {
+        // Implicit folder — any child?
+        if (yield* this.hasChild(k)) {
           const now = new Date().toISOString();
           return { type: 'folder', key: k, createdAt: now, updatedAt: now } satisfies Folder;
         }
@@ -308,11 +356,9 @@ export class Neo4jStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.findFileNode(key));
+        const file = yield* liftResult(this.findFileNode(key));
         if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -323,7 +369,7 @@ export class Neo4jStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.findFileNode(create.key));
+        const existing = yield* liftResult(this.findFileNode(create.key));
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -339,33 +385,20 @@ export class Neo4jStorageRepository extends StorageRepository {
         const fullPath = this.filePath(create.key, extension);
         const now = new Date().toISOString();
 
-        // Two-statement transaction in ONE `tx/commit` body:
-        //   1. CREATE the file node with all properties.
-        //   2. MERGE (or skip, if parent is '') the parent folder and the
-        //      [:CHILD_OF] relationship.
-        // The whole thing is atomic at the endpoint — partial failures
-        // roll back.
+        // One `tx/commit` body: CREATE the file node, MERGE every folder above
+        // it (each linked to its own parent), then link the file to its
+        // folder. The whole thing is atomic at the endpoint — partial
+        // failures roll back.
         const statements: CypherStatement[] = [
           {
             statement:
-              `CREATE (f:${this.fileLabel} {path: $path, parent: $parent, name: $name, extension: $extension, content: $content, createdAt: $now, updatedAt: $now}) RETURN f`,
+              `CREATE (f:${this.fileLabel} {path: $path, parent: $parent, name: $name, extension: $extension, content: $content, revision: 1, createdAt: $now, updatedAt: $now}) RETURN f`,
             parameters: { path: fullPath, parent, name, extension, content: serialized, now },
           },
         ];
         if (parent !== '') {
-          statements.push({
-            statement: `MATCH (f:${this.fileLabel} {path: $path})
-               MERGE (p:${this.folderLabel} {path: $parent})
-                 ON CREATE SET p.name = $parentName, p.parent = $parentParent, p.createdAt = $now, p.updatedAt = $now
-               MERGE (f)-[:${this.relationshipType}]->(p)`,
-            parameters: {
-              path: fullPath,
-              parent,
-              parentName: parent.includes('/') ? parent.slice(parent.lastIndexOf('/') + 1) : parent,
-              parentParent: parent.includes('/') ? parent.slice(0, parent.lastIndexOf('/')) : '',
-              now,
-            },
-          });
+          statements.push(...this.folderChainStatements(parent, now));
+          statements.push(this.linkToParentStatement(this.fileLabel, fullPath, parent, now));
         }
         yield* liftResult(this.dataSource.batch(statements));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
@@ -376,18 +409,35 @@ export class Neo4jStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileNode(update.key));
+        const existing = yield* liftResult(this.findFileNode(update.key));
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`Neo4j file node not found: ${update.key}`));
+        }
+        const expectedId = update.metadata?.revisionId;
+        const expected = expectedId === undefined ? null : Number(expectedId);
+        const mismatch = () =>
+          new VersionMismatchError(
+            `Neo4j file node ${update.key} is not at revision ${expectedId ?? '?'}`,
+          );
+        if (expected !== null && (!Number.isInteger(expected) || expected !== existing.revision)) {
+          return yield* Effect.fail(mismatch());
         }
         if (update.content) {
           const extension = existing.extension ?? this.defaultFileExtension;
           const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
-          // `SET` overwrites the named properties; `+=` would merge.
-          yield* liftResult(this.dataSource.run(
-            `MATCH (f:${this.fileLabel} {path: $path}) SET f.content = $content, f.updatedAt = $now RETURN f`,
-            { path: existing.path, content: serialized, now: new Date().toISOString() },
+          // The revision check sits in the same statement as the write, so a
+          // concurrent update between our read and this write is caught:
+          // the WHERE matches nothing and no row comes back.
+          const result = yield* liftResult(this.dataSource.run(
+            `MATCH (f:${this.fileLabel} {path: $path}) WHERE $expected IS NULL OR f.revision = $expected SET f.content = $content, f.updatedAt = $now, f.revision = coalesce(f.revision, 0) + 1 RETURN f`,
+            {
+              path: existing.path,
+              expected: expected ?? existing.revision ?? null,
+              content: serialized,
+              now: new Date().toISOString(),
+            },
           ));
+          if (result.data.length === 0) return yield* Effect.fail(mismatch());
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -397,7 +447,7 @@ export class Neo4jStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileNode(create.key));
+        const existing = yield* liftResult(this.findFileNode(create.key));
         if (existing) {
           return yield* ContentiaTask.runValueForwarding(
             this.updateObject({
@@ -417,33 +467,9 @@ export class Neo4jStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(folderCreate.key);
         if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
-        const { parent, name } = splitPath(k);
-        const now = new Date().toISOString();
-        // `MERGE` is Cypher's idempotent get-or-create. If the node
-        // already exists, it just matches; otherwise the `ON CREATE SET`
-        // clause initialises it.
-        const statements: CypherStatement[] = [
-          {
-            statement: `MERGE (f:${this.folderLabel} {path: $path})
-                 ON CREATE SET f.name = $name, f.parent = $parent, f.createdAt = $now, f.updatedAt = $now`,
-            parameters: { path: k, name, parent, now },
-          },
-        ];
-        if (parent !== '') {
-          statements.push({
-            statement: `MATCH (f:${this.folderLabel} {path: $path})
-               MERGE (p:${this.folderLabel} {path: $parent})
-                 ON CREATE SET p.name = $parentName, p.parent = $parentParent, p.createdAt = $now, p.updatedAt = $now
-               MERGE (f)-[:${this.relationshipType}]->(p)`,
-            parameters: {
-              path: k,
-              parent,
-              parentName: parent.includes('/') ? parent.slice(parent.lastIndexOf('/') + 1) : parent,
-              parentParent: parent.includes('/') ? parent.slice(0, parent.lastIndexOf('/')) : '',
-              now,
-            },
-          });
-        }
+        // `MERGE` is Cypher's idempotent get-or-create: the folder and every
+        // folder above it, each linked to its parent, in one transaction.
+        const statements = this.folderChainStatements(k, new Date().toISOString());
         yield* liftResult(this.dataSource.batch(statements));
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
@@ -463,13 +489,11 @@ export class Neo4jStorageRepository extends StorageRepository {
         }
 
         // ── Round-trip 1: resolve every key to its node path, one find per key.
-        const resolved = yield* Effect.promise(async () => {
-          const out: Array<{ key: string, resolved: StoredNode | null }> = [];
-          for (const k of cleanKeys) {
-            out.push({ key: k, resolved: await this.findFileNode(k) });
-          }
-          return out;
-        });
+        // A failed lookup fails the call rather than reading as "missing".
+        const resolved: Array<{ key: string, resolved: StoredNode | null }> = [];
+        for (const k of cleanKeys) {
+          resolved.push({ key: k, resolved: yield* liftResult(this.findFileNode(k)) });
+        }
 
         const found = resolved.filter(r => r.resolved !== null) as Array<{ key: string, resolved: StoredNode }>;
         const fileMissing = resolved.filter(r => r.resolved === null);
@@ -488,11 +512,8 @@ export class Neo4jStorageRepository extends StorageRepository {
             { path: k },
           ));
           const explicit = explicitResult.data.length > 0;
-          const childResult = yield* liftResult(this.dataSource.run(
-            `MATCH (c) WHERE c.parent = $parent RETURN c LIMIT 1`,
-            { parent: k },
-          ));
-          const hasChildren = childResult.data.length > 0;
+          // Files and sub-folders both count.
+          const hasChildren = yield* this.hasChild(k);
           folderProbes.push({ key: k, explicit, hasChildren });
         }
 

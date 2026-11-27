@@ -9,7 +9,9 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
+  InternalError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -66,6 +68,13 @@ export interface LdapStorageRepositoryOptions {
   readonly parentAttribute?: string;
   /** Attribute name used to store the file extension. Default `contentiaExtension`. */
   readonly extensionAttribute?: string;
+  /**
+   * Operational attribute reported as `metadata.revisionId` and checked by `updateObject`. It must
+   * change on every modify. Default `entryCSN` (OpenLDAP). Use `entryUSN` on 389 Directory Server
+   * with the USN plugin, or `uSNChanged` on Active Directory. Entries without it report no
+   * `revisionId`.
+   */
+  readonly revisionAttribute?: string;
   readonly serializerRegistry: StorageSerializerRegistry;
   readonly defaultFileExtension: string;
   readonly ignoreList?: readonly string[];
@@ -77,6 +86,7 @@ const DEFAULT_FOLDER_OBJECT_CLASS = 'contentiaFolder';
 const DEFAULT_CONTENT_ATTRIBUTE = 'contentiaContent';
 const DEFAULT_PARENT_ATTRIBUTE = 'contentiaParent';
 const DEFAULT_EXTENSION_ATTRIBUTE = 'contentiaExtension';
+const DEFAULT_REVISION_ATTRIBUTE = 'entryCSN';
 
 const DEFAULT_IGNORE_LIST = [
   '**/.keep',
@@ -111,8 +121,8 @@ const splitPath = (key: string): { parent: string, name: string } => {
  *
  * Folders are `organizationalUnit`s (the canonical container objectClass
  * in LDAP), augmented with the auxiliary `contentiaFolder` class so the
- * repository can recognise them. Files are entries with `objectClass:
- * contentiaFile` and three custom attributes — `contentiaParent`,
+ * repository can recognise them. Files are entries with
+ * `objectClass: contentiaFile` and three custom attributes — `contentiaParent`,
  * `contentiaExtension`, `contentiaContent`.
  *
  * How it maps onto LDAP:
@@ -135,6 +145,7 @@ export class LdapStorageRepository extends StorageRepository {
   private readonly contentAttribute: string;
   private readonly parentAttribute: string;
   private readonly extensionAttribute: string;
+  private readonly revisionAttribute: string;
   private readonly serializerRegistry: StorageSerializerRegistry;
   private readonly defaultFileExtension: string;
   private readonly availableExtensions: readonly string[];
@@ -151,6 +162,7 @@ export class LdapStorageRepository extends StorageRepository {
       contentAttribute = DEFAULT_CONTENT_ATTRIBUTE,
       parentAttribute = DEFAULT_PARENT_ATTRIBUTE,
       extensionAttribute = DEFAULT_EXTENSION_ATTRIBUTE,
+      revisionAttribute = DEFAULT_REVISION_ATTRIBUTE,
       serializerRegistry,
       defaultFileExtension,
       ignoreList = DEFAULT_IGNORE_LIST,
@@ -165,6 +177,7 @@ export class LdapStorageRepository extends StorageRepository {
     this.contentAttribute = contentAttribute;
     this.parentAttribute = parentAttribute;
     this.extensionAttribute = extensionAttribute;
+    this.revisionAttribute = revisionAttribute;
     this.serializerRegistry = serializerRegistry;
     this.defaultFileExtension = defaultFileExtension.startsWith('.')
       ? defaultFileExtension.slice(1)
@@ -254,53 +267,57 @@ export class LdapStorageRepository extends StorageRepository {
    *
    * Scope `one` against the parent OU — looks at immediate children only.
    */
-  private async resolveFile(key: string): Promise<{ entry: LdapEntry, extension: string } | null> {
-    const stripped = stripSlashes(this.stripExtension(key));
-    const { name } = splitPath(stripped);
-    const parentDn = this.parentDn(stripped);
+  private resolveFile(key: string): Effect.Effect<{ entry: LdapEntry, extension: string } | null, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const stripped = stripSlashes(this.stripExtension(key));
+      const { name } = splitPath(stripped);
+      const parentDn = this.parentDn(stripped);
 
-    const nameFilter = orFilter(
-      ...this.availableExtensions.map(ext => eqFilter('cn', `${name}.${ext}`)),
-    );
-    const filter = andFilter(eqFilter('objectClass', this.fileObjectClass), nameFilter);
+      const nameFilter = orFilter(
+        ...this.availableExtensions.map(ext => eqFilter('cn', `${name}.${ext}`)),
+      );
+      const filter = andFilter(eqFilter('objectClass', this.fileObjectClass), nameFilter);
 
-    const result = await this.dataSource.search({
-      base: parentDn,
-      scope: 'one',
-      filter,
-      sizeLimit: 1,
+      // A search error is not a missing entry: it propagates, so a caller
+      // like `createObject` never proceeds as if the key were free.
+      const entries = yield* liftResult(this.dataSource.search({
+        base: parentDn,
+        scope: 'one',
+        filter,
+        // Operational attributes only come back when named (RFC 4511 §4.5.1.8).
+        attributes: ['*', this.revisionAttribute],
+        sizeLimit: 1,
+      }));
+      const entry = entries[0];
+      if (!entry) return null;
+      const cn = readAttribute(entry, 'cn');
+      if (!cn) return null;
+      const extension = cn.includes('.') ? cn.slice(cn.lastIndexOf('.') + 1) : '';
+      if (!this.availableExtensions.includes(extension)) return null;
+      return { entry, extension };
     });
-    if (Result.isFailure(result)) return null;
-    const entry = result.success[0];
-    if (!entry) return null;
-    const cn = readAttribute(entry, 'cn');
-    if (!cn) return null;
-    const extension = cn.includes('.') ? cn.slice(cn.lastIndexOf('.') + 1) : '';
-    if (!this.availableExtensions.includes(extension)) return null;
-    return { entry, extension };
   }
 
-  /** Check whether a folder OU exists at `key`. */
-  private async hasFolder(key: string): Promise<boolean> {
+  /** Whether an entry exists at `dn`. A failed search propagates. */
+  private entryExists(dn: string): Effect.Effect<boolean, ContentiaError> {
+    return Effect.map(
+      liftResult(this.dataSource.search({ base: dn, scope: 'base', filter: '(objectClass=*)', sizeLimit: 1 })),
+      entries => entries.length > 0,
+    );
+  }
+
+  /** Check whether a folder OU exists at `key`; the root is the base DN. */
+  private hasFolder(key: string): Effect.Effect<boolean, ContentiaError> {
     const k = stripSlashes(key);
-    if (k === '') {
-      // Root — base DN existence probe.
-      const r = await this.dataSource.search({
-        base: this.baseDn,
-        scope: 'base',
-        filter: '(objectClass=*)',
-        sizeLimit: 1,
-      });
-      return Result.isSuccess(r) && r.success.length > 0;
-    }
-    const dn = this.folderDn(k);
-    const r = await this.dataSource.search({
-      base: dn,
-      scope: 'base',
-      filter: '(objectClass=*)',
-      sizeLimit: 1,
-    });
-    return Result.isSuccess(r) && r.success.length > 0;
+    return this.entryExists(k === '' ? this.baseDn : this.folderDn(k));
+  }
+
+  /**
+   * The parent-path attribute for an entry whose parent is `parent`. Omitted
+   * at the root: an empty value is invalid for the directory-string syntax.
+   */
+  private parentAttributes(parent: string): Record<string, string> {
+    return parent === '' ? {} : { [this.parentAttribute]: parent };
   }
 
   // ───────────────────────── ancestor-folder bootstrap ─────────────────────────
@@ -310,32 +327,34 @@ export class LdapStorageRepository extends StorageRepository {
    * the parent entry to exist before adding a child; we walk the segments
    * and `add` any missing OUs idempotently.
    */
-  private async ensureAncestorOus(key: string): Promise<ContentiaResult<void>> {
-    const segments = stripSlashes(this.stripExtension(key)).split('/').filter(s => s !== '');
-    // The leaf is the file itself — don't create an OU for it.
-    const ancestorSegments = segments.slice(0, -1);
-    for (let i = 0; i < ancestorSegments.length; i += 1) {
-      const partial = ancestorSegments.slice(0, i + 1).join('/');
-      const dn = this.folderDn(partial);
-      const segment = ancestorSegments[i]!;
-      const probe = await this.dataSource.search({
-        base: dn,
-        scope: 'base',
-        filter: '(objectClass=*)',
-        sizeLimit: 1,
-      });
-      if (Result.isSuccess(probe) && probe.success.length > 0) continue;
-      const add = await this.dataSource.add(dn, {
-        objectClass: ['top', 'organizationalUnit', this.folderObjectClass],
-        ou: segment,
-        [this.parentAttribute]: ancestorSegments.slice(0, i).join('/'),
-      });
-      if (Result.isFailure(add)) {
+  private ensureAncestorOus(key: string): Effect.Effect<void, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const segments = stripSlashes(this.stripExtension(key)).split('/').filter(s => s !== '');
+      // The leaf is the file itself — don't create an OU for it.
+      const ancestorSegments = segments.slice(0, -1);
+      for (let i = 0; i < ancestorSegments.length; i += 1) {
+        const partial = ancestorSegments.slice(0, i + 1).join('/');
+        const dn = this.folderDn(partial);
+        const segment = ancestorSegments[i]!;
+        if (yield* this.entryExists(dn)) continue;
+        const add = yield* Effect.promise(() =>
+          this.dataSource.add(dn, {
+            objectClass: ['top', 'organizationalUnit', this.folderObjectClass],
+            ou: segment,
+            ...this.parentAttributes(ancestorSegments.slice(0, i).join('/')),
+          })
+        );
         // EntryAlreadyExists is fine — race or pre-existing OU.
-        if (!(add.failure instanceof EntryAlreadyExistsError)) return add;
+        if (Result.isFailure(add) && !(add.failure instanceof EntryAlreadyExistsError)) {
+          return yield* Effect.fail(add.failure);
+        }
       }
-    }
-    return Result.succeed(undefined);
+    });
+  }
+
+  private readRevision(entry: LdapEntry): string | undefined {
+    const revision = readAttribute(entry, this.revisionAttribute);
+    return revision === undefined || revision === '' ? undefined : revision;
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -343,7 +362,7 @@ export class LdapStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const resolved = yield* Effect.promise(() => this.resolveFile(key));
+        const resolved = yield* this.resolveFile(key);
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`LDAP entry not found: ${key}`));
         }
@@ -351,15 +370,14 @@ export class LdapStorageRepository extends StorageRepository {
         const parent = readAttribute(resolved.entry, this.parentAttribute) ?? '';
         const deserialized = yield* Effect.promise(() => this.deserialize(resolved.extension, content));
         const callerKey = parent === '' ? this.stripExtension(splitPath(stripSlashes(key)).name) : key;
+        const revisionId = this.readRevision(resolved.entry);
         return {
           type: 'object',
           key: stripSlashes(callerKey),
           createdAt: new Date(0).toISOString(),
           updatedAt: new Date(0).toISOString(),
           content: deserialized,
-          // DN is the canonical identity — surface as revisionId so callers
-          // can detect renames (different DN ⇒ different entry).
-          metadata: { extension: resolved.extension, revisionId: resolved.entry.dn },
+          metadata: { extension: resolved.extension, ...(revisionId === undefined ? {} : { revisionId }) },
         } satisfies StorageObject;
       })
     );
@@ -368,7 +386,7 @@ export class LdapStorageRepository extends StorageRepository {
   getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(() =>
       Effect.gen({ self: this }, function*() {
-        const exists = yield* Effect.promise(() => this.hasFolder(key));
+        const exists = yield* this.hasFolder(key);
         if (!exists) {
           return yield* Effect.fail(new NotFoundError(`LDAP folder not found: ${key || '<root>'}`));
         }
@@ -381,11 +399,10 @@ export class LdapStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.resolveFile(key));
+        const file = yield* this.resolveFile(key);
         if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        if (yield* this.hasFolder(key)) return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
+        return yield* Effect.fail(new NotFoundError(`LDAP entry not found: ${key}`));
       })
     );
   }
@@ -396,7 +413,7 @@ export class LdapStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* this.resolveFile(create.key);
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -407,14 +424,14 @@ export class LdapStorageRepository extends StorageRepository {
         const extension = this.resolveExtension(create.key, create.metadata);
         const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
         // LDAP needs parent OUs to exist — bootstrap them first.
-        yield* liftResult(this.ensureAncestorOus(create.key));
+        yield* this.ensureAncestorOus(create.key);
 
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const dn = this.fileDn(create.key, extension);
         yield* liftResult(this.dataSource.add(dn, {
           objectClass: ['top', this.fileObjectClass],
           cn: `${name}.${extension}`,
-          [this.parentAttribute]: parent,
+          ...this.parentAttributes(parent),
           [this.extensionAttribute]: extension,
           [this.contentAttribute]: serialized,
         }));
@@ -423,12 +440,28 @@ export class LdapStorageRepository extends StorageRepository {
     );
   }
 
+  /**
+   * Replaces the content attribute with an LDAP `modify`. A
+   * `metadata.revisionId` is compared with the entry's revision attribute
+   * first and a different one fails with `VersionMismatchError`. The check
+   * and the modify are two operations, so a write landing between them is
+   * not detected.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(update.key));
+        const existing = yield* this.resolveFile(update.key);
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`LDAP entry not found: ${update.key}`));
+        }
+        const expected = update.metadata?.revisionId;
+        const current = this.readRevision(existing.entry);
+        if (expected !== undefined && expected !== current) {
+          return yield* Effect.fail(
+            new VersionMismatchError(
+              `LDAP entry ${update.key} is at revision ${current ?? '<none>'}, not ${expected}`,
+            ),
+          );
         }
         if (update.content) {
           const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
@@ -448,7 +481,7 @@ export class LdapStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.resolveFile(create.key));
+        const existing = yield* this.resolveFile(create.key);
         if (existing) {
           // Path through update.
           return yield* ContentiaTask.runValueForwarding(
@@ -469,7 +502,7 @@ export class LdapStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(folderCreate.key);
         if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
-        yield* liftResult(this.ensureAncestorOus(`${k}/.`)); // ensure all ancestors AND `k` itself
+        yield* this.ensureAncestorOus(`${k}/.`); // ensure all ancestors AND `k` itself
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
     );
@@ -489,32 +522,32 @@ export class LdapStorageRepository extends StorageRepository {
 
         // ── Round-trip 1: resolve every key → DN via parallel filter
         //    searches. For keys that don't resolve to a file, check whether
-        //    they are folder OUs (and whether they're empty).
+        //    they are folder OUs (and whether they're empty). A failed search
+        //    fails the whole call before anything is deleted.
         type ResolvedEntry =
           | { kind: 'file', key: string, dn: string }
           | { kind: 'empty-folder', key: string, dn: string }
           | { kind: 'non-empty-folder', key: string }
           | { kind: 'missing', key: string };
 
-        const resolved = yield* Effect.promise(async (): Promise<ResolvedEntry[]> => {
-          return await Promise.all(cleanKeys.map(async k => {
-            const r = await this.resolveFile(k);
-            if (r) return { kind: 'file', key: k, dn: r.entry.dn };
+        const resolveKey = (k: string): Effect.Effect<ResolvedEntry, ContentiaError> =>
+          Effect.gen({ self: this }, function*() {
+            const r = yield* this.resolveFile(k);
+            if (r) return { kind: 'file', key: k, dn: r.entry.dn } as const;
             // Not a file — probe for folder OU.
-            const isFolder = await this.hasFolder(k);
-            if (!isFolder) return { kind: 'missing', key: k };
+            if (!(yield* this.hasFolder(k))) return { kind: 'missing', key: k } as const;
             // Folder exists — check for children.
-            const childSearch = await this.dataSource.search({
+            const children = yield* liftResult(this.dataSource.search({
               base: this.folderDn(k),
               scope: 'one',
               filter: '(objectClass=*)',
               sizeLimit: 1,
-            });
-            const hasChildren = Result.isSuccess(childSearch) && childSearch.success.length > 0;
-            if (hasChildren) return { kind: 'non-empty-folder', key: k };
-            return { kind: 'empty-folder', key: k, dn: this.folderDn(k) };
-          }));
-        });
+            }));
+            if (children.length > 0) return { kind: 'non-empty-folder', key: k } as const;
+            return { kind: 'empty-folder', key: k, dn: this.folderDn(k) } as const;
+          });
+
+        const resolved = yield* Effect.all(cleanKeys.map(resolveKey), { concurrency: 'unbounded' });
 
         const fileEntries = resolved.filter((r): r is Extract<ResolvedEntry, { kind: 'file' }> => r.kind === 'file');
         const emptyFolders = resolved.filter(
@@ -537,8 +570,10 @@ export class LdapStorageRepository extends StorageRepository {
               yield* emit.data(f.key);
               removed += 1;
             } else {
+              // A per-op result carries no LDAP result code, so the cause is
+              // unknown; the key was just resolved, so it isn't "not found".
               yield* emit.recoverableError(
-                new NotFoundError(`LDAP bulk-delete failed for ${f.key}: ${r?.message ?? 'unknown'}`),
+                new InternalError(`LDAP bulk-delete failed for ${f.key}: ${r?.message ?? 'unknown'}`),
               );
             }
           }
@@ -600,6 +635,7 @@ export class LdapStorageRepository extends StorageRepository {
     options: ListAtomsOptions,
   ): Effect.Effect<{ summaries: ReadonlyArray<AtomSummary>, aggregateTotal: number }, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
+      // A missing OU lists as empty (`search` returns `[]` for it), so every nested failure is real.
       const all = yield* collectAtomSummariesWithDepth(folderKey, key => this.listFolderLevel(key), options.depth);
       const sorted = [...all].sort((a, b) => naturalCompare(a.key, b.key));
       const aggregateTotal = sorted.length;

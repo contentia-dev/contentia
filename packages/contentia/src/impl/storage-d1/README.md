@@ -77,19 +77,21 @@ console.log(schemaDdl('contentia_storage'));
 
 ## How operations map to SQL
 
-| Operation                    | SQL                                                                                                            |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `getObject('hello')`         | `SELECT * FROM "<t>" WHERE parent_key = '' AND name LIKE 'hello.%'` → filter to registered extensions          |
-| `getFolder('notes')`         | `SELECT * FROM "<t>" WHERE parent_key = '' AND name = 'notes'`                                                 |
-| `listAtomSummaries('notes')` | the `getFolder` lookup, then `SELECT * FROM "<t>" WHERE parent_key = 'notes'`                                  |
-| `createObject`               | a lookup per parent folder (inserting missing ones), then `INSERT OR REPLACE INTO "<t>" (...) VALUES (?, ...)` |
-| `updateObject`               | `INSERT OR REPLACE INTO "<t>" (...) VALUES (?, ...)`                                                           |
-| `removeAtoms` (file)         | `DELETE FROM "<t>" WHERE parent_key = ? AND name = ?`                                                          |
-| `removeAtoms` (folder)       | refused if `SELECT 1 FROM "<t>" WHERE parent_key = ? LIMIT 1` finds any row                                    |
+| Operation                    | SQL                                                                                                                    |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `getObject('hello')`         | `SELECT * FROM "<t>" WHERE parent_key = '' AND name >= 'hello.' AND name < 'hello/'` → filter to registered extensions |
+| `getFolder('notes')`         | `SELECT * FROM "<t>" WHERE parent_key = '' AND name = 'notes'`                                                         |
+| `listAtomSummaries('notes')` | the `getFolder` lookup, then `SELECT name, type, extension FROM "<t>" WHERE parent_key = 'notes'`                      |
+| `createObject`               | the lookup, one `INSERT … ON CONFLICT DO NOTHING` of every parent folder row, then `INSERT INTO "<t>" (...) VALUES`    |
+| `updateObject`               | the lookup, then `UPDATE "<t>" SET content = ?, … WHERE parent_key = ? AND name = ? AND etag = ? RETURNING etag`       |
+| `removeAtoms` (file)         | `DELETE FROM "<t>" WHERE parent_key = ? AND name = ? RETURNING name`                                                   |
+| `removeAtoms` (folder)       | the same `DELETE`, plus `AND NOT EXISTS (SELECT 1 FROM "<t>" WHERE parent_key = ?)`                                    |
 
-`getObject` resolves the extension with a single `LIKE` query instead of probing each registered
-serializer extension separately: it receives every row whose name starts with `hello.` and returns
-the first whose extension is registered. That is one round-trip whatever the registry size.
+`getObject` resolves the extension with a single range query on the primary key instead of probing
+each registered serializer extension separately: it receives every row whose name starts with
+`hello.` (no name contains `/`, the next character after `.`) and returns the one whose extension is
+registered. That is one round-trip whatever the registry size, for basenames of any length. The
+repository uses no `LIKE`, whose patterns D1 limits to 50 bytes.
 
 ## Trade-offs
 
@@ -98,23 +100,37 @@ the first whose extension is registered. That is one round-trip whatever the reg
 - **One table per repository instance.** Pass `tableName` per tenant for multi-tenant deployments.
   D1 does not accept identifiers as bound parameters, so the validated name is interpolated.
 - **Folders are rows.** `createObject` and `createFolder` write a `folder` row for every missing
-  parent. Listing a folder that has no row returns `total: 0` with a recoverable `NotFoundError`.
-- **`metadata.revisionId`** is an opaque per-write `etag` (a UUID). Updates are not conditional: the
-  repository does not send the etag back for `If-Match`-style checks.
+  parent, keeping the ones that exist. Listing a folder that has no row returns `total: 0` with a
+  recoverable `NotFoundError`. The folder rows and the object are separate statements: if the object
+  insert fails, the folder rows stay.
+- **`metadata.revisionId`** is an opaque per-write `etag` (a UUID). Every `UPDATE` is conditional on
+  the etag it read. Pass `metadata.revisionId` to `updateObject` and a stale one fails with
+  `VersionMismatchError`; without it, an update that races another write is applied on top of it.
+- **Duplicate keys.** `createObject` is a plain `INSERT`, so a concurrent create of the same key and
+  extension fails with `EntryAlreadyExistsError`. The primary key includes the extension, so two
+  concurrent creates of one key with different extensions can both succeed.
+- **Deletes** run one statement per key, objects first and then folders deepest first, so a folder
+  can be removed together with everything in it. A folder that still has children is skipped with a
+  recoverable `ForbiddenError`; a key that is missing, or gone by the time of its `DELETE`, with a
+  recoverable `NotFoundError`. Each key's outcome comes from the `DELETE … RETURNING` rows, not from
+  `meta.changes`.
 - **Text content only.** Content is stored in one `TEXT` column, produced by the registered
   serializer. Use the `json` serializer for structured content.
-- **2 MB per row**, D1's limit. Fine for content; put large binaries in R2.
-- **Basenames up to 48 bytes.** D1 rejects `LIKE` patterns longer than 50 bytes, and the lookup
-  pattern is `<name>.%`.
+- **2 MB per row**, D1's limit. Fine for content; put large binaries in R2. Listings don't read
+  `content`, which keeps them far from D1's 50 MB result limit.
 
 ## Errors
 
-| Cause                      | Contentia error                             |
-| -------------------------- | ------------------------------------------- |
-| HTTP 401                   | `AuthenticationError`                       |
-| HTTP 403                   | `ForbiddenError`                            |
-| HTTP 404                   | `NotFoundError`                             |
-| HTTP 429                   | `TooManyRequestsError`                      |
-| HTTP 5xx, network failure  | `ServiceUnavailableError`                   |
-| SQL-level `success: false` | `InternalError` (with the upstream message) |
-| any other HTTP status      | `InternalError`                             |
+| Cause                                                  | Contentia error                             |
+| ------------------------------------------------------ | ------------------------------------------- |
+| HTTP 401                                               | `AuthenticationError`                       |
+| HTTP 403                                               | `ForbiddenError`                            |
+| HTTP 404 (no such account, database or endpoint)       | `InternalError`                             |
+| HTTP 429                                               | `TooManyRequestsError`                      |
+| HTTP 5xx, network failure                              | `ServiceUnavailableError`                   |
+| SQL error `UNIQUE constraint failed`                   | `EntryAlreadyExistsError`                   |
+| any other SQL-level error (`success: false`), HTTP 400 | `InternalError` (with the upstream message) |
+| any other HTTP status, unreadable response body        | `InternalError`                             |
+
+A key that doesn't exist fails with `NotFoundError`; every lookup passes any other failure on as the
+error above. Stored content its serializer can't parse fails with `InvalidData`.

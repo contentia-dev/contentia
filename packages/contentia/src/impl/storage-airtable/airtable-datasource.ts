@@ -58,6 +58,15 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
+/** Parse a 2xx body; a body that isn't JSON is an `InternalError`, never a thrown defect. */
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed((await response.json()) as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`Airtable returned a body that is not JSON for ${context}`, { cause }));
+  }
+};
+
 const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
   let detail = '';
   try {
@@ -100,7 +109,7 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
  *    cap doesn't exist.
  *
  * Pagination drains every page via Airtable's `offset` cursor before
- * returning.
+ * returning, up to `maxRecords` when one is given.
  */
 export class AirtableDataSource {
   private readonly fetchImpl: typeof fetch;
@@ -147,11 +156,17 @@ export class AirtableDataSource {
 
   /**
    * Run a `filterByFormula` query and return every matching record. Drains
-   * Airtable's `offset` cursor until exhausted.
+   * Airtable's `offset` cursor until exhausted, or until `maxRecords`
+   * records are in (Airtable stops returning an `offset` there), so a
+   * `maxRecords: 1` probe is one request however many records match.
    */
   async list<F extends Record<string, unknown> = Record<string, unknown>>(
     filterByFormula: string,
-    options: { sort?: Array<{ field: string, direction?: 'asc' | 'desc' }>, pageSize?: number } = {},
+    options: {
+      sort?: Array<{ field: string, direction?: 'asc' | 'desc' }>,
+      pageSize?: number,
+      maxRecords?: number,
+    } = {},
   ): Promise<ContentiaResult<AirtableRecord<F>[]>> {
     const all: AirtableRecord<F>[] = [];
     let offset: string | undefined;
@@ -159,6 +174,7 @@ export class AirtableDataSource {
       const url = new URL(this.tableUrl());
       if (filterByFormula !== '') url.searchParams.set('filterByFormula', filterByFormula);
       url.searchParams.set('pageSize', String(options.pageSize ?? 100));
+      if (options.maxRecords !== undefined) url.searchParams.set('maxRecords', String(options.maxRecords));
       if (options.sort) {
         options.sort.forEach((s, i) => {
           url.searchParams.set(`sort[${i}][field]`, s.field);
@@ -174,12 +190,10 @@ export class AirtableDataSource {
         return Result.fail(new ServiceUnavailableError('Airtable unreachable', { cause }));
       }
       if (!response.ok) return errorForResponse(response.status, await safeText(response), 'list');
-      const data = (await response.json()) as {
-        records: AirtableRecord<F>[],
-        offset?: string,
-      };
-      all.push(...data.records);
-      offset = data.offset;
+      const data = await readJson<{ records: AirtableRecord<F>[], offset?: string }>(response, 'list');
+      if (Result.isFailure(data)) return Result.fail(data.failure);
+      all.push(...data.success.records);
+      offset = data.success.offset;
     } while (offset);
     return Result.succeed(all);
   }
@@ -202,8 +216,9 @@ export class AirtableDataSource {
         return Result.fail(new ServiceUnavailableError('Airtable unreachable', { cause }));
       }
       if (!response.ok) return errorForResponse(response.status, await safeText(response), 'create');
-      const data = (await response.json()) as { records: AirtableRecord<F>[] };
-      out.push(...data.records);
+      const data = await readJson<{ records: AirtableRecord<F>[] }>(response, 'create');
+      if (Result.isFailure(data)) return Result.fail(data.failure);
+      out.push(...data.success.records);
     }
     return Result.succeed(out);
   }
@@ -222,8 +237,9 @@ export class AirtableDataSource {
         return Result.fail(new ServiceUnavailableError('Airtable unreachable', { cause }));
       }
       if (!response.ok) return errorForResponse(response.status, await safeText(response), 'update');
-      const data = (await response.json()) as { records: AirtableRecord<F>[] };
-      out.push(...data.records);
+      const data = await readJson<{ records: AirtableRecord<F>[] }>(response, 'update');
+      if (Result.isFailure(data)) return Result.fail(data.failure);
+      out.push(...data.success.records);
     }
     return Result.succeed(out);
   }
@@ -244,8 +260,9 @@ export class AirtableDataSource {
         return Result.fail(new ServiceUnavailableError('Airtable unreachable', { cause }));
       }
       if (!response.ok) return errorForResponse(response.status, await safeText(response), 'delete');
-      const data = (await response.json()) as { records: Array<{ id: string, deleted: boolean }> };
-      for (const r of data.records) {
+      const data = await readJson<{ records: Array<{ id: string, deleted: boolean }> }>(response, 'delete');
+      if (Result.isFailure(data)) return Result.fail(data.failure);
+      for (const r of data.success.records) {
         if (r.deleted) deleted.push(r.id);
       }
     }

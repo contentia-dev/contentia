@@ -28,6 +28,10 @@ export interface AlgoliaDataSourceOptions {
   readonly apiUrl?: string;
   /** Custom `fetch` — useful for tests and non-standard runtimes. */
   readonly fetch?: typeof fetch;
+  /** How long {@link AlgoliaDataSource.waitTask} waits for a task to publish, in ms. Default 30s. */
+  readonly taskTimeoutMs?: number;
+  /** Delay between task status polls, in ms. Default 200ms. */
+  readonly taskPollIntervalMs?: number;
 }
 
 // --- Reserved attributes on every record this repository writes -----------
@@ -36,6 +40,17 @@ export const TYPE_ATTR = '_type';
 export const PARENT_ATTR = '_parent';
 export const EXTENSION_ATTR = '_extension';
 export const CONTENT_ATTR = '_content';
+/** A fresh random token on every write of a file record; reported as `metadata.revisionId`. */
+export const REVISION_ATTR = '_revision';
+
+/**
+ * The `_parent` value of records at the root. Algolia can't filter on an
+ * empty string, so the root gets a value no trimmed folder path can take.
+ */
+export const ROOT_PARENT = '/';
+
+/** Records per browse page; Algolia's maximum. */
+const BROWSE_PAGE_SIZE = 1000;
 
 /** Shape of a record as written to and read from Algolia. */
 export interface AlgoliaRecord {
@@ -48,6 +63,7 @@ export interface AlgoliaRecord {
    * Algolia's inverted index alongside the record metadata.
    */
   readonly [CONTENT_ATTR]?: string;
+  readonly [REVISION_ATTR]?: string;
   readonly _createdAt?: string;
   readonly _updatedAt?: string;
   readonly [key: string]: unknown;
@@ -58,6 +74,15 @@ const safeText = async (response: Response): Promise<string> => {
     return await response.text();
   } catch {
     return '';
+  }
+};
+
+/** Parse a JSON response body; a body that isn't JSON comes back as an `InternalError`. */
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed(await response.json() as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`Algolia returned a response that is not JSON for ${context}`, { cause }));
   }
 };
 
@@ -95,6 +120,8 @@ export class AlgoliaDataSource {
   private readonly apiUrl: string;
   private readonly indexName: string;
   private readonly headers: Readonly<Record<string, string>>;
+  private readonly taskTimeoutMs: number;
+  private readonly taskPollIntervalMs: number;
 
   constructor(options: AlgoliaDataSourceOptions) {
     this.fetchImpl = options.fetch ?? globalThis.fetch;
@@ -109,6 +136,8 @@ export class AlgoliaDataSource {
       'Content-Type': 'application/json',
       ...(options.auth.headers ?? {}),
     };
+    this.taskTimeoutMs = options.taskTimeoutMs ?? 30_000;
+    this.taskPollIntervalMs = options.taskPollIntervalMs ?? 200;
   }
 
   /** Index name exposed for diagnostics. */
@@ -142,12 +171,13 @@ export class AlgoliaDataSource {
     }
     if (response.status === 404) return Result.succeed(null);
     if (!response.ok) return errorForResponse(response.status, await safeText(response), objectID);
-    return Result.succeed((await response.json()) as AlgoliaRecord);
+    return readJson<AlgoliaRecord>(response, objectID);
   }
 
   /**
    * PUT a single record. Algolia writes are upserts — the same call creates
-   * or replaces. Returns the server-assigned `objectID` and `taskID`.
+   * or replaces. Returns the server-assigned `objectID` and `taskID`; the
+   * write is visible to reads once {@link waitTask} resolves for that task.
    */
   async putRecord(record: AlgoliaRecord): Promise<ContentiaResult<{ objectID: string, taskID: number }>> {
     let response: Response;
@@ -159,26 +189,18 @@ export class AlgoliaDataSource {
       return Result.fail(new ServiceUnavailableError('Algolia unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), record.objectID);
-    const out = (await response.json()) as { objectID: string, taskID: number };
-    return Result.succeed(out);
+    return readJson<{ objectID: string, taskID: number }>(response, record.objectID);
   }
 
   /**
    * Poll `GET /1/indexes/<indexName>/task/<taskID>` until Algolia reports
-   * `{"status":"published"}`, confirming the write is visible to subsequent reads.
-   *
-   * Use after `putRecord` when your code requires read-after-write consistency:
-   *
-   * ```ts
-   * const put = await dataSource.putRecord(record);
-   * if (Result.isSuccess(put)) {
-   *   await dataSource.waitTask(put.success.taskID);
-   * }
-   * ```
+   * `{"status":"published"}`, confirming the write is visible to subsequent
+   * reads. Fails with `ServiceUnavailableError` after `taskTimeoutMs`.
    */
   async waitTask(taskID: number): Promise<ContentiaResult<void>> {
     const url = `${this.apiUrl}/1/indexes/${encodeURIComponent(this.indexName)}/task/${taskID}`;
-    while (true) {
+    const start = Date.now();
+    while (Date.now() - start < this.taskTimeoutMs) {
       let response: Response;
       try {
         response = await this.request('GET', url);
@@ -188,53 +210,63 @@ export class AlgoliaDataSource {
       if (!response.ok) {
         return errorForResponse(response.status, await safeText(response), `task/${taskID}`);
       }
-      const data = (await response.json()) as { status: string };
-      if (data.status === 'published') return Result.succeed(undefined);
-      await new Promise<void>(resolve => setTimeout(resolve, 200));
+      const data = await readJson<{ status: string }>(response, `task/${taskID}`);
+      if (Result.isFailure(data)) return Result.fail(data.failure);
+      if (data.success.status === 'published') return Result.succeed(undefined);
+      await new Promise<void>(resolve => setTimeout(resolve, this.taskPollIntervalMs));
     }
+    return Result.fail(new ServiceUnavailableError(`Algolia task ${taskID} did not publish in time`));
   }
 
-  /** DELETE a record. 404 is treated as success — the caller wanted it gone. */
-  async deleteRecord(objectID: string): Promise<ContentiaResult<void>> {
+  /**
+   * DELETE a record. Returns the deletion's `taskID`, or `null` when Algolia
+   * answers 404 (the record is already gone, so there is nothing to wait for).
+   */
+  async deleteRecord(objectID: string): Promise<ContentiaResult<number | null>> {
     let response: Response;
     try {
       response = await this.request('DELETE', this.indexPath(`/${encodeURIComponent(objectID)}`));
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Algolia unreachable', { cause }));
     }
-    if (response.ok || response.status === 404) return Result.succeed(undefined);
-    return errorForResponse(response.status, await safeText(response), objectID);
+    if (response.status === 404) return Result.succeed(null);
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), objectID);
+    const body = await readJson<{ taskID: number }>(response, objectID);
+    if (Result.isFailure(body)) return Result.fail(body.failure);
+    return Result.succeed(body.success.taskID);
   }
 
   /**
-   * Query the index for records whose `_parent` attribute matches `parent`.
-   * Pages through Algolia's `page`/`nbPages` cursor.
+   * Every record whose `_parent` is exactly `parent`, read with
+   * `POST /1/indexes/<indexName>/browse` and its cursor until the last page.
+   * Browse isn't capped by `paginationLimitedTo` the way search is. Facet
+   * filters match case-insensitively, so the hits are narrowed to an exact
+   * match here. Stops early once `limit` matches are found.
    */
-  async queryByParent(parent: string): Promise<ContentiaResult<AlgoliaRecord[]>> {
+  async browseByParent(parent: string, limit = Infinity): Promise<ContentiaResult<AlgoliaRecord[]>> {
     const all: AlgoliaRecord[] = [];
-    let page = 0;
-    while (true) {
+    const filters = `${PARENT_ATTR}:${JSON.stringify(parent)}`;
+    const context = `browse ${parent === ROOT_PARENT ? '<root>' : parent}`;
+    let cursor: string | undefined;
+    do {
       let response: Response;
       try {
-        // Algolia's query API expects `filters` (a string) and `hitsPerPage`/`page`.
-        // The double-quote escaping protects against `parent` values with reserved chars.
-        const filters = `${PARENT_ATTR}:${JSON.stringify(parent)}`;
-        const params = new URLSearchParams();
-        params.set('filters', filters);
-        params.set('hitsPerPage', '1000');
-        params.set('page', String(page));
-        response = await this.request('POST', this.indexPath('/query'), {
-          body: { params: params.toString() },
+        response = await this.request('POST', this.indexPath('/browse'), {
+          body: { filters, hitsPerPage: BROWSE_PAGE_SIZE, ...(cursor === undefined ? {} : { cursor }) },
         });
       } catch (cause) {
         return Result.fail(new ServiceUnavailableError('Algolia unreachable', { cause }));
       }
-      if (!response.ok) return errorForResponse(response.status, await safeText(response), parent || '<root>');
-      const data = (await response.json()) as { hits: AlgoliaRecord[], nbPages: number, page: number };
-      all.push(...data.hits);
-      if (data.page + 1 >= data.nbPages || data.hits.length === 0) break;
-      page = data.page + 1;
-    }
+      if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
+      const page = await readJson<{ hits?: AlgoliaRecord[], cursor?: string }>(response, context);
+      if (Result.isFailure(page)) return Result.fail(page.failure);
+      for (const hit of page.success.hits ?? []) {
+        if (hit[PARENT_ATTR] !== parent) continue;
+        all.push(hit);
+        if (all.length >= limit) return Result.succeed(all);
+      }
+      cursor = page.success.cursor;
+    } while (cursor !== undefined);
     return Result.succeed(all);
   }
 

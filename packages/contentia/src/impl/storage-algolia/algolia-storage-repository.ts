@@ -45,6 +45,8 @@ import {
   CONTENT_ATTR,
   EXTENSION_ATTR,
   PARENT_ATTR,
+  REVISION_ATTR,
+  ROOT_PARENT,
   TYPE_ATTR,
 } from './algolia-datasource.js';
 
@@ -66,6 +68,15 @@ const splitKey = (key: string): { parent: string, name: string } => {
   return idx === -1 ? { parent: '', name: k } : { parent: k.slice(0, idx), name: k.slice(idx + 1) };
 };
 
+/** The `_parent` value stored for children of `folder` (`''` is the root). */
+const parentValue = (folder: string): string => (folder === '' ? ROOT_PARENT : folder);
+
+/** An opaque token, fresh on every write. `crypto.randomUUID` is available on Node, Workers, Bun and Deno. */
+const newRevision = (): string => {
+  if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+};
+
 /**
  * A {@link StorageRepository} backed by a single Algolia index.
  *
@@ -76,9 +87,11 @@ const splitKey = (key: string): { parent: string, name: string } => {
  *     _extension  on-server file extension (files only)
  *     _content  the serialized object content (files only)
  *
- * Listing a folder is one Algolia query against `_parent:"<folder>"`. Finding
- * an extension-free key issues one `GET` per registered extension in parallel
- * — bounded by the serializer registry size, typically 1–4.
+ * Listing a folder browses `_parent:"<folder>"` with Algolia's cursor until
+ * the last page. Finding an extension-free key issues one `GET` per
+ * registered extension in parallel — bounded by the serializer registry
+ * size, typically 1–4. Every write waits for its Algolia task to publish
+ * before returning, so a read that follows sees it.
  *
  * The interesting consequence of using Algolia for storage rather than a
  * blob store: every record you write becomes **immediately searchable**. The
@@ -198,7 +211,10 @@ export class AlgoliaStorageRepository extends StorageRepository {
           createdAt: typeof record._createdAt === 'string' ? record._createdAt : undefined,
           updatedAt: typeof record._updatedAt === 'string' ? record._updatedAt : undefined,
           content,
-          metadata: { extension, revisionId: record.objectID },
+          metadata: {
+            extension,
+            ...(typeof record[REVISION_ATTR] === 'string' ? { revisionId: record[REVISION_ATTR] } : {}),
+          },
         } satisfies StorageObject;
       })
     );
@@ -250,6 +266,21 @@ export class AlgoliaStorageRepository extends StorageRepository {
     );
   }
 
+  /** PUT a record and wait until Algolia has published it. */
+  private async putAndWait(record: AlgoliaRecord): Promise<ContentiaResult<void>> {
+    const put = await this.dataSource.putRecord(record);
+    if (Result.isFailure(put)) return Result.fail(put.failure);
+    return this.dataSource.waitTask(put.success.taskID);
+  }
+
+  /** DELETE a record and wait until Algolia has published the deletion. */
+  private async deleteAndWait(objectID: string): Promise<ContentiaResult<void>> {
+    const deleted = await this.dataSource.deleteRecord(objectID);
+    if (Result.isFailure(deleted)) return Result.fail(deleted.failure);
+    if (deleted.success === null) return Result.succeed(undefined);
+    return this.dataSource.waitTask(deleted.success);
+  }
+
   /** Ensure folder marker records exist for every ancestor of `folderKey`. */
   private async ensureFolderChain(folderKey: string): Promise<ContentiaResult<void>> {
     const trimmed = trimSlashes(folderKey);
@@ -262,10 +293,10 @@ export class AlgoliaStorageRepository extends StorageRepository {
       if (Result.isFailure(existing)) return Result.fail(existing.failure);
       if (existing.success?.[TYPE_ATTR] === 'folder') continue;
       const now = new Date().toISOString();
-      const put = await this.dataSource.putRecord({
+      const put = await this.putAndWait({
         objectID,
         [TYPE_ATTR]: 'folder',
-        [PARENT_ATTR]: parent,
+        [PARENT_ATTR]: parentValue(parent),
         _createdAt: now,
         _updatedAt: now,
       });
@@ -294,12 +325,13 @@ export class AlgoliaStorageRepository extends StorageRepository {
         if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
         const now = new Date().toISOString();
         const objectID = this.objectIdFor(create.key, extension, 'file');
-        yield* liftResult(this.dataSource.putRecord({
+        yield* liftResult(this.putAndWait({
           objectID,
           [TYPE_ATTR]: 'file',
-          [PARENT_ATTR]: parent,
+          [PARENT_ATTR]: parentValue(parent),
           [EXTENSION_ATTR]: extension,
           [CONTENT_ATTR]: serialized,
+          [REVISION_ATTR]: newRevision(),
           _createdAt: now,
           _updatedAt: now,
         }));
@@ -318,9 +350,10 @@ export class AlgoliaStorageRepository extends StorageRepository {
         if (update.content) {
           const extension = String(existing[EXTENSION_ATTR] ?? this.defaultFileExtension);
           const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
-          yield* liftResult(this.dataSource.putRecord({
+          yield* liftResult(this.putAndWait({
             ...existing,
             [CONTENT_ATTR]: serialized,
+            [REVISION_ATTR]: newRevision(),
             _updatedAt: new Date().toISOString(),
           }));
         }
@@ -346,12 +379,13 @@ export class AlgoliaStorageRepository extends StorageRepository {
         const createdAt = existing && typeof existing._createdAt === 'string'
           ? existing._createdAt
           : now;
-        yield* liftResult(this.dataSource.putRecord({
+        yield* liftResult(this.putAndWait({
           objectID,
           [TYPE_ATTR]: 'file',
-          [PARENT_ATTR]: parent,
+          [PARENT_ATTR]: parentValue(parent),
           [EXTENSION_ATTR]: extension,
           [CONTENT_ATTR]: serialized,
+          [REVISION_ATTR]: newRevision(),
           _createdAt: createdAt,
           _updatedAt: now,
         }));
@@ -385,7 +419,7 @@ export class AlgoliaStorageRepository extends StorageRepository {
             continue;
           }
           if (direct.success?.[TYPE_ATTR] === 'folder') {
-            const children = yield* Effect.result(liftResult(this.dataSource.queryByParent(trimmed)));
+            const children = yield* Effect.result(liftResult(this.dataSource.browseByParent(trimmed, 1)));
             if (Result.isFailure(children)) {
               yield* emit.recoverableError(children.failure);
               skipped += 1;
@@ -396,7 +430,7 @@ export class AlgoliaStorageRepository extends StorageRepository {
               skipped += 1;
               continue;
             }
-            const deleted = yield* Effect.result(liftResult(this.dataSource.deleteRecord(trimmed)));
+            const deleted = yield* Effect.result(liftResult(this.deleteAndWait(trimmed)));
             if (Result.isFailure(deleted)) {
               yield* emit.recoverableError(deleted.failure);
               skipped += 1;
@@ -419,7 +453,7 @@ export class AlgoliaStorageRepository extends StorageRepository {
             skipped += 1;
             continue;
           }
-          const deleted = yield* Effect.result(liftResult(this.dataSource.deleteRecord(file.success.objectID)));
+          const deleted = yield* Effect.result(liftResult(this.deleteAndWait(file.success.objectID)));
           if (Result.isFailure(deleted)) {
             yield* emit.recoverableError(deleted.failure);
             skipped += 1;
@@ -498,7 +532,7 @@ export class AlgoliaStorageRepository extends StorageRepository {
     trimmed: string,
   ): Effect.Effect<AtomSummary[], ContentiaError> {
     return Effect.gen({ self: this }, function*() {
-      const children = yield* liftResult(this.dataSource.queryByParent(trimmed));
+      const children = yield* liftResult(this.dataSource.browseByParent(parentValue(trimmed)));
       const summaries: AtomSummary[] = children.map(record => {
         if (record[TYPE_ATTR] === 'folder') {
           return { type: 'folder-summary', key: record.objectID };
@@ -508,17 +542,6 @@ export class AlgoliaStorageRepository extends StorageRepository {
       });
       return summaries;
     });
-  }
-
-  /**
-   * Wait for an Algolia write task to be fully indexed (status `"published"`).
-   *
-   * Pass the `taskID` from a `putRecord` result to block until subsequent reads
-   * reflect the write — useful in tests or any code that requires read-after-write
-   * consistency.
-   */
-  waitTask(taskID: number): Promise<ContentiaResult<void>> {
-    return this.dataSource.waitTask(taskID);
   }
 
   getCapabilities(): ContentiaTask.ContentiaTask<Capabilities> {
@@ -531,7 +554,7 @@ export class AlgoliaStorageRepository extends StorageRepository {
       },
       pagination: {
         supported: true,
-        description: 'In-memory slicing over `_parent:"<folder>"` queries; cursor pagination is not exposed.',
+        description: 'In-memory slicing over a full `_parent:"<folder>"` browse; cursor pagination is not exposed.',
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,

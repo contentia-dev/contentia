@@ -58,6 +58,15 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
+/** Parse a 2xx body; a body that isn't JSON is an `InternalError`, never a thrown defect. */
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed((await response.json()) as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`PocketBase returned a body that is not JSON for ${context}`, { cause }));
+  }
+};
+
 const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
   let detail = '';
   try {
@@ -90,8 +99,8 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
  * 1. **Filter syntax.** PocketBase's filter mini-language uses `=`, `!=`,
  *    `&&`, `||`, and double-quoted literals. The
  *    {@link escapePbFilterValue} helper handles quoting.
- * 2. **Pagination.** Every list call returns `{items, page, perPage,
- *    totalPages, totalItems}` — the datasource drains all pages so
+ * 2. **Pagination.** Every list call returns
+ *    `{items, page, perPage, totalPages, totalItems}` — the datasource drains all pages so
  *    callers see a complete list.
  * 3. **JWT auth.** Bearer-style header, statically configurable or
  *    refreshed via `tokenProvider`. PocketBase tokens are typically
@@ -164,13 +173,15 @@ export class PocketBaseDataSource {
         return Result.fail(new ServiceUnavailableError('PocketBase unreachable', { cause }));
       }
       if (!response.ok) return errorForResponse(response.status, await safeText(response), 'list');
-      const data = (await response.json()) as {
+      const parsed = await readJson<{
         items: PocketBaseRecord[],
         page: number,
         perPage: number,
         totalPages: number,
         totalItems: number,
-      };
+      }>(response, 'list');
+      if (Result.isFailure(parsed)) return Result.fail(parsed.failure);
+      const data = parsed.success;
       all.push(...data.items);
       if (data.page >= data.totalPages || data.items.length === 0) break;
       page += 1;
@@ -178,12 +189,17 @@ export class PocketBaseDataSource {
     return Result.succeed(all);
   }
 
-  /** Convenience — single-record fetch by filter. Returns `null` on no match. */
+  /**
+   * First record matching `filter`, or `null` on no match. One request:
+   * `perPage=1` with `skipTotal=1`, so PocketBase skips the count query.
+   * Also the way to ask whether anything matches at all.
+   */
   async findOne(filter: string): Promise<ContentiaResult<PocketBaseRecord | null>> {
     const url = new URL(this.collectionPath());
     url.searchParams.set('filter', filter);
     url.searchParams.set('page', '1');
     url.searchParams.set('perPage', '1');
+    url.searchParams.set('skipTotal', '1');
     let response: Response;
     try {
       response = await this.request('GET', url.toString());
@@ -191,8 +207,9 @@ export class PocketBaseDataSource {
       return Result.fail(new ServiceUnavailableError('PocketBase unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), 'findOne');
-    const data = (await response.json()) as { items: PocketBaseRecord[] };
-    return Result.succeed(data.items[0] ?? null);
+    const data = await readJson<{ items: PocketBaseRecord[] }>(response, 'findOne');
+    if (Result.isFailure(data)) return Result.fail(data.failure);
+    return Result.succeed(data.success.items[0] ?? null);
   }
 
   /** Create a new record. PocketBase auto-assigns the `id`. */
@@ -204,7 +221,7 @@ export class PocketBaseDataSource {
       return Result.fail(new ServiceUnavailableError('PocketBase unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), 'create');
-    return Result.succeed((await response.json()) as PocketBaseRecord);
+    return readJson<PocketBaseRecord>(response, 'create');
   }
 
   /** Patch an existing record by id. */
@@ -216,7 +233,7 @@ export class PocketBaseDataSource {
       return Result.fail(new ServiceUnavailableError('PocketBase unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), id);
-    return Result.succeed((await response.json()) as PocketBaseRecord);
+    return readJson<PocketBaseRecord>(response, id);
   }
 
   /** Delete a record by id. A 404 is treated as success — the caller wanted it gone. */

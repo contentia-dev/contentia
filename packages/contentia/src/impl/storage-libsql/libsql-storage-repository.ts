@@ -3,12 +3,15 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  type ContentiaError,
+  ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  ForbiddenError,
+  InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -36,7 +39,7 @@ import {
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
 
-import { LibSqlDataSource, rowToObject } from './libsql-datasource.js';
+import { type LibSqlArg, LibSqlDataSource, rowToObject } from './libsql-datasource.js';
 
 export interface LibSqlStorageRepositoryOptions {
   readonly dataSource: LibSqlDataSource;
@@ -85,6 +88,12 @@ const validateIdentifier = (name: string): void => {
   }
 };
 
+/** A fresh opaque revision for every write. */
+const newRevision = (): string => {
+  if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+};
+
 interface StorageRow {
   Path: string;
   Parent: string;
@@ -92,19 +101,26 @@ interface StorageRow {
   Type: 'file' | 'folder';
   Extension?: string | null;
   Content?: string | null;
+  Revision?: string | null;
 }
 
-const decodeRow = (cols: Array<{ name: string }>, row: import('./libsql-datasource.js').LibSqlArg[]): StorageRow => {
+const optionalText = (value: unknown): string | null => value === null || value === undefined ? null : String(value);
+
+const decodeRow = (cols: Array<{ name: string }>, row: LibSqlArg[]): StorageRow => {
   const obj = rowToObject(cols, row);
   return {
     Path: String(obj['Path'] ?? ''),
     Parent: String(obj['Parent'] ?? ''),
     Name: String(obj['Name'] ?? ''),
     Type: obj['Type'] === TYPE_FILE ? TYPE_FILE : TYPE_FOLDER,
-    Extension: obj['Extension'] === null || obj['Extension'] === undefined ? null : String(obj['Extension']),
-    Content: obj['Content'] === null || obj['Content'] === undefined ? null : String(obj['Content']),
+    Extension: optionalText(obj['Extension']),
+    Content: optionalText(obj['Content']),
+    Revision: optionalText(obj['Revision']),
   };
 };
+
+/** What `removeAtoms` resolved one key to. */
+type RemovalPlan = { key: string, kind: 'file' | 'folder', path: string };
 
 /**
  * A {@link StorageRepository} backed by a libSQL database (Turso Cloud,
@@ -124,14 +140,15 @@ const decodeRow = (cols: Array<{ name: string }>, row: import('./libsql-datasour
  *   Type      TEXT NOT NULL CHECK (Type IN ('file', 'folder')),
  *   Extension TEXT,
  *   Content   TEXT,
+ *   Revision  TEXT,
  *   UNIQUE (Type, Parent, Name)
  * );
  * CREATE INDEX contentia_storage_parent_idx ON contentia_storage (Parent);
  * ```
  *
- * `removeAtoms(N)` packs into one `batch` request with N conditional
- * `DELETE` steps, each chained to the previous via
- * `condition: {type: 'ok', step: i - 1}`.
+ * Every multi-statement write (an object plus its ancestor folder rows, or
+ * the deletes of `removeAtoms`) is one `batch` request wrapped in
+ * `BEGIN` / `COMMIT`, so it is applied completely or not at all.
  */
 export class LibSqlStorageRepository extends StorageRepository {
   private readonly dataSource: LibSqlDataSource;
@@ -183,28 +200,42 @@ export class LibSqlStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
+  private serializerFor(extension: string): Effect.Effect<StorageSerializerRegistry[string], ContentiaError> {
     const ext = extension.startsWith('.') ? extension.slice(1) : extension;
     const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
+    if (serializer) return Effect.succeed(serializer);
+    return Effect.fail(
+      new BadRequestError(
         `No serializer found for file extension: .${ext}. `
           + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
+      ),
+    );
   }
 
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
+  private serialize(extension: string, content: StorageObjectContent): Effect.Effect<string, ContentiaError> {
+    return Effect.flatMap(this.serializerFor(extension), serializer =>
+      Effect.tryPromise({
+        try: () => serializer.serializeDocumentFileContents(content, {}),
+        catch: cause =>
+          cause instanceof ContentiaError
+            ? cause
+            : new InvalidData(`Could not serialize content as .${extension}`, { cause }),
+      }));
+  }
+
+  private deserialize(
+    extension: string,
+    raw: string,
+    key: string,
+  ): Effect.Effect<StorageObjectContent, ContentiaError> {
+    return Effect.flatMap(this.serializerFor(extension), serializer =>
+      Effect.tryPromise({
+        try: () => serializer.deserializeDocumentFileContents(raw, {}),
+        catch: cause =>
+          cause instanceof ContentiaError
+            ? cause
+            : new InvalidData(`Could not parse the stored .${extension} content of "${key}"`, { cause }),
+      }));
   }
 
   private filePath(key: string, extension: string): string {
@@ -212,38 +243,73 @@ export class LibSqlStorageRepository extends StorageRepository {
     return `${stripped}.${extension}`;
   }
 
-  /** Resolve an extension-free key to its row. One `execute` round-trip. */
-  private async findFileRow(key: string): Promise<StorageRow | null> {
+  /**
+   * Resolve an extension-free key to its file row. One `execute` round-trip.
+   * Succeeds with `null` only when the query ran and found no row; a failed
+   * query is returned as its error.
+   */
+  private async findFileRow(key: string): Promise<ContentiaResult<StorageRow | null>> {
     const { parent, name } = splitPath(this.stripExtension(key));
     const result = await this.dataSource.execute(
-      `SELECT Path, Parent, Name, Type, Extension, Content
+      `SELECT Path, Parent, Name, Type, Extension, Content, Revision
        FROM ${this.tableName}
        WHERE Type = ? AND Parent = ? AND Name = ?
        LIMIT 1`,
       [TYPE_FILE, parent, name],
     );
-    if (Result.isFailure(result)) return null;
+    if (Result.isFailure(result)) return Result.fail(result.failure);
     const row = result.success.rows[0];
-    if (!row) return null;
-    return decodeRow(result.success.cols, row);
+    return Result.succeed(row ? decodeRow(result.success.cols, row) : null);
   }
 
-  private async hasFolder(key: string): Promise<boolean> {
+  /** A folder exists if it has a folder row or any row has it as `Parent`. */
+  private async hasFolder(key: string): Promise<ContentiaResult<boolean>> {
     const k = stripSlashes(key);
-    if (k === '') {
-      const r = await this.dataSource.execute(`SELECT 1 FROM ${this.tableName} LIMIT 1`, []);
-      if (Result.isFailure(r)) return false;
-      return r.success.rows.length > 0;
-    }
+    const r = k === ''
+      ? await this.dataSource.execute(`SELECT 1 FROM ${this.tableName} LIMIT 1`, [])
+      : await this.dataSource.execute(
+        `SELECT 1 FROM ${this.tableName}
+         WHERE (Path = ? AND Type = ?)
+            OR Parent = ?
+         LIMIT 1`,
+        [k, TYPE_FOLDER, k],
+      );
+    if (Result.isFailure(r)) return Result.fail(r.failure);
+    return Result.succeed(r.success.rows.length > 0);
+  }
+
+  private async hasFolderRow(key: string): Promise<ContentiaResult<boolean>> {
     const r = await this.dataSource.execute(
-      `SELECT 1 FROM ${this.tableName}
-       WHERE (Path = ? AND Type = ?)
-          OR Parent = ?
-       LIMIT 1`,
-      [k, TYPE_FOLDER, k],
+      `SELECT 1 FROM ${this.tableName} WHERE Path = ? AND Type = ? LIMIT 1`,
+      [key, TYPE_FOLDER],
     );
-    if (Result.isFailure(r)) return false;
-    return r.success.rows.length > 0;
+    if (Result.isFailure(r)) return Result.fail(r.failure);
+    return Result.succeed(r.success.rows.length > 0);
+  }
+
+  private async hasChildren(key: string): Promise<ContentiaResult<boolean>> {
+    const r = await this.dataSource.execute(
+      `SELECT 1 FROM ${this.tableName} WHERE Parent = ? LIMIT 1`,
+      [key],
+    );
+    if (Result.isFailure(r)) return Result.fail(r.failure);
+    return Result.succeed(r.success.rows.length > 0);
+  }
+
+  /**
+   * Idempotent `INSERT`s for `folderKey` and every folder above it, so a
+   * nested key shows up in its ancestors' listings.
+   */
+  private folderChainStatements(folderKey: string): Array<{ sql: string, args: unknown[] }> {
+    const k = stripSlashes(folderKey);
+    if (k === '') return [];
+    const segments = k.split('/');
+    return segments.map((name, i) => ({
+      sql: `INSERT INTO ${this.tableName} (Path, Parent, Name, Type)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT DO NOTHING`,
+      args: [segments.slice(0, i + 1).join('/'), segments.slice(0, i).join('/'), name, TYPE_FOLDER],
+    }));
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -251,12 +317,12 @@ export class LibSqlStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const row = yield* Effect.promise(() => this.findFileRow(key));
+        const row = yield* liftResult(this.findFileRow(key));
         if (!row) {
           return yield* Effect.fail(new NotFoundError(`libSQL row not found: ${key}`));
         }
         const extension = row.Extension ?? this.defaultFileExtension;
-        const content = yield* Effect.promise(() => this.deserialize(extension, row.Content ?? ''));
+        const content = yield* this.deserialize(extension, row.Content ?? '', key);
         const callerKey = row.Parent === '' ? row.Name : `${row.Parent}/${row.Name}`;
         const now = new Date().toISOString();
         return {
@@ -265,7 +331,7 @@ export class LibSqlStorageRepository extends StorageRepository {
           createdAt: now,
           updatedAt: now,
           content,
-          metadata: { extension, revisionId: row.Path },
+          metadata: row.Revision ? { extension, revisionId: row.Revision } : { extension },
         } satisfies StorageObject;
       })
     );
@@ -274,7 +340,7 @@ export class LibSqlStorageRepository extends StorageRepository {
   getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(() =>
       Effect.gen({ self: this }, function*() {
-        const exists = yield* Effect.promise(() => this.hasFolder(key));
+        const exists = yield* liftResult(this.hasFolder(key));
         if (!exists) {
           return yield* Effect.fail(new NotFoundError(`libSQL folder not found: ${key || '<root>'}`));
         }
@@ -287,11 +353,11 @@ export class LibSqlStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const row = yield* Effect.promise(() => this.findFileRow(key));
+        const row = yield* liftResult(this.findFileRow(key));
         if (row) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        const folder = yield* liftResult(this.hasFolder(key));
+        if (folder) return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
+        return yield* Effect.fail(new NotFoundError(`libSQL path not found: ${key}`));
       })
     );
   }
@@ -303,7 +369,10 @@ export class LibSqlStorageRepository extends StorageRepository {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
         const { parent, name } = splitPath(this.stripExtension(create.key));
-        const existing = yield* Effect.promise(() => this.findFileRow(create.key));
+        if (name === '') {
+          return yield* Effect.fail(new BadRequestError('Cannot create the storage root as an object'));
+        }
+        const existing = yield* liftResult(this.findFileRow(create.key));
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -314,14 +383,20 @@ export class LibSqlStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* this.serialize(extension, create.content);
         const path = this.filePath(create.key, extension);
 
-        yield* liftResult(this.dataSource.execute(
-          `INSERT INTO ${this.tableName} (Path, Parent, Name, Type, Extension, Content)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [path, parent, name, TYPE_FILE, extension, serialized],
-        ));
+        // The ancestor folders and the object in one transaction. A concurrent
+        // create of the same key fails the INSERT on the (Type, Parent, Name)
+        // constraint, which surfaces as EntryAlreadyExistsError.
+        yield* liftResult(this.dataSource.batch([
+          ...this.folderChainStatements(parent),
+          {
+            sql: `INSERT INTO ${this.tableName} (Path, Parent, Name, Type, Extension, Content, Revision)
+                  VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            args: [path, parent, name, TYPE_FILE, extension, serialized, newRevision()],
+          },
+        ]));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -330,17 +405,36 @@ export class LibSqlStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileRow(update.key));
+        const existing = yield* liftResult(this.findFileRow(update.key));
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`libSQL row not found: ${update.key}`));
         }
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && expected !== existing.Revision) {
+          return yield* Effect.fail(
+            new VersionMismatchError(`"${update.key}" changed since revision ${expected}`),
+          );
+        }
         if (update.content) {
           const extension = existing.Extension ?? this.defaultFileExtension;
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
-          yield* liftResult(this.dataSource.execute(
-            `UPDATE ${this.tableName} SET Content = ? WHERE Path = ?`,
-            [serialized, existing.Path],
+          const serialized = yield* this.serialize(extension, update.content);
+          // With a revision the UPDATE only matches the row it was read at,
+          // so a write that lost a race affects no row.
+          const written = yield* liftResult(this.dataSource.execute(
+            expected === undefined
+              ? `UPDATE ${this.tableName} SET Content = ?, Revision = ? WHERE Path = ?`
+              : `UPDATE ${this.tableName} SET Content = ?, Revision = ? WHERE Path = ? AND Revision = ?`,
+            expected === undefined
+              ? [serialized, newRevision(), existing.Path]
+              : [serialized, newRevision(), existing.Path, expected],
           ));
+          if (written.affected_row_count === 0) {
+            const now = yield* liftResult(this.findFileRow(update.key));
+            if (!now) return yield* Effect.fail(new NotFoundError(`libSQL row not found: ${update.key}`));
+            return yield* Effect.fail(
+              new VersionMismatchError(`"${update.key}" changed since revision ${expected ?? existing.Revision}`),
+            );
+          }
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -351,19 +445,23 @@ export class LibSqlStorageRepository extends StorageRepository {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const { parent, name } = splitPath(this.stripExtension(create.key));
-        const existing = yield* Effect.promise(() => this.findFileRow(create.key));
+        if (name === '') {
+          return yield* Effect.fail(new BadRequestError('Cannot create the storage root as an object'));
+        }
+        const existing = yield* liftResult(this.findFileRow(create.key));
         const extension = existing?.Extension ?? this.resolveExtension(create.key, create.metadata);
-        const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
-          : '';
-        const path = this.filePath(create.key, extension);
-        // SQLite's `INSERT OR REPLACE` is the natural fit here.
-        yield* liftResult(this.dataSource.execute(
-          `INSERT INTO ${this.tableName} (Path, Parent, Name, Type, Extension, Content)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(Path) DO UPDATE SET Content = excluded.Content, Extension = excluded.Extension`,
-          [path, parent, name, TYPE_FILE, extension, serialized],
-        ));
+        const serialized = create.content ? yield* this.serialize(extension, create.content) : '';
+        const path = existing?.Path ?? this.filePath(create.key, extension);
+        yield* liftResult(this.dataSource.batch([
+          ...this.folderChainStatements(parent),
+          {
+            sql: `INSERT INTO ${this.tableName} (Path, Parent, Name, Type, Extension, Content, Revision)
+                  VALUES (?, ?, ?, ?, ?, ?, ?)
+                  ON CONFLICT(Path) DO UPDATE SET
+                    Content = excluded.Content, Extension = excluded.Extension, Revision = excluded.Revision`,
+            args: [path, parent, name, TYPE_FILE, extension, serialized, newRevision()],
+          },
+        ]));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -374,61 +472,106 @@ export class LibSqlStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(folderCreate.key);
         if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
-        const { parent, name } = splitPath(k);
-        yield* liftResult(this.dataSource.execute(
-          `INSERT INTO ${this.tableName} (Path, Parent, Name, Type)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(Path) DO NOTHING`,
-          [k, parent, name, TYPE_FOLDER],
-        ));
+        yield* liftResult(this.dataSource.batch(this.folderChainStatements(k)));
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
     );
   }
 
+  /**
+   * Resolves every key, then deletes all resolved rows in one transaction:
+   * either every delete is applied or none is. Missing keys and non-empty
+   * folders are skipped with a recoverable error. A folder whose children
+   * are deleted in the same call is empty by the time its own delete runs.
+   */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const cleanKeys = keys.map(s => stripSlashes(s)).filter(s => s !== '');
-        const skipped0 = keys.length - cleanKeys.length;
-        if (cleanKeys.length === 0) {
-          for (let i = 0; i < skipped0; i++) {
-            yield* emit.recoverableError(new BadRequestError('Refusing to delete empty key'));
+        let skipped = 0;
+        const plans: RemovalPlan[] = [];
+
+        for (const rawKey of keys) {
+          const key = stripSlashes(rawKey);
+          if (key === '') {
+            yield* emit.recoverableError(new ForbiddenError('Refusing to delete the storage root'));
+            skipped += 1;
+            continue;
           }
-          return { removed: 0, skipped: skipped0 };
-        }
-
-        // ── Round-trip 1: resolve every key to its Path, one `execute`
-        // request per key.
-        const resolved = yield* Effect.promise(async () => {
-          const out: Array<{ key: string, resolved: StorageRow | null }> = [];
-          for (const k of cleanKeys) {
-            const row = await this.findFileRow(k);
-            out.push({ key: k, resolved: row });
+          const file = yield* Effect.promise(() => this.findFileRow(key));
+          if (Result.isFailure(file)) {
+            yield* emit.recoverableError(file.failure);
+            skipped += 1;
+            continue;
           }
-          return out;
-        });
-
-        const found = resolved.filter(r => r.resolved !== null) as Array<{ key: string, resolved: StorageRow }>;
-        const missing = resolved.filter(r => r.resolved === null);
-
-        // ── Round-trip 2: ONE libSQL `batch` request with N chained DELETE
-        // steps. Each step's condition is `{type: 'ok', step: prev}`, so a
-        // failing step stops the ones after it.
-        if (found.length > 0) {
-          yield* liftResult(this.dataSource.batch(
-            found.map(f => ({
-              sql: `DELETE FROM ${this.tableName} WHERE Path = ?`,
-              args: [f.resolved.Path],
-            })),
-          ));
+          if (file.success) {
+            plans.push({ key, kind: 'file', path: file.success.Path });
+            continue;
+          }
+          const folderRow = yield* Effect.promise(() => this.hasFolderRow(key));
+          if (Result.isFailure(folderRow)) {
+            yield* emit.recoverableError(folderRow.failure);
+            skipped += 1;
+            continue;
+          }
+          if (folderRow.success) {
+            plans.push({ key, kind: 'folder', path: key });
+            continue;
+          }
+          // No row of its own: a folder only through its children, which this
+          // call can't remove along with it.
+          const children = yield* Effect.promise(() => this.hasChildren(key));
+          if (Result.isFailure(children)) {
+            yield* emit.recoverableError(children.failure);
+            skipped += 1;
+            continue;
+          }
+          yield* emit.recoverableError(
+            children.success
+              ? new ForbiddenError(`Refusing to delete non-empty folder "${key}"`)
+              : new NotFoundError(`libSQL row not found: ${key}`),
+          );
+          skipped += 1;
         }
 
-        for (const f of found) yield* emit.data(f.key);
-        for (const m of missing) {
-          yield* emit.recoverableError(new NotFoundError(`libSQL row not found: ${m.key}`));
+        if (plans.length === 0) return { removed: 0, skipped };
+
+        // Files first, then folders deepest first, so a folder emptied by this
+        // call passes its own "no children" condition.
+        const depth = (p: string): number => p.split('/').length;
+        const ordered = [
+          ...plans.filter(p => p.kind === 'file'),
+          ...plans.filter(p => p.kind === 'folder').sort((a, b) => depth(b.path) - depth(a.path)),
+        ];
+        const results = yield* liftResult(this.dataSource.batch(ordered.map(plan =>
+          plan.kind === 'file'
+            ? { sql: `DELETE FROM ${this.tableName} WHERE Path = ?`, args: [plan.path] }
+            : {
+              sql: `DELETE FROM ${this.tableName}
+                    WHERE Path = ? AND Type = ?
+                      AND NOT EXISTS (SELECT 1 FROM ${this.tableName} WHERE Parent = ?)`,
+              args: [plan.path, TYPE_FOLDER, plan.path],
+            }
+        )));
+
+        let removed = 0;
+        for (let i = 0; i < ordered.length; i += 1) {
+          const plan = ordered[i]!;
+          if ((results[i]?.affected_row_count ?? 0) > 0) {
+            yield* emit.data(plan.key);
+            removed += 1;
+            continue;
+          }
+          skipped += 1;
+          if (plan.kind === 'folder') {
+            const children = yield* Effect.promise(() => this.hasChildren(plan.path));
+            if (Result.isSuccess(children) && children.success) {
+              yield* emit.recoverableError(new ForbiddenError(`Refusing to delete non-empty folder "${plan.key}"`));
+              continue;
+            }
+          }
+          yield* emit.recoverableError(new NotFoundError(`libSQL row not found: ${plan.key}`));
         }
-        return { removed: found.length, skipped: skipped0 + missing.length };
+        return { removed, skipped };
       })
     );
   }
@@ -466,7 +609,7 @@ export class LibSqlStorageRepository extends StorageRepository {
     );
   }
 
-  /** Single `SELECT ... WHERE Parent = ?` — one round-trip. */
+  /** One `SELECT ... WHERE Parent = ?` per folder level. */
   private collectFilteredSummaries(
     folderKey: string,
     options: ListAtomsOptions,
@@ -484,8 +627,10 @@ export class LibSqlStorageRepository extends StorageRepository {
   ): Effect.Effect<AtomSummary[], ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const parent = stripSlashes(folderKey);
+      // No `Content`: a listing only needs the names, and leaving the bodies
+      // out keeps the response well under the server's response size limit.
       const result = yield* liftResult(this.dataSource.execute(
-        `SELECT Path, Parent, Name, Type, Extension, Content
+        `SELECT Path, Parent, Name, Type, Extension
          FROM ${this.tableName}
          WHERE Parent = ?`,
         [parent],
@@ -497,8 +642,7 @@ export class LibSqlStorageRepository extends StorageRepository {
           ? { type: 'object-summary', key: callerKey }
           : { type: 'folder-summary', key: callerKey };
       });
-      const filtered = summaries.filter(s => !this.isIgnored(s.key));
-      return filtered;
+      return summaries.filter(s => !this.isIgnored(s.key));
     });
   }
 

@@ -24,20 +24,21 @@ const repo = new CloudflareImagesAssetsRepository({
 ```
 
 The account hash is not the account id. It is shown in the Cloudflare Images dashboard and appears
-in delivery URLs like `https://imagedelivery.net/<hash>/<imageId>/<variant>`.
+in delivery URLs like `https://imagedelivery.net/<hash>/<imageId>/<variant>`. `defaultDeliveryUrl`
+percent-encodes each segment of the id, so a `%` in an id is sent as `%25`, as Cloudflare requires.
 
 ## Options
 
-| Option             | Required | Default                                | Description                                                                                             |
-| ------------------ | -------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `auth`             | yes      | —                                      | `{ apiToken }` or `{ tokenProvider }` (called before every request), plus optional extra `headers`.     |
-| `accountId`        | yes      | —                                      | The Cloudflare account id.                                                                              |
-| `accountHash`      | yes      | —                                      | The Images account hash used in delivery URLs.                                                          |
-| `variants`         | no       | `[]`                                   | Variants configured in your account, see below.                                                         |
-| `deliveryUrl`      | no       | `defaultDeliveryUrl`                   | `({ accountHash, imageId, variant }) => string`. Override it to serve through a custom delivery domain. |
-| `allowedMimeTypes` | no       | any                                    | `createAsset` fails with `ForbiddenError` for a MIME type outside this list.                            |
-| `apiUrl`           | no       | `https://api.cloudflare.com/client/v4` | API base URL.                                                                                           |
-| `fetch`            | no       | `globalThis.fetch`                     | Custom `fetch`, for tests and non-standard runtimes.                                                    |
+| Option             | Required | Default                                | Description                                                                                                                                               |
+| ------------------ | -------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `auth`             | yes      | —                                      | `{ apiToken }` or `{ tokenProvider }` (called before every request), plus optional extra `headers`.                                                       |
+| `accountId`        | yes      | —                                      | The Cloudflare account id.                                                                                                                                |
+| `accountHash`      | yes      | —                                      | The Images account hash used in delivery URLs.                                                                                                            |
+| `variants`         | no       | `[]`                                   | Variants configured in your account, see below.                                                                                                           |
+| `deliveryUrl`      | no       | `defaultDeliveryUrl`                   | `({ accountHash, imageId, variant }) => string`. Override it to serve through a custom delivery domain. `imageId` is the raw id, so encode it in the URL. |
+| `allowedMimeTypes` | no       | any                                    | `createAsset` fails with `ForbiddenError` for a MIME type outside this list.                                                                              |
+| `apiUrl`           | no       | `https://api.cloudflare.com/client/v4` | API base URL.                                                                                                                                             |
+| `fetch`            | no       | `globalThis.fetch`                     | Custom `fetch`, for tests and non-standard runtimes.                                                                                                      |
 
 ## Variants
 
@@ -54,11 +55,17 @@ a 404 at the delivery gateway, not when you write the asset. This differs from
   listings client-side after enumerating `GET /images/v1?page=…`. Every listing pays for that full
   enumeration, which matters on large accounts. `createFolder` and `deleteFolder` are no-ops: a
   folder exists while at least one image id starts with its prefix.
-- **`updateAsset` is not supported.** Cloudflare Images has no metadata-update endpoint and does not
-  overwrite an existing id on upload, so `updateAsset` fails with `NotImplementedError`. To replace
-  an asset, delete it and create it again.
-- **Deletes are idempotent.** Cloudflare's 404 for a missing id counts as success, so `deleteAssets`
-  reports every key it was given as removed.
+- **Uploads don't overwrite.** An upload with an id that is already taken is refused, and
+  `createAsset` fails with `EntryAlreadyExistsError`.
+- **`updateAsset` is not supported.** It fails with `NotImplementedError` and sends nothing.
+  Cloudflare Images can't set an image's MIME type or `Cache-Control`, and its
+  `PATCH /images/v1/{id}` endpoint doesn't document whether new `metadata` replaces or merges the
+  old, so an update can't be applied without guessing. To change an asset, delete it and create it
+  again.
+- **Deletes.** `deleteAsset` treats a missing image as deleted. `deleteAssets` skips a missing image
+  with a recoverable `NotFoundError`, so `removed` and `skipped` are accurate.
+- **Lookups.** `getResource` reports a failed image lookup as that error. Only a missing image falls
+  back to looking for a folder.
 - **Metadata.** Cloudflare Images returns neither dimensions nor size, so `getMetadata` reports
   `binary` metadata with `size: 0` and the image id as the hash.
 - **No filters, version tokens or change feed.** `listResources` rejects any `filters` with

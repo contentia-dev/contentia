@@ -3,7 +3,7 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  type ContentiaError,
+  ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
@@ -11,6 +11,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -38,7 +39,12 @@ import {
 } from 'contentia/storage';
 
 import { unsupportedChanges } from 'contentia/storage';
-import { PostgrestDataSource, type PostgrestDataSourceOptions } from './postgrest-datasource.js';
+import {
+  PostgrestDataSource,
+  type PostgrestDataSourceOptions,
+  type PostgrestFilter,
+  type PostgrestRow,
+} from './postgrest-datasource.js';
 
 export interface PostgrestStorageRepositoryOptions extends PostgrestDataSourceOptions {
   readonly serializerRegistry: StorageSerializerRegistry;
@@ -46,21 +52,23 @@ export interface PostgrestStorageRepositoryOptions extends PostgrestDataSourceOp
   readonly determineExtension?: DetermineExtension;
 }
 
-interface StorageRow {
-  id?: string;
-  parent: string;
-  name: string;
-  path: string;
-  type: 'file' | 'folder';
-  extension?: string;
-  content?: string;
+/** One row of the storage table, by its (quoted, case-sensitive) column names. */
+interface StorageRow extends PostgrestRow {
+  Parent: string;
+  Name: string;
+  Path: string;
+  Type: 'file' | 'folder';
+  Extension?: string | null;
+  Content?: string | null;
   created_at?: string;
   updated_at?: string;
-  [key: string]: unknown;
 }
 
 const TYPE_FILE = 'file';
 const TYPE_FOLDER = 'folder';
+
+/** How often a blind `updateObject` retries when another writer changes the row between its read and its write. */
+const MAX_UPDATE_ATTEMPTS = 3;
 
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
@@ -73,6 +81,18 @@ const splitKey = (key: string): { parent: string, name: string } => {
   return idx === -1 ? { parent: '', name: k } : { parent: k.slice(0, idx), name: k.slice(idx + 1) };
 };
 
+const eq = (column: string, value: string): PostgrestFilter => ({ column, operator: 'eq', value });
+
+/**
+ * The `updated_at` for a write: now, or 1 ms after the current value when
+ * the clock hasn't passed it, so the revision changes on every write.
+ */
+const nextUpdatedAt = (current: string | undefined): string => {
+  const now = Date.now();
+  const previous = current === undefined ? Number.NaN : Date.parse(current);
+  return new Date(Number.isFinite(previous) && previous >= now ? previous + 1 : now).toISOString();
+};
+
 /**
  * A {@link StorageRepository} backed by a Supabase / PostgREST table.
  * Postgres-over-HTTP for the price of a single fetch dependency — runs
@@ -82,21 +102,24 @@ const splitKey = (key: string): { parent: string, name: string } => {
  * Column names are PascalCase (quoted in SQL) because PostgREST filter
  * parameters are case-sensitive — `?Parent=eq.foo` maps to `"Parent"`.
  *
- *     "Parent"    text not null default ''
+ *     "Parent"    text not null
  *     "Name"      text not null
  *     "Path"      text not null unique
  *     "Type"      text not null check ("Type" in ('file','folder'))
  *     "Extension" text
  *     "Content"   text
- *     created_at  timestamptz default now()
- *     updated_at  timestamptz default now()
+ *     created_at  timestamptz not null default now()
+ *     updated_at  timestamptz not null default now()
  *
  * The repository assumes the table is provisioned and never runs DDL.
  *
- * Queries use PostgREST's operator-suffix URL parameters like
- * `?Parent=eq.notes&Type=eq.file` and OR groups via
- * `?or=(Name.eq.x,Name.eq.y)`. The data source emits these for the exact
- * shapes the repository needs.
+ * `metadata.revisionId` is the row's `updated_at`. Every write sets a
+ * new, strictly later `updated_at` and filters on the one it read
+ * (`updated_at=eq.<revision>`), so a concurrent change makes the write
+ * match no row. Writes read the affected rows back
+ * (`Prefer: return=representation`): a write that matched no row is
+ * re-checked to tell a missing row, a concurrent change and a row that
+ * row-level security filtered out apart.
  */
 export class PostgrestStorageRepository extends StorageRepository {
   private readonly dataSource: PostgrestDataSource;
@@ -129,49 +152,68 @@ export class PostgrestStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
+  private serializerFor(extension: string) {
     const ext = extension.startsWith('.') ? extension.slice(1) : extension;
     const serializer = this.serializerRegistry[ext];
     if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
+      return Effect.fail(
+        new BadRequestError(
+          `No serializer found for file extension: .${ext}. `
+            + `Available formats: ${this.availableExtensions.join(', ')}`,
+        ),
       );
     }
-    return serializer.serializeDocumentFileContents(content, {});
+    return Effect.succeed(serializer);
   }
 
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
+  private serialize(extension: string, content: StorageObjectContent): Effect.Effect<string, ContentiaError> {
+    return Effect.flatMap(this.serializerFor(extension), serializer =>
+      Effect.tryPromise({
+        try: () => serializer.serializeDocumentFileContents(content, {}),
+        catch: cause =>
+          cause instanceof ContentiaError
+            ? cause
+            : new InvalidData(`Failed to serialize content as .${extension}`, { cause }),
+      }));
+  }
+
+  private deserialize(extension: string, raw: string): Effect.Effect<StorageObjectContent, ContentiaError> {
+    return Effect.flatMap(this.serializerFor(extension), serializer =>
+      Effect.tryPromise({
+        try: () => serializer.deserializeDocumentFileContents(raw, {}),
+        catch: cause =>
+          cause instanceof ContentiaError
+            ? cause
+            : new InvalidData(`Failed to parse stored .${extension} content`, { cause }),
+      }));
+  }
+
+  private toStorageObject(key: string, row: StorageRow): Effect.Effect<StorageObject, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const extension = row.Extension ?? '';
+      const content = yield* this.deserialize(extension, row.Content ?? '');
+      return {
+        type: 'object',
+        key: trimSlashes(key),
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        content,
+        metadata: { extension, revisionId: row.updated_at },
+      } satisfies StorageObject;
+    });
   }
 
   /**
-   * Find an extension-free file with **one PostgREST request**. The
-   * registered extensions are joined into a single `or=(Name.eq.k.ext1,
-   * Name.eq.k.ext2, …)` clause.
+   * Find an extension-free file with **one PostgREST request**: one
+   * `Name.eq."<name>.<ext>"` condition per registered extension, joined
+   * into a single `or=(…)` group.
    */
   private async findExistingFile(key: string): Promise<ContentiaResult<StorageRow | null>> {
     const { parent, name } = splitKey(key);
-    if (name === '') return Result.succeed(null);
-    // `URLSearchParams` (used downstream) handles URL encoding — don't
-    // pre-encode here or values containing slashes/dots get doubly mangled.
-    const orClause = this.availableExtensions
-      .map(ext => `Name.eq.${name}.${ext}`)
-      .join(',');
+    if (name === '' || this.availableExtensions.length === 0) return Result.succeed(null);
     const rows = await this.dataSource.list<StorageRow>(
-      [
-        { column: 'Type', operator: 'eq', value: TYPE_FILE },
-        { column: 'Parent', operator: 'eq', value: parent },
-      ],
-      { or: orClause, limit: 1 },
+      [eq('Type', TYPE_FILE), eq('Parent', parent)],
+      { or: this.availableExtensions.map(ext => eq('Name', `${name}.${ext}`)), limit: 1 },
     );
     if (Result.isFailure(rows)) return Result.fail(rows.failure);
     return Result.succeed(rows.success[0] ?? null);
@@ -180,12 +222,20 @@ export class PostgrestStorageRepository extends StorageRepository {
   private async findFolder(path: string): Promise<ContentiaResult<StorageRow | null>> {
     const trimmed = trimSlashes(path);
     if (trimmed === '') return Result.succeed(null);
-    const rows = await this.dataSource.list<StorageRow>([
-      { column: 'Type', operator: 'eq', value: TYPE_FOLDER },
-      { column: 'Path', operator: 'eq', value: trimmed },
-    ], { limit: 1 });
+    const rows = await this.dataSource.list<StorageRow>([eq('Type', TYPE_FOLDER), eq('Path', trimmed)], { limit: 1 });
     if (Result.isFailure(rows)) return Result.fail(rows.failure);
     return Result.succeed(rows.success[0] ?? null);
+  }
+
+  /** Insert one row; fails with `ForbiddenError` when the server reports no inserted row. */
+  private async insertOne(row: Omit<StorageRow, 'created_at' | 'updated_at'>): Promise<ContentiaResult<StorageRow>> {
+    const inserted = await this.dataSource.insert<StorageRow>([row as StorageRow]);
+    if (Result.isFailure(inserted)) return Result.fail(inserted.failure);
+    const first = inserted.success[0];
+    if (!first) {
+      return Result.fail(new ForbiddenError(`PostgREST inserted no row for "${row.Path}"; check row-level security`));
+    }
+    return Result.succeed(first);
   }
 
   private async ensureFolderChain(folderKey: string): Promise<ContentiaResult<void>> {
@@ -193,19 +243,23 @@ export class PostgrestStorageRepository extends StorageRepository {
     if (trimmed === '') return Result.succeed(undefined);
     const segments = trimmed.split('/');
     for (let i = 0; i < segments.length; i++) {
-      const ancestorParent = segments.slice(0, i).join('/');
-      const ancestorName = segments[i];
       const ancestorPath = segments.slice(0, i + 1).join('/');
       const existing = await this.findFolder(ancestorPath);
       if (Result.isFailure(existing)) return Result.fail(existing.failure);
       if (existing.success) continue;
-      const inserted = await this.dataSource.insert<StorageRow>([{
-        Parent: ancestorParent,
-        Name: ancestorName,
+      const inserted = await this.insertOne({
+        Parent: segments.slice(0, i).join('/'),
+        Name: segments[i]!,
         Path: ancestorPath,
         Type: TYPE_FOLDER,
-      } as unknown as StorageRow]);
-      if (Result.isFailure(inserted)) return Result.fail(inserted.failure);
+      });
+      if (Result.isSuccess(inserted)) continue;
+      // A concurrent writer may have created the same folder; anything else
+      // holding the path (an object) is a real conflict.
+      if (!(inserted.failure instanceof EntryAlreadyExistsError)) return Result.fail(inserted.failure);
+      const raced = await this.findFolder(ancestorPath);
+      if (Result.isFailure(raced)) return Result.fail(raced.failure);
+      if (!raced.success) return Result.fail(inserted.failure);
     }
     return Result.succeed(undefined);
   }
@@ -219,19 +273,7 @@ export class PostgrestStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const found = yield* liftResult(this.findExistingFile(key));
         if (!found) return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
-        const extension = String((found as Record<string, unknown>)['Extension'] ?? '');
-        const rawContent = String((found as Record<string, unknown>)['Content'] ?? '');
-        const content = yield* Effect.promise(() => this.deserialize(extension, rawContent));
-        const createdAt = (found as Record<string, unknown>)['created_at'] as string | undefined;
-        const updatedAt = (found as Record<string, unknown>)['updated_at'] as string | undefined;
-        return {
-          type: 'object',
-          key: trimSlashes(key),
-          createdAt,
-          updatedAt,
-          content,
-          metadata: { extension, revisionId: updatedAt },
-        } satisfies StorageObject;
+        return yield* this.toStorageObject(key, found);
       })
     );
   }
@@ -243,9 +285,12 @@ export class PostgrestStorageRepository extends StorageRepository {
         if (trimmed === '') return { type: 'folder', key: '' } satisfies Folder;
         const found = yield* liftResult(this.findFolder(trimmed));
         if (!found) return yield* Effect.fail(new NotFoundError(`No folder found at key "${key}"`));
-        const createdAt = (found as Record<string, unknown>)['created_at'] as string | undefined;
-        const updatedAt = (found as Record<string, unknown>)['updated_at'] as string | undefined;
-        return { type: 'folder', key: trimmed, createdAt, updatedAt } satisfies Folder;
+        return {
+          type: 'folder',
+          key: trimmed,
+          createdAt: found.created_at,
+          updatedAt: found.updated_at,
+        } satisfies Folder;
       })
     );
   }
@@ -276,59 +321,86 @@ export class PostgrestStorageRepository extends StorageRepository {
   }
 
   createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(emit =>
+    return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
-        }
-        const existing = yield* liftResult(this.findExistingFile(create.key));
-        if (existing) {
-          return yield* Effect.fail(
-            new EntryAlreadyExistsError(
-              `An object with key "${create.key}" already exists with extension .${
-                (existing as Record<string, unknown>)['Extension']
-              }`,
-            ),
-          );
         }
         const { parent, name } = splitKey(create.key);
         if (name === '') {
           return yield* Effect.fail(new BadRequestError('Cannot create the storage root as an object'));
         }
+        const existing = yield* liftResult(this.findExistingFile(create.key));
+        if (existing) {
+          return yield* Effect.fail(
+            new EntryAlreadyExistsError(
+              `An object with key "${create.key}" already exists with extension .${existing.Extension}`,
+            ),
+          );
+        }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* this.serialize(extension, create.content);
         if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
 
-        yield* liftResult(this.dataSource.insert<StorageRow>([{
+        // A concurrent create of the same key loses on the unique `Path`
+        // (409 / 23505), which the data source maps to EntryAlreadyExistsError.
+        const row = yield* liftResult(this.insertOne({
           Parent: parent,
           Name: `${name}.${extension}`,
           Path: trimSlashes(create.key),
           Type: TYPE_FILE,
           Extension: extension,
           Content: serialized,
-        } as unknown as StorageRow]));
-        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
+        }));
+        return yield* this.toStorageObject(create.key, row);
       })
     );
   }
 
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(emit =>
+    return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* liftResult(this.findExistingFile(update.key));
-        if (!existing) {
+        const expected = update.metadata?.revisionId;
+        let current = yield* liftResult(this.findExistingFile(update.key));
+        if (!current) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
-        if (update.content) {
-          const extension = String((existing as Record<string, unknown>)['Extension'] ?? this.defaultFileExtension);
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
-          // PATCH ?Path=eq.<trimmed>  body {Content: ..., updated_at: now}
-          yield* liftResult(this.dataSource.update<StorageRow>(
-            [{ column: 'Path', operator: 'eq', value: trimSlashes(update.key) }],
-            { Content: serialized, updated_at: new Date().toISOString() } as unknown as Partial<StorageRow>,
+        const stale = (row: StorageRow) =>
+          new VersionMismatchError(
+            `Object "${update.key}" is at revision ${row.updated_at}, not the expected ${expected}`,
+          );
+        if (expected !== undefined && current.updated_at !== expected) return yield* Effect.fail(stale(current));
+        if (!update.content) return yield* this.toStorageObject(update.key, current);
+
+        const serialized = yield* this.serialize(current.Extension ?? this.defaultFileExtension, update.content);
+        for (let attempt = 0; attempt < MAX_UPDATE_ATTEMPTS; attempt++) {
+          const seen = current.updated_at;
+          const filters = [eq('Path', current.Path)];
+          if (seen !== undefined) filters.push(eq('updated_at', seen));
+          const patched = yield* liftResult(this.dataSource.update<StorageRow>(
+            filters,
+            { Content: serialized, updated_at: nextUpdatedAt(seen) },
           ));
+          if (patched[0]) return yield* this.toStorageObject(update.key, patched[0]);
+
+          // No row matched: it is gone, it moved on, or row-level security hid it.
+          const after: StorageRow | null = yield* liftResult(this.findExistingFile(update.key));
+          if (!after) {
+            return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
+          }
+          if (after.updated_at === seen) {
+            return yield* Effect.fail(
+              new ForbiddenError(`PostgREST updated no row for "${update.key}"; check row-level security`),
+            );
+          }
+          if (expected !== undefined) return yield* Effect.fail(stale(after));
+          current = after;
         }
-        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
+        return yield* Effect.fail(
+          new VersionMismatchError(
+            `Object "${update.key}" changed during each of ${MAX_UPDATE_ATTEMPTS} update attempts`,
+          ),
+        );
       })
     );
   }
@@ -343,7 +415,16 @@ export class PostgrestStorageRepository extends StorageRepository {
             emit,
           );
         }
-        return yield* ContentiaTask.runValueForwarding(this.createObject(create), emit);
+        const created = yield* Effect.result(ContentiaTask.runValueForwarding(this.createObject(create), emit));
+        if (Result.isSuccess(created)) return created.success;
+        // Lost a race with a concurrent create of the same key: update instead.
+        if (!(created.failure instanceof EntryAlreadyExistsError)) return yield* Effect.fail(created.failure);
+        const raced = yield* liftResult(this.findExistingFile(create.key));
+        if (!raced) return yield* Effect.fail(created.failure);
+        return yield* ContentiaTask.runValueForwarding(
+          this.updateObject({ key: create.key, content: create.content }),
+          emit,
+        );
       })
     );
   }
@@ -363,11 +444,9 @@ export class PostgrestStorageRepository extends StorageRepository {
         let removed = 0;
         let skipped = 0;
 
-        // Resolve every key to a path (file or folder). Bucket the result
-        // into one big `Path=in.(…)` DELETE — PostgREST happily takes a
-        // comma-separated list.
-        const pathsToDelete: string[] = [];
-        const trimmedByPath = new Map<string, string>();
+        // Resolve every key to a row (file or folder), then delete them all
+        // with one `Path=in.(…)` DELETE.
+        const targets = new Map<string, { key: string, type: 'file' | 'folder' }>();
         for (const key of keys) {
           const trimmed = trimSlashes(key);
           if (trimmed === '') {
@@ -383,8 +462,8 @@ export class PostgrestStorageRepository extends StorageRepository {
           }
           if (folder.success) {
             const children = yield* Effect.result(liftResult(this.dataSource.list<StorageRow>(
-              [{ column: 'Parent', operator: 'eq', value: trimmed }],
-              { limit: 1 },
+              [eq('Parent', trimmed)],
+              { select: ['Path'], limit: 1 },
             )));
             if (Result.isFailure(children)) {
               yield* emit.recoverableError(children.failure);
@@ -396,8 +475,7 @@ export class PostgrestStorageRepository extends StorageRepository {
               skipped += 1;
               continue;
             }
-            pathsToDelete.push(trimmed);
-            trimmedByPath.set(trimmed, trimmed);
+            targets.set(folder.success.Path, { key: trimmed, type: TYPE_FOLDER });
             continue;
           }
           const file = yield* Effect.result(liftResult(this.findExistingFile(key)));
@@ -411,30 +489,40 @@ export class PostgrestStorageRepository extends StorageRepository {
             skipped += 1;
             continue;
           }
-          const path = String((file.success as Record<string, unknown>)['Path'] ?? '');
-          pathsToDelete.push(path);
-          trimmedByPath.set(path, trimmed);
+          targets.set(file.success.Path, { key: trimmed, type: TYPE_FILE });
         }
 
-        if (pathsToDelete.length === 0) return { removed, skipped };
+        if (targets.size === 0) return { removed, skipped };
 
-        // PostgREST's `in.(...)` accepts a comma-separated list. Quote
-        // values that contain commas / parens / leading whitespace.
-        const inList = pathsToDelete.map(p => `"${p.replace(/"/g, '\\"')}"`).join(',');
         const deleted = yield* Effect.result(liftResult(this.dataSource.delete<StorageRow>([
-          { column: 'Path', operator: 'in', value: `(${inList})` },
+          { column: 'Path', operator: 'in', values: [...targets.keys()] },
         ])));
         if (Result.isFailure(deleted)) {
-          for (const _ of pathsToDelete) {
+          for (const _ of targets) {
             yield* emit.recoverableError(deleted.failure);
             skipped += 1;
           }
           return { removed, skipped };
         }
-        for (const path of pathsToDelete) {
-          const trimmed = trimmedByPath.get(path) ?? path;
-          yield* emit.data(trimmed);
-          removed += 1;
+
+        const deletedPaths = new Set(deleted.success.map(row => row.Path));
+        for (const [path, target] of targets) {
+          if (deletedPaths.has(path)) {
+            yield* emit.data(target.key);
+            removed += 1;
+            continue;
+          }
+          // Not deleted: either it went away first, or row-level security hid it from the DELETE.
+          skipped += 1;
+          const still = yield* Effect.result(liftResult(
+            target.type === TYPE_FOLDER ? this.findFolder(target.key) : this.findExistingFile(target.key),
+          ));
+          if (Result.isFailure(still)) yield* emit.recoverableError(still.failure);
+          else if (still.success) {
+            yield* emit.recoverableError(
+              new ForbiddenError(`PostgREST deleted no row for "${target.key}"; check row-level security`),
+            );
+          } else yield* emit.recoverableError(new NotFoundError(`No atom found at key "${target.key}"`));
         }
         return { removed, skipped };
       })
@@ -502,27 +590,24 @@ export class PostgrestStorageRepository extends StorageRepository {
     });
   }
 
+  /** Every row directly inside `trimmed`, read page by page so a server row cap can't truncate it. */
   private listFolderLevel(
     trimmed: string,
   ): Effect.Effect<AtomSummary[], ContentiaError> {
     return Effect.gen({ self: this }, function*() {
-      const rows = yield* liftResult(this.dataSource.list<StorageRow>([
-        { column: 'Parent', operator: 'eq', value: trimmed },
-      ]));
-      const summaries: AtomSummary[] = rows.map((row): AtomSummary => {
-        const fields = row as Record<string, unknown>;
-        const name = String(fields['Name'] ?? '');
-        const path = String(fields['Path'] ?? '');
-        const type = String(fields['Type'] ?? '');
-        if (type === TYPE_FOLDER) return { type: 'folder-summary', key: path };
-        const ext = String(fields['Extension'] ?? '');
-        const fullKey = trimmed === '' ? name : `${trimmed}/${name}`;
+      const rows = yield* liftResult(this.dataSource.listAll<StorageRow>(
+        [eq('Parent', trimmed)],
+        { select: ['Name', 'Path', 'Type', 'Extension'], order: 'Path.asc' },
+      ));
+      return rows.map((row): AtomSummary => {
+        if (row.Type === TYPE_FOLDER) return { type: 'folder-summary', key: row.Path };
+        const ext = row.Extension ?? '';
+        const fullKey = trimmed === '' ? row.Name : `${trimmed}/${row.Name}`;
         const bareKey = ext && fullKey.endsWith(`.${ext}`)
           ? fullKey.slice(0, -(ext.length + 1))
           : fullKey;
         return { type: 'object-summary', key: bareKey };
       });
-      return summaries;
     });
   }
 
@@ -537,7 +622,7 @@ export class PostgrestStorageRepository extends StorageRepository {
       pagination: {
         supported: true,
         description:
-          'In-memory slicing over PostgREST `?Parent=eq.<folder>` queries; cursor pagination is not exposed.',
+          'In-memory slicing over the full folder listing, read from PostgREST in `limit`/`offset` pages; cursor pagination is not exposed.',
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,

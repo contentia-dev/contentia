@@ -17,12 +17,14 @@ import {
   DrizzleStorageRepository,
   type StorageModel,
 } from './storage-repository.js';
+import { drizzleStorageContractCase } from './testing.js';
 
 type Cond = { kind: 'eq', key: string };
 
 const defaultQueryBuilders: DrizzleStorageQueryBuilders = {
   keyEquals: value => ({ kind: 'eq', key: value }) as Cond,
   keyStartsWith: () => ({}),
+  depthGt: () => ({}),
   depthLte: () => ({}),
   and: () => ({}),
 };
@@ -343,23 +345,54 @@ describe('DrizzleStorageRepository.createOrUpdateObject', () => {
 });
 
 describe('DrizzleStorageRepository.createFolder', () => {
-  it('inserts a .keep placeholder and returns the Folder', async () => {
-    const insertedKeys: string[] = [];
+  it('inserts a .keep marker for the folder and each folder above it, then returns the Folder', async () => {
+    const inserted: StorageModel[] = [];
     const repo = makeRepoFull({
       async insert({ values }) {
-        insertedKeys.push(values.key);
+        inserted.push(values);
         return [values];
       },
       async select() {
-        return [row('blog/.keep')];
+        return inserted.length > 0 ? [inserted[inserted.length - 1]!] : [];
       },
     });
 
-    const result = await ContentiaTask.runPromise(repo.createFolder({ key: 'blog' }));
+    const result = await ContentiaTask.runPromise(repo.createFolder({ key: 'blog/drafts' }));
 
-    expect(insertedKeys).toContain('blog/.keep');
+    // The marker of the first lookup ('blog/drafts/.keep') comes back from the second
+    // lookup in this mock, which stops the walk; the depth is the folder's own.
+    expect(inserted[0]).toMatchObject({ key: 'blog/drafts/.keep', type: 'keep-file', depth: 2 });
     expect(result.type).toBe('folder');
-    expect(result.key).toBe('blog');
+    expect(result.key).toBe('blog/drafts');
+  });
+});
+
+describe('DrizzleStorageRepository folders, against the in-memory store', () => {
+  const keysIn = async (repo: Awaited<ReturnType<typeof drizzleStorageContractCase.makeRepo>>, folder: string) =>
+    (await repo.listAtomSummaries(folder, { depth: 1, pagination: { offset: 0, limit: 100 } }).collect()).items
+      .map(s => `${s.type}:${s.key}`);
+
+  it('lists sub-folders, and never the listed folder itself', async () => {
+    const repo = await drizzleStorageContractCase.makeRepo();
+    await repo.createFolder({ type: 'folder', key: 'blog' });
+    await repo.createFolder({ type: 'folder', key: 'blog/drafts' });
+    await repo.createObject({ type: 'object', key: 'blog/post', content: { a: 1 } });
+
+    expect((await keysIn(repo, 'blog')).sort()).toEqual(['folder-summary:blog/drafts', 'object-summary:blog/post']);
+    expect(await keysIn(repo, '')).toEqual(['folder-summary:blog']);
+  });
+
+  it('removes an empty folder, and refuses a non-empty one', async () => {
+    const repo = await drizzleStorageContractCase.makeRepo();
+    await repo.createFolder({ type: 'folder', key: 'blog/drafts' });
+
+    const refused = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['blog']));
+    expect(refused.done).toEqual({ removed: 0, skipped: 1 });
+    expect(refused.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['blog/drafts']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(await keysIn(repo, 'blog')).toEqual([]);
   });
 });
 
@@ -441,8 +474,8 @@ describe('DrizzleStorageRepository.listAtoms', () => {
     expect(collected.done.total).toBe(42);
   });
 
-  it('skips keep-file rows', async () => {
-    const keepRow: StorageModel = { ...row('blog/.keep'), type: 'keep-file', content: 'null' };
+  it('lists a sub-folder marker row as a folder', async () => {
+    const keepRow: StorageModel = { ...row('blog/drafts/.keep'), type: 'keep-file', content: 'null', depth: 2 };
     const repo = makeRepoFull({
       async select() {
         return [keepRow, row('blog/post')];
@@ -455,8 +488,7 @@ describe('DrizzleStorageRepository.listAtoms', () => {
       ),
     );
 
-    expect(collected.data).toHaveLength(1);
-    expect(collected.data[0]!.key).toBe('blog/post');
+    expect(collected.data.map(a => `${a.type}:${a.key}`)).toEqual(['folder:blog/drafts', 'object:blog/post']);
   });
 
   it('emits recoverableError for rows with invalid JSON content', async () => {

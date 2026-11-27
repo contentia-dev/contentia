@@ -67,7 +67,9 @@ file a/b/c              contentia/a/items/b/items/c.json        (document)
 ```
 
 Listing `a/b` is one `GET contentia/a/items/b/items`, which returns only its direct children.
-Writing an object creates marker documents for any missing parent folders.
+Writing an object creates marker documents for any missing parent folders. Because a file's document
+id is `<name>.<extension>`, the folder `a.json` and the file `a` would be the same document; writing
+`a.json/b` while `a` exists fails with `EntryAlreadyExistsError` instead of replacing the file.
 
 ### Document layout
 
@@ -84,35 +86,46 @@ Firestore's own `createTime` / `updateTime` become `createdAt` / `updatedAt`.
 
 ### Key segments
 
-Each key segment must match `^[A-Za-z0-9._-]+$` (exported as `SEGMENT_REGEX`) and must not have the
-form `__*__`, which Firestore reserves. Other keys fail up front with `BadRequestError`. Sanitize
-keys on the way in if your editors produce human-readable names.
+Each key segment must match `^[A-Za-z0-9._-]+$` (exported as `SEGMENT_REGEX`), must not be `.` or
+`..` (Firestore rejects them as document ids, and a URL would resolve them as relative segments),
+and must not have the form `__*__`, which Firestore reserves. Other keys fail up front with
+`BadRequestError`, before any request. Sanitize keys on the way in if your editors produce
+human-readable names.
 
 ## Behaviour notes
 
-- **`revisionId`** is the document's `updateTime`. Writes are unconditional `PATCH`es that replace
-  the whole document, so the last writer wins.
+- **`revisionId`** is the document's `updateTime`, which Firestore advances on every change.
+- **Writes** are `PATCH`es that replace the whole document, with a precondition:
+  - `createObject` sends `currentDocument.exists=false`, so a concurrent create of the same key
+    fails with `EntryAlreadyExistsError` instead of overwriting it.
+  - `updateObject` with a `metadata.revisionId` sends it as `currentDocument.updateTime`; if the
+    document changed since, the write fails with `VersionMismatchError`. Without one it sends
+    `currentDocument.exists=true` and the last writer wins, but a document deleted since it was read
+    fails with `NotFoundError` instead of being recreated.
 - **Deletes.** `removeAtoms` deletes one document at a time. It refuses to delete a non-empty folder
   or the root, reporting either as a recoverable `ForbiddenError`.
 - **Missing folders.** Listing a folder with no marker document returns `total: 0` with a
-  recoverable `NotFoundError`.
+  recoverable `NotFoundError`. With `depth`, a nested folder whose marker is gone (one removed
+  mid-walk) is skipped with a recoverable `NotFoundError`; any other failure fails the listing.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full subcollection listing.
   Cursor pagination and `subscribeChanges` are not supported.
 
 ## Errors
 
-| HTTP                 | Contentia error           |
-| -------------------- | ------------------------- |
-| 401                  | `AuthenticationError`     |
-| 403                  | `ForbiddenError`          |
-| 404                  | `NotFoundError`           |
-| 409 / 412            | `VersionMismatchError`    |
-| 429                  | `TooManyRequestsError`    |
-| 5xx, network failure | `ServiceUnavailableError` |
-| Other                | `InternalError`           |
+| HTTP                                                   | Contentia error           |
+| ------------------------------------------------------ | ------------------------- |
+| 401                                                    | `AuthenticationError`     |
+| 403                                                    | `ForbiddenError`          |
+| 404                                                    | `NotFoundError`           |
+| `ALREADY_EXISTS` (409)                                 | `EntryAlreadyExistsError` |
+| `FAILED_PRECONDITION` (400) on a write with a revision | `VersionMismatchError`    |
+| other 409 (`ABORTED`), 412                             | `VersionMismatchError`    |
+| 429                                                    | `TooManyRequestsError`    |
+| 5xx, network failure                                   | `ServiceUnavailableError` |
+| Other                                                  | `InternalError`           |
 
 ## What this does not do
 
 - No real-time listeners. `onSnapshot` is not part of the storage contract; use the Firestore SDK
   directly for it.
-- No transactions or batched writes.
+- No transactions or batched writes. Preconditions apply to one document at a time.

@@ -4,12 +4,37 @@ import type { StorageContractCase } from 'contentia/storage/testing';
 import { type SurqlStatementResult, SurrealDbDataSource } from '../surrealdb-datasource.js';
 import { SurrealDbStorageRepository } from '../surrealdb-storage-repository.js';
 
-const API = 'http://surreal.test:8000';
-const NS = 'cms_ns';
-const DB = 'cms_db';
-const TOKEN = 'surreal_test_jwt';
+// ---------------------------------------------------------------------------
+// In-memory SurrealDB fake.
+//
+// Speaks `POST /rpc` with the `query` method, the way SurrealDB does: the
+// body is `{id, method: 'query', params: [surql, vars]}`, the answer is
+// `{id, result: [...]}` with one `{status, time, result}` entry per
+// statement. Requests need the `Surreal-NS` / `Surreal-DB` headers and the
+// test token.
+//
+// Handles only the SurQL fragments the repository emits, dispatched by
+// fingerprint:
+//
+//   BEGIN TRANSACTION / COMMIT TRANSACTION   (a failed statement inside
+//                                             rolls the whole lot back)
+//   CREATE  type::record($table, $path) CONTENT $value
+//   UPDATE  type::record($table, $path) MERGE $merge WHERE revision = $revision
+//   UPDATE  type::record($table, $path) MERGE $merge WHERE revision = NONE
+//   DELETE  type::record($table, $path)
+//   SELECT  * FROM <table> WHERE type = "file" AND parent = $parent AND name = $name LIMIT 1
+//   SELECT  * FROM <table> WHERE parent = $parent
+//   SELECT  id FROM <table> [WHERE path = $path | WHERE parent = $parent] LIMIT 1
+//
+// Anything else (including the pre-3.0 `type::thing`) is a parse error.
+// ---------------------------------------------------------------------------
 
-interface Record_ {
+export const SURREAL_API = 'http://surreal.test:8000';
+export const SURREAL_NS = 'cms_ns';
+export const SURREAL_DB = 'cms_db';
+export const SURREAL_TOKEN = 'surreal_test_jwt';
+
+export interface SurrealRecord {
   id: string;
   path: string;
   parent: string;
@@ -17,166 +42,185 @@ interface Record_ {
   extension?: string;
   content?: string;
   type: 'file' | 'folder';
+  revision?: number;
   createdAt: string;
   updatedAt: string;
 }
 
-const makeId = (table: string, path: string): string => `${table}:${path}`;
-
-interface ExecuteCtx {
-  vars: Record<string, unknown>;
-  insideTransaction: boolean;
+export interface SurrealRequest {
+  readonly surql: string;
+  readonly vars: Record<string, unknown>;
+  /** Request headers, names lower-cased. */
+  readonly headers: Record<string, string>;
 }
 
-const result = (status: 'OK' | 'ERR', value: unknown): SurqlStatementResult => ({
+export interface InMemorySurrealDb {
+  readonly fetch: typeof fetch;
+  /** Records keyed by `<table>:<path>`. */
+  readonly store: Map<string, SurrealRecord>;
+  /** Every query that reached the fake, in order. */
+  readonly requests: SurrealRequest[];
+  /** CREATE / UPDATE / DELETE statements that ran inside a transaction. */
+  readonly stats: { transactionWrites: number };
+}
+
+const makeId = (table: string, path: string): string => `${table}:${path}`;
+
+const result = (status: 'OK' | 'ERR', value: unknown, kind?: string): SurqlStatementResult => ({
   status,
   time: '1ms',
   result: value,
+  ...(kind ? { kind } : {}),
 });
 
-const createMockSurrealDb = () => {
-  const store = new Map<string, Record_>();
+const json = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-  const evalStatement = (stmt: string, ctx: ExecuteCtx): SurqlStatementResult => {
+export const createInMemorySurrealDb = (): InMemorySurrealDb => {
+  let store = new Map<string, SurrealRecord>();
+  const requests: SurrealRequest[] = [];
+  const stats = { transactionWrites: 0 };
+
+  const evalStatement = (stmt: string, vars: Record<string, unknown>, inTransaction: boolean): SurqlStatementResult => {
     const trimmed = stmt.replace(/\s+/g, ' ').trim();
-    if (trimmed === '') return result('OK', null);
+    const text = (name: string): string => String(vars[name]);
+    const write = () => {
+      if (inTransaction) stats.transactionWrites += 1;
+    };
 
-    if (/^BEGIN TRANSACTION$/i.test(trimmed)) return result('OK', null);
-    if (/^COMMIT TRANSACTION$/i.test(trimmed)) return result('OK', null);
-
-    let m = trimmed.match(/^CREATE type::thing\(\$(\w+), \$(\w+)\) CONTENT \$(\w+)$/i);
+    let m = trimmed.match(/^CREATE type::record\(\$(\w+), \$(\w+)\) CONTENT \$(\w+)$/i);
     if (m) {
-      const table = String(ctx.vars[m[1]!]);
-      const path = String(ctx.vars[m[2]!]);
-      const value = ctx.vars[m[3]!] as Omit<Record_, 'id'>;
+      const table = text(m[1]!);
+      const path = text(m[2]!);
+      const value = vars[m[3]!] as Omit<SurrealRecord, 'id'>;
       const id = makeId(table, path);
       if (store.has(id)) {
-        return result(
-          'ERR',
-          `There was a problem with the database: Database record already exists for ${id} (UNIQUE constraint)`,
-        );
+        return result('ERR', `Database record \`${table}:⟨${path}⟩\` already exists`, 'AlreadyExists');
       }
       store.set(id, { ...value, id });
+      write();
       return result('OK', [{ ...value, id }]);
     }
 
-    m = trimmed.match(/^UPSERT type::thing\(\$(\w+), \$(\w+)\) CONTENT \$(\w+)$/i);
+    m = trimmed.match(/^UPDATE type::record\(\$(\w+), \$(\w+)\) MERGE \$(\w+) WHERE revision = (NONE|\$\w+)$/i);
     if (m) {
-      const table = String(ctx.vars[m[1]!]);
-      const path = String(ctx.vars[m[2]!]);
-      const value = ctx.vars[m[3]!] as Omit<Record_, 'id'>;
-      const id = makeId(table, path);
-      store.set(id, { ...value, id });
-      return result('OK', [{ ...value, id }]);
-    }
-
-    m = trimmed.match(/^UPDATE type::thing\(\$(\w+), \$(\w+)\) MERGE \$(\w+)$/i);
-    if (m) {
-      const table = String(ctx.vars[m[1]!]);
-      const path = String(ctx.vars[m[2]!]);
-      const merge = ctx.vars[m[3]!] as Partial<Record_>;
-      const id = makeId(table, path);
+      const id = makeId(text(m[1]!), text(m[2]!));
       const existing = store.get(id);
-      if (!existing) return result('OK', []);
-      const merged = { ...existing, ...merge };
+      // UPDATE never creates a record; a WHERE that doesn't hold matches nothing.
+      const expected = m[4]!.toUpperCase() === 'NONE' ? undefined : vars[m[4]!.slice(1)];
+      if (!existing || existing.revision !== expected) return result('OK', []);
+      const merged = { ...existing, ...(vars[m[3]!] as Partial<SurrealRecord>) };
       store.set(id, merged);
+      write();
       return result('OK', [merged]);
     }
 
-    m = trimmed.match(/^DELETE type::thing\(\$(\w+), \$(\w+)\)$/i);
+    m = trimmed.match(/^DELETE type::record\(\$(\w+), \$(\w+)\)$/i);
     if (m) {
-      const table = String(ctx.vars[m[1]!]);
-      const path = String(ctx.vars[m[2]!]);
-      const id = makeId(table, path);
-      const had = store.delete(id);
-      return result('OK', had ? [{ id }] : []);
+      store.delete(makeId(text(m[1]!), text(m[2]!)));
+      write();
+      return result('OK', []);
     }
+
+    const inTable = (table: string) => [...store.values()].filter(r => r.id.startsWith(`${table}:`));
 
     m = trimmed.match(/^SELECT \* FROM (\w+) WHERE type = "file" AND parent = \$(\w+) AND name = \$(\w+) LIMIT 1$/i);
     if (m) {
-      const table = m[1]!;
-      const parent = String(ctx.vars[m[2]!]);
-      const name = String(ctx.vars[m[3]!]);
-      const matched = [...store.values()].filter(
-        r => r.id.startsWith(`${table}:`) && r.type === 'file' && r.parent === parent && r.name === name,
+      const parent = text(m[2]!);
+      const name = text(m[3]!);
+      return result(
+        'OK',
+        inTable(m[1]!).filter(r => r.type === 'file' && r.parent === parent && r.name === name).slice(0, 1),
       );
-      return result('OK', matched.slice(0, 1));
     }
 
     m = trimmed.match(/^SELECT \* FROM (\w+) WHERE parent = \$(\w+)$/i);
     if (m) {
-      const table = m[1]!;
-      const parent = String(ctx.vars[m[2]!]);
-      const matched = [...store.values()].filter(
-        r => r.id.startsWith(`${table}:`) && r.parent === parent,
-      );
-      return result('OK', matched);
+      const parent = text(m[2]!);
+      return result('OK', inTable(m[1]!).filter(r => r.parent === parent));
     }
 
-    m = trimmed.match(/^SELECT id FROM (\w+) WHERE path = \$(\w+) LIMIT 1$/i);
+    m = trimmed.match(/^SELECT id FROM (\w+)(?: WHERE (path|parent) = \$(\w+))? LIMIT 1$/i);
     if (m) {
-      const table = m[1]!;
-      const path = String(ctx.vars[m[2]!]);
-      const matched = [...store.values()].filter(r => r.id.startsWith(`${table}:`) && r.path === path);
-      return result('OK', matched.slice(0, 1));
+      const field = m[2] as 'path' | 'parent' | undefined;
+      const value = m[3] ? text(m[3]) : undefined;
+      const rows = inTable(m[1]!).filter(r => field === undefined || r[field] === value);
+      return result('OK', rows.slice(0, 1).map(r => ({ id: r.id })));
     }
 
-    m = trimmed.match(/^SELECT id FROM (\w+) WHERE parent = \$(\w+) LIMIT 1$/i);
-    if (m) {
-      const table = m[1]!;
-      const parent = String(ctx.vars[m[2]!]);
-      const matched = [...store.values()].filter(r => r.id.startsWith(`${table}:`) && r.parent === parent);
-      return result('OK', matched.slice(0, 1));
-    }
+    return result('ERR', `Parse error: unexpected query ${trimmed.slice(0, 100)}`);
+  };
 
-    m = trimmed.match(/^SELECT id FROM (\w+) LIMIT 1$/i);
-    if (m) {
-      const table = m[1]!;
-      const matched = [...store.values()].filter(r => r.id.startsWith(`${table}:`));
-      return result('OK', matched.slice(0, 1));
+  const run = (surql: string, vars: Record<string, unknown>): SurqlStatementResult[] => {
+    const stmts = surql.split(';').map(s => s.trim()).filter(s => s.length > 0);
+    const results: SurqlStatementResult[] = [];
+    let transaction: { start: number, snapshot: Map<string, SurrealRecord> } | null = null;
+    for (const stmt of stmts) {
+      if (/^BEGIN TRANSACTION$/i.test(stmt)) {
+        transaction = { start: results.length + 1, snapshot: new Map(store) };
+        results.push(result('OK', null));
+        continue;
+      }
+      if (/^COMMIT TRANSACTION$/i.test(stmt) && transaction) {
+        const inner = results.slice(transaction.start);
+        if (inner.some(r => r.status === 'ERR')) {
+          // A failed statement cancels the whole transaction.
+          store = transaction.snapshot;
+          for (let i = transaction.start; i < results.length; i += 1) {
+            if (results[i]!.status === 'OK') {
+              results[i] = result('ERR', 'The query was not executed due to a failed transaction');
+            }
+          }
+        }
+        results.push(result('OK', null));
+        transaction = null;
+        continue;
+      }
+      results.push(evalStatement(stmt, vars, transaction !== null));
     }
-
-    return result('ERR', `mock: unrecognised SurQL: ${trimmed.slice(0, 100)}`);
+    return results;
   };
 
   const fetchImpl: typeof fetch = async (input, init) => {
-    const url = typeof input === 'string' ? input : (input as URL).toString();
-    if (!url.startsWith(API)) return new Response('not found', { status: 404 });
-    const u = new URL(url);
-    if (u.pathname !== '/sql' || (init?.method ?? 'GET').toUpperCase() !== 'POST') {
+    const url = new URL(typeof input === 'string' ? input : (input as URL).toString());
+    if (url.origin !== SURREAL_API || url.pathname !== '/rpc' || (init?.method ?? 'GET').toUpperCase() !== 'POST') {
       return new Response('not found', { status: 404 });
     }
-    const h = (init?.headers ?? {}) as Record<string, string>;
-    if (h['Authorization'] !== `Bearer ${TOKEN}`) return new Response('Unauthorized', { status: 401 });
-    if (h['NS'] !== NS || h['DB'] !== DB) return new Response('Bad request: missing NS/DB', { status: 400 });
-
-    const vars: Record<string, unknown> = {};
-    for (const [k, v] of u.searchParams) {
-      try {
-        vars[k] = JSON.parse(v);
-      } catch {
-        vars[k] = v;
-      }
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries((init?.headers ?? {}) as Record<string, string>)) headers[k.toLowerCase()] = v;
+    if (headers['authorization'] !== `Bearer ${SURREAL_TOKEN}`) {
+      return json({ id: null, error: { code: -32000, kind: 'NotAllowed', message: 'Authentication failed' } }, 401);
     }
 
-    const surql = init?.body as string;
-    const stmts = surql.split(';').map(s => s.trim()).filter(s => s.length > 0);
-
-    let insideTxn = false;
-    const results: SurqlStatementResult[] = [];
-    for (const stmt of stmts) {
-      const isBegin = /^BEGIN TRANSACTION$/i.test(stmt);
-      const isCommit = /^COMMIT TRANSACTION$/i.test(stmt);
-      const ctx = { vars, insideTransaction: insideTxn };
-      results.push(evalStatement(stmt, ctx));
-      if (isBegin) insideTxn = true;
-      if (isCommit) insideTxn = false;
+    let body: { id?: unknown, method?: string, params?: [string, Record<string, unknown>?] };
+    try {
+      body = JSON.parse(init?.body as string) as typeof body;
+    } catch {
+      return json({ id: null, error: { code: -32700, kind: 'Validation', message: 'Parse error' } }, 400);
+    }
+    if (body.method !== 'query' || typeof body.params?.[0] !== 'string') {
+      return json({ id: body.id, error: { code: -32602, kind: 'Validation', message: 'Invalid params' } });
+    }
+    if (headers['surreal-ns'] !== SURREAL_NS || headers['surreal-db'] !== SURREAL_DB) {
+      return json({
+        id: body.id,
+        error: { code: -32000, kind: 'Configuration', message: 'Specify a namespace and database to use' },
+      });
     }
 
-    return new Response(JSON.stringify(results), { status: 200, headers: { 'content-type': 'application/json' } });
+    const [surql, vars = {}] = body.params;
+    requests.push({ surql, vars, headers });
+    return json({ id: body.id, result: run(surql, vars) });
   };
 
-  return { store, fetch: fetchImpl };
+  return {
+    fetch: fetchImpl,
+    get store() {
+      return store;
+    },
+    requests,
+    stats,
+  };
 };
 
 const makeSerializerRegistry = () => ({
@@ -191,13 +235,13 @@ export const surrealdbContractCase: StorageContractCase = {
   name: 'SurrealDbStorageRepository',
   missingFolderBehavior: 'silent',
   async makeRepo() {
-    const mock = createMockSurrealDb();
+    const surreal = createInMemorySurrealDb();
     const ds = new SurrealDbDataSource({
-      url: API,
-      namespace: NS,
-      database: DB,
-      auth: { token: TOKEN },
-      fetch: mock.fetch,
+      url: SURREAL_API,
+      namespace: SURREAL_NS,
+      database: SURREAL_DB,
+      auth: { token: SURREAL_TOKEN },
+      fetch: surreal.fetch,
     });
     return new SurrealDbStorageRepository({
       dataSource: ds,

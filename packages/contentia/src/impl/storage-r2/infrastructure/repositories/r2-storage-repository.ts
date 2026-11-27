@@ -9,6 +9,7 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   InvalidData,
+  NotFoundError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -129,14 +130,14 @@ export class R2StorageRepository extends StorageRepository {
   }
 
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
-    return ContentiaTask.make<Atom>(() =>
+    return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
         const isFile = yield* Effect.promise(() => this.r2DataSource.isFile(key));
-        if (isFile) return yield* ContentiaTask.runValue(this.getObject(key));
+        if (isFile) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
         const isDir = yield* liftResult(this.r2DataSource.isDirectory(key));
-        if (isDir) return yield* ContentiaTask.runValue(this.getFolder(key));
+        if (isDir) return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
         return yield* Effect.fail(
-          new BadRequestError(`Path not found: ${key}`, {
+          new NotFoundError(`Path not found: ${key}`, {
             translation: { message: 'storage.r2.fileNotFound' },
           }),
         );

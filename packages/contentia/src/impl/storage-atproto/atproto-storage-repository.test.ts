@@ -1,232 +1,19 @@
-import { createHash } from 'node:crypto';
-
-import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
-import { atprotoContractCase } from './testing/index.js';
+import { atprotoContractCase, createMockPds, PDS_URL, REPO, TOKEN } from './testing/index.js';
 
 import { type ApplyWritesAction, AtprotoDataSource, pathToRkey, rkeyToPath } from './atproto-datasource.js';
 import { AtprotoStorageRepository } from './atproto-storage-repository.js';
-
-// ---------------------------------------------------------------------------
-// In-memory AT Protocol PDS mock.
-//
-// Six XRPC endpoints carry the test surface:
-//
-//   GET  /xrpc/com.atproto.repo.getRecord     ?repo=&collection=&rkey=
-//   GET  /xrpc/com.atproto.repo.listRecords   ?repo=&collection=&rkeyStart=&rkeyEnd=&limit=
-//   POST /xrpc/com.atproto.repo.createRecord  { repo, collection, rkey, record }
-//   POST /xrpc/com.atproto.repo.putRecord     { repo, collection, rkey, record, swapRecord? }
-//   POST /xrpc/com.atproto.repo.deleteRecord  { repo, collection, rkey }
-//   POST /xrpc/com.atproto.repo.applyWrites   { repo, writes: [...] }
-//
-// The mock synthesises a CID for every record using SHA-256 over the
-// canonical JSON encoding (the real PDS uses CBOR + multihash + multicodec;
-// for test purposes JSON is faithful enough — what we care about is that
-// the CID changes on every write).
-// ---------------------------------------------------------------------------
-
-const PDS = 'https://pds.test';
-const REPO = 'did:plc:test123';
-const TOKEN = 'atproto_test_jwt';
-
-interface StoredRecord {
-  uri: string;
-  cid: string;
-  collection: string;
-  rkey: string;
-  value: Record<string, unknown>;
-}
-
-let store: Map<string, StoredRecord>; // keyed by `${collection}:${rkey}`
-let applyWritesCount: number;
-let getRecordCount = 0;
-
-const makeKey = (collection: string, rkey: string): string => `${collection}:${rkey}`;
-
-// Faithful enough CID synthesis: SHA-256 over canonicalised JSON.
-const synthCid = (value: Record<string, unknown>): string => {
-  // Canonicalise by sorting keys.
-  const sorted = JSON.stringify(value, Object.keys(value).sort());
-  const hash = createHash('sha256').update(sorted).digest('hex');
-  // Mimic the multibase prefix the real PDS uses.
-  return `bafyrei${hash.slice(0, 52)}`;
-};
-
-const uriFor = (collection: string, rkey: string): string => `at://${REPO}/${collection}/${rkey}`;
-
-// ---- XRPC dispatchers ----------------------------------------------------
-
-interface MockResponse {
-  status: number;
-  body?: unknown;
-}
-
-const handleXrpc = (
-  method: string,
-  pathname: string,
-  query: URLSearchParams,
-  body: Record<string, unknown> | null,
-): MockResponse => {
-  // ---- GET getRecord -----------------------------------------------------
-  if (method === 'GET' && pathname === '/xrpc/com.atproto.repo.getRecord') {
-    getRecordCount += 1;
-    const collection = query.get('collection')!;
-    const rkey = query.get('rkey')!;
-    const stored = store.get(makeKey(collection, rkey));
-    if (!stored) return { status: 404, body: { error: 'RecordNotFound', message: `${collection}/${rkey}` } };
-    return { status: 200, body: { uri: stored.uri, cid: stored.cid, value: stored.value } };
-  }
-
-  // ---- GET listRecords --------------------------------------------------
-  if (method === 'GET' && pathname === '/xrpc/com.atproto.repo.listRecords') {
-    const collection = query.get('collection')!;
-    const rkeyStart = query.get('rkeyStart') ?? undefined;
-    const rkeyEnd = query.get('rkeyEnd') ?? undefined;
-    const limit = Number(query.get('limit') ?? '50');
-    const all = [...store.values()]
-      .filter(r => r.collection === collection)
-      .filter(r => rkeyStart === undefined || r.rkey >= rkeyStart)
-      .filter(r => rkeyEnd === undefined || r.rkey < rkeyEnd)
-      .sort((a, b) => a.rkey.localeCompare(b.rkey))
-      .slice(0, limit);
-    return {
-      status: 200,
-      body: {
-        records: all.map(r => ({ uri: r.uri, cid: r.cid, value: r.value })),
-      },
-    };
-  }
-
-  // ---- POST createRecord -------------------------------------------------
-  if (method === 'POST' && pathname === '/xrpc/com.atproto.repo.createRecord') {
-    const { collection, rkey, record } = body as {
-      collection: string,
-      rkey: string,
-      record: Record<string, unknown>,
-    };
-    const key = makeKey(collection, rkey);
-    if (store.has(key)) {
-      return { status: 400, body: { error: 'RecordAlreadyExists', message: `${collection}/${rkey}` } };
-    }
-    const cid = synthCid(record);
-    store.set(key, { uri: uriFor(collection, rkey), cid, collection, rkey, value: record });
-    return { status: 200, body: { uri: uriFor(collection, rkey), cid } };
-  }
-
-  // ---- POST putRecord ----------------------------------------------------
-  if (method === 'POST' && pathname === '/xrpc/com.atproto.repo.putRecord') {
-    const { collection, rkey, record, swapRecord } = body as {
-      collection: string,
-      rkey: string,
-      record: Record<string, unknown>,
-      swapRecord?: string,
-    };
-    const key = makeKey(collection, rkey);
-    const existing = store.get(key);
-    if (swapRecord !== undefined && existing && existing.cid !== swapRecord) {
-      return { status: 400, body: { error: 'InvalidSwap', message: 'Record swapRecord CID mismatch' } };
-    }
-    const cid = synthCid(record);
-    store.set(key, { uri: uriFor(collection, rkey), cid, collection, rkey, value: record });
-    return { status: 200, body: { uri: uriFor(collection, rkey), cid } };
-  }
-
-  // ---- POST deleteRecord ------------------------------------------------
-  if (method === 'POST' && pathname === '/xrpc/com.atproto.repo.deleteRecord') {
-    const { collection, rkey } = body as { collection: string, rkey: string };
-    store.delete(makeKey(collection, rkey));
-    return { status: 200, body: {} };
-  }
-
-  // ---- POST applyWrites -------------------------------------------------
-  if (method === 'POST' && pathname === '/xrpc/com.atproto.repo.applyWrites') {
-    applyWritesCount += 1;
-    const { writes } = body as { writes: ApplyWritesAction[] };
-    const results: Array<Record<string, unknown>> = [];
-    // Atomic — collect intended mutations first, then apply.
-    const mutations: Array<() => void> = [];
-    for (const w of writes) {
-      if (w.$type === 'com.atproto.repo.applyWrites#create') {
-        if (store.has(makeKey(w.collection, w.rkey))) {
-          return { status: 400, body: { error: 'RecordAlreadyExists', message: `${w.collection}/${w.rkey}` } };
-        }
-        const cid = synthCid(w.value);
-        mutations.push(() => {
-          store.set(makeKey(w.collection, w.rkey), {
-            uri: uriFor(w.collection, w.rkey),
-            cid,
-            collection: w.collection,
-            rkey: w.rkey,
-            value: w.value,
-          });
-        });
-        results.push({
-          $type: 'com.atproto.repo.applyWrites#createResult',
-          uri: uriFor(w.collection, w.rkey),
-          cid,
-          validationStatus: 'valid',
-        });
-      } else if (w.$type === 'com.atproto.repo.applyWrites#update') {
-        const cid = synthCid(w.value);
-        mutations.push(() => {
-          store.set(makeKey(w.collection, w.rkey), {
-            uri: uriFor(w.collection, w.rkey),
-            cid,
-            collection: w.collection,
-            rkey: w.rkey,
-            value: w.value,
-          });
-        });
-        results.push({
-          $type: 'com.atproto.repo.applyWrites#updateResult',
-          uri: uriFor(w.collection, w.rkey),
-          cid,
-          validationStatus: 'valid',
-        });
-      } else if (w.$type === 'com.atproto.repo.applyWrites#delete') {
-        mutations.push(() => {
-          store.delete(makeKey(w.collection, w.rkey));
-        });
-        results.push({
-          $type: 'com.atproto.repo.applyWrites#deleteResult',
-        });
-      }
-    }
-    // Apply atomically — all-or-nothing.
-    for (const m of mutations) m();
-    return { status: 200, body: { results } };
-  }
-
-  return { status: 404, body: { error: 'XRPCNotFound', message: `mock: no route for ${method} ${pathname}` } };
-};
-
-// ---- Mock fetch ----------------------------------------------------------
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const urlStr = typeof input === 'string' ? input : (input as URL).toString();
-  if (!urlStr.startsWith(PDS)) return new Response('not found', { status: 404 });
-
-  const url = new URL(urlStr);
-  const method = (init?.method ?? 'GET').toUpperCase();
-  const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
-  if (auth !== `Bearer ${TOKEN}`) return new Response('Unauthorized', { status: 401 });
-
-  let body: Record<string, unknown> | null = null;
-  if (init?.body) {
-    body = JSON.parse(init.body as string) as Record<string, unknown>;
-  }
-  const result = handleXrpc(method, url.pathname, url.searchParams, body);
-  return new Response(
-    result.body !== undefined ? JSON.stringify(result.body) : null,
-    { status: result.status, headers: { 'content-type': 'application/json' } },
-  );
-};
-
-// ---------------------------------------------------------------------------
-// Serializer registry.
-// ---------------------------------------------------------------------------
 
 const serializerRegistry = {
   md: {
@@ -241,30 +28,41 @@ const serializerRegistry = {
   },
 };
 
-const PAGE = { offset: 0, limit: 100 };
+const PAGE = { offset: 0, limit: 1000 };
 
-const makeRepo = (fetchImpl: typeof fetch = mockFetch): AtprotoStorageRepository => {
-  const ds = new AtprotoDataSource({
-    auth: { accessJwt: TOKEN },
-    repo: REPO,
-    pdsUrl: PDS,
-    fetch: fetchImpl,
-  });
-  return new AtprotoStorageRepository({
-    dataSource: ds,
+let mock: ReturnType<typeof createMockPds>;
+
+const makeRepo = (fetchImpl: typeof fetch = mock.fetch): AtprotoStorageRepository =>
+  new AtprotoStorageRepository({
+    dataSource: new AtprotoDataSource({ auth: { accessJwt: TOKEN }, repo: REPO, pdsUrl: PDS_URL, fetch: fetchImpl }),
     serializerRegistry: serializerRegistry as never,
     defaultFileExtension: 'md',
   });
+
+/** A fetch that runs `before` ahead of the first request matching `xrpc`. */
+const interceptOnce = (xrpc: string, before: () => void): typeof fetch => {
+  let fired = false;
+  return async (input, init) => {
+    const url = typeof input === 'string' ? input : (input as URL).toString();
+    if (!fired && url.includes(`/xrpc/com.atproto.repo.${xrpc}`)) {
+      fired = true;
+      before();
+    }
+    return mock.fetch(input, init);
+  };
+};
+
+const failureOf = async (task: PromiseLike<unknown>): Promise<unknown> => {
+  try {
+    await task;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected the task to fail, and it succeeded');
 };
 
 beforeEach(() => {
-  store = new Map();
-  applyWritesCount = 0;
-  getRecordCount = 0;
-});
-
-afterEach(() => {
-  store.clear();
+  mock = createMockPds();
 });
 
 describe('pathToRkey / rkeyToPath', () => {
@@ -285,11 +83,10 @@ describe('AtprotoStorageRepository', () => {
     );
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
-    // CID surfaces as revisionId — and it's a content hash (starts with bafyrei).
+    // CID surfaces as revisionId.
     expect(created.metadata?.revisionId).toMatch(/^bafyrei/);
 
-    // Verify the on-wire record value shape.
-    const stored = store.get('dev.contentia.file:notes:hello.md');
+    const stored = mock.records.get('dev.contentia.file/notes:hello.md');
     expect(stored?.value).toMatchObject({
       $type: 'dev.contentia.file',
       path: 'notes/hello',
@@ -298,6 +95,7 @@ describe('AtprotoStorageRepository', () => {
       extension: 'md',
       content: 'hi',
     });
+    expect(stored?.uri).toBe(`at://${REPO}/dev.contentia.file/notes:hello.md`);
 
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
     expect(fetched.content).toEqual({ body: 'hi' });
@@ -308,141 +106,158 @@ describe('AtprotoStorageRepository', () => {
     const v1 = await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    const v2 = await ContentiaTask.runPromise(
-      repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
-    );
+    const v2 = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
     expect(v1.metadata?.revisionId).not.toBe(v2.metadata?.revisionId);
-    // Both still match the CID shape.
-    expect(v1.metadata?.revisionId).toMatch(/^bafyrei/);
-    expect(v2.metadata?.revisionId).toMatch(/^bafyrei/);
   });
 
-  it('createObject rejects duplicates via 400 RecordAlreadyExists', async () => {
+  it('createObject rejects a key that already exists', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    const error = await failureOf(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } })),
     );
-    await expect(
-      ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
-      ),
-    ).rejects.toThrow(/already exists/i);
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
   });
 
-  it('updateObject passes the prior CID as swapRecord (CAS)', async () => {
-    // Sniff the putRecord body to verify swapRecord is set.
-    let lastPutBody: { swapRecord?: string } | null = null;
-    const sniff: typeof fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : (input as URL).toString();
-      if (url.endsWith('/xrpc/com.atproto.repo.putRecord') && (init?.method ?? 'GET') === 'POST') {
-        lastPutBody = JSON.parse(init!.body as string);
-      }
-      return mockFetch(input, init);
-    };
-    const repo = makeRepo(sniff);
+  it('createObject that loses the race for the rkey fails with EntryAlreadyExistsError', async () => {
+    // Another writer takes the rkey between our probe and our write.
+    const repo = makeRepo(interceptOnce('putRecord', () => {
+      mock.records.set('dev.contentia.file/notes:x.md', {
+        uri: `at://${REPO}/dev.contentia.file/notes:x.md`,
+        cid: 'bafyreitheirs',
+        collection: 'dev.contentia.file',
+        rkey: 'notes:x.md',
+        value: { $type: 'dev.contentia.file', path: 'notes/x', parent: 'notes', name: 'x', content: 'theirs' },
+      });
+    }));
+    const error = await failureOf(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'ours' } })),
+    );
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+    expect(mock.records.get('dev.contentia.file/notes:x.md')?.value['content']).toBe('theirs');
+  });
+
+  it('updateObject sends the CID it read as swapRecord', async () => {
+    const repo = makeRepo();
     const created = await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    const put = mock.requests.filter(r => r.xrpc === 'com.atproto.repo.putRecord').at(-1);
+    expect(put?.body?.['swapRecord']).toBe(created.metadata?.revisionId);
+  });
+
+  it('updateObject that loses the swapRecord race fails with VersionMismatchError', async () => {
     await ContentiaTask.runPromise(
-      repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
+      makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    expect(lastPutBody!.swapRecord).toBe(created.metadata?.revisionId);
+    // A concurrent writer changes the record after our read, before our put.
+    const repo = makeRepo(interceptOnce('putRecord', () => {
+      const record = mock.records.get('dev.contentia.file/notes:x.md')!;
+      mock.records.set('dev.contentia.file/notes:x.md', { ...record, cid: 'bafyreiconcurrentwrite' });
+    }));
+    const error = await failureOf(
+      ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } })),
+    );
+    expect(error).toBeInstanceOf(VersionMismatchError);
+  });
+
+  it('updateObject with a stale metadata.revisionId fails with VersionMismatchError', async () => {
+    const repo = makeRepo();
+    const v1 = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    const error = await failureOf(
+      ContentiaTask.runPromise(
+        repo.updateObject({
+          key: 'notes/x',
+          content: { body: 'c' },
+          metadata: { revisionId: v1.metadata?.revisionId },
+        }),
+      ),
+    );
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(mock.records.get('dev.contentia.file/notes:x.md')?.value['content']).toBe('b');
+  });
+
+  it('a failing getRecord probe propagates instead of reading as "not found"', async () => {
+    const failing: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : (input as URL).toString();
+      if (url.includes('/xrpc/com.atproto.repo.getRecord')) return new Response('bad gateway', { status: 502 });
+      return mock.fetch(input, init);
+    };
+    const repo = makeRepo(failing);
+    expect(await failureOf(ContentiaTask.runPromise(repo.getObject('notes/x')))).toBeInstanceOf(
+      ServiceUnavailableError,
+    );
+    expect(await failureOf(ContentiaTask.runPromise(repo.getAtom('notes/x')))).toBeInstanceOf(
+      ServiceUnavailableError,
+    );
+    const createError = await failureOf(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } })),
+    );
+    expect(createError).toBeInstanceOf(ServiceUnavailableError);
+    // createObject never wrote anything.
+    expect(mock.count('putRecord') + mock.count('createRecord')).toBe(0);
   });
 
   it('removeAtoms ships as ONE applyWrites call with N #delete actions', async () => {
     const repo = makeRepo();
     for (const k of ['a', 'b', 'c']) {
-      await ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
-      );
+      await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }));
     }
-    applyWritesCount = 0;
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
-    );
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']));
     expect(removed.done).toEqual({ removed: 3, skipped: 0 });
     expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
-    // *The* distinctive behavior — exactly one applyWrites call.
-    expect(applyWritesCount).toBe(1);
-    // And every record gone.
-    expect([...store.values()].filter(r => r.collection === 'dev.contentia.file')).toHaveLength(0);
-  });
-
-  it('removeAtoms emits #delete actions with the correct $type discriminator', async () => {
-    // Capture the applyWrites body.
-    let lastWritesBody: { writes?: ApplyWritesAction[] } | null = null;
-    const sniff: typeof fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : (input as URL).toString();
-      if (url.endsWith('/xrpc/com.atproto.repo.applyWrites') && (init?.method ?? 'GET') === 'POST') {
-        lastWritesBody = JSON.parse(init!.body as string);
-      }
-      return mockFetch(input, init);
-    };
-    const repo = makeRepo(sniff);
-    for (const k of ['a', 'b']) {
-      await ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
-      );
-    }
-    await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/b']));
-    expect(lastWritesBody!.writes).toHaveLength(2);
-    expect(lastWritesBody!.writes!.every(w => w.$type === 'com.atproto.repo.applyWrites#delete')).toBe(true);
-    // Each carries (collection, rkey) but no `value` field — delete doesn't need one.
-    for (const w of lastWritesBody!.writes!) {
-      expect(w.collection).toBe('dev.contentia.file');
-      expect((w as { value?: unknown }).value).toBeUndefined();
-    }
+    expect(mock.count('applyWrites')).toBe(1);
+    const writes = mock.requests.find(r => r.xrpc === 'com.atproto.repo.applyWrites')!
+      .body!['writes'] as ApplyWritesAction[];
+    expect(writes.every(w => w.$type === 'com.atproto.repo.applyWrites#delete' && !('value' in w))).toBe(true);
+    expect([...mock.records.values()].filter(r => r.collection === 'dev.contentia.file')).toHaveLength(0);
   });
 
   it('removeAtoms reports missing keys as skipped', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
-    );
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/nope']),
-    );
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/nope']));
     expect(removed.done).toEqual({ removed: 1, skipped: 1 });
     expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
   });
 
-  it('removeAtoms deletes an empty folder key via folderCollection', async () => {
+  it('removeAtoms deletes an empty folder record', async () => {
     const repo = makeRepo();
-    // Create an explicit empty folder (no children).
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty-folder' }));
-    // Verify the folder record exists in the store.
-    expect(store.has('dev.contentia.folder:empty-folder')).toBe(true);
+    expect(mock.records.has('dev.contentia.folder/empty-folder')).toBe(true);
 
     const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty-folder']));
     expect(result.done).toEqual({ removed: 1, skipped: 0 });
     expect(result.data).toEqual(['empty-folder']);
     expect(result.recoverableErrors).toHaveLength(0);
-    // Folder record should be gone.
-    expect(store.has('dev.contentia.folder:empty-folder')).toBe(false);
+    expect(mock.records.has('dev.contentia.folder/empty-folder')).toBe(false);
   });
 
-  it('removeAtoms emits ForbiddenError for a non-empty folder key', async () => {
+  it('removeAtoms refuses a folder that holds a file', async () => {
     const repo = makeRepo();
-    // Create folder + a child file inside it.
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'non-empty' }));
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'non-empty/child', content: { body: 'data' } }),
     );
-
     const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['non-empty']));
     expect(result.done).toEqual({ removed: 0, skipped: 1 });
-    expect(result.data).toHaveLength(0);
     expect(result.recoverableErrors).toHaveLength(1);
     expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
-    // The folder record should still exist.
-    expect(store.has('dev.contentia.folder:non-empty')).toBe(true);
+    expect(mock.records.has('dev.contentia.folder/non-empty')).toBe(true);
   });
 
-  it('removeAtoms emits NotFoundError for a key that is neither file nor folder', async () => {
+  it('removeAtoms refuses a folder that holds only a sub-folder', async () => {
     const repo = makeRepo();
-    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['does-not-exist']));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'parent' }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'parent/child' }));
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['parent']));
     expect(result.done).toEqual({ removed: 0, skipped: 1 });
-    expect(result.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(mock.records.has('dev.contentia.folder/parent')).toBe(true);
   });
 
   it('removeAtoms handles mixed file/empty-folder/non-empty-folder/missing in one call', async () => {
@@ -459,102 +274,101 @@ describe('AtprotoStorageRepository', () => {
     const result = await ContentiaStream.runPromiseCollect(
       repo.removeAtoms(['file-to-delete', 'empty-dir', 'busy-dir', 'ghost']),
     );
-    // file-to-delete + empty-dir removed; busy-dir (ForbiddenError) + ghost (NotFoundError) skipped.
     expect(result.done).toEqual({ removed: 2, skipped: 2 });
     expect([...result.data].sort()).toEqual(['empty-dir', 'file-to-delete']);
-    expect(result.recoverableErrors).toHaveLength(2);
     expect(result.recoverableErrors.some(e => e instanceof ForbiddenError)).toBe(true);
     expect(result.recoverableErrors.some(e => e instanceof NotFoundError)).toBe(true);
   });
 
-  it('listAtomSummaries uses rkey range scan and reconstructs hierarchy', async () => {
+  it('listAtomSummaries reconstructs the hierarchy from record paths', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/b', content: { body: 'b' } }));
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/sub/c', content: { body: 'c' } }));
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes/empty' }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes/only/deep' }));
 
     const collected = await ContentiaStream.runPromiseCollect(
       repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
     );
-    const types = collected.data.reduce((acc, s) => {
-      acc[s.key] = s.type;
-      return acc;
-    }, {} as Record<string, string>);
-    expect(types).toEqual({
+    expect(Object.fromEntries(collected.data.map(s => [s.key, s.type]))).toEqual({
       'notes/a': 'object-summary',
       'notes/b': 'object-summary',
       'notes/sub': 'folder-summary',
       'notes/empty': 'folder-summary',
+      'notes/only': 'folder-summary',
     });
   });
 
-  it('listAtomSummaries dispatches an rkey range scan [<rkey>:, <rkey>;)', async () => {
-    // Capture every listRecords URL.
-    const rangeQueries: Array<{ rkeyStart?: string, rkeyEnd?: string }> = [];
-    const sniff: typeof fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : (input as URL).toString();
-      if (url.includes('/xrpc/com.atproto.repo.listRecords')) {
-        const u = new URL(url);
-        rangeQueries.push({
-          rkeyStart: u.searchParams.get('rkeyStart') ?? undefined,
-          rkeyEnd: u.searchParams.get('rkeyEnd') ?? undefined,
-        });
-      }
-      return mockFetch(input, init);
-    };
-    const repo = makeRepo(sniff);
-    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
-    rangeQueries.length = 0;
+  it('listings follow the listRecords cursor past the 100-record page', async () => {
+    for (let i = 0; i < 130; i += 1) {
+      const key = `bulk/${String(i).padStart(3, '0')}`;
+      mock.records.set(`dev.contentia.file/${pathToRkey(key)}.md`, {
+        uri: `at://${REPO}/dev.contentia.file/${pathToRkey(key)}.md`,
+        cid: `bafyreibulk${i}`,
+        collection: 'dev.contentia.file',
+        rkey: `${pathToRkey(key)}.md`,
+        value: {
+          $type: 'dev.contentia.file',
+          path: key,
+          parent: 'bulk',
+          name: key.slice('bulk/'.length),
+          extension: 'md',
+          content: `body ${i}`,
+          createdAt: new Date(0).toISOString(),
+          updatedAt: new Date(0).toISOString(),
+        },
+      });
+    }
+    const repo = makeRepo();
 
-    await ContentiaStream.runPromiseCollect(
-      repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
+    const summaries = await ContentiaStream.runPromiseCollect(
+      repo.listAtomSummaries('bulk', { depth: 1, pagination: PAGE }),
     );
-    // The repository dispatches range scans on both collections.
-    const fileScan = rangeQueries.find(q => q.rkeyStart === 'notes:');
-    expect(fileScan).toBeDefined();
-    expect(fileScan!.rkeyEnd).toBe('notes;');
+    expect(summaries.data).toHaveLength(130);
+    expect(summaries.done.total).toBe(130);
+
+    const atoms = await ContentiaStream.runPromiseCollect(repo.listAtoms('bulk', { depth: 1, pagination: PAGE }));
+    expect(atoms.data).toHaveLength(130);
+    expect(atoms.data.find(a => a.key === 'bulk/129')).toMatchObject({ content: { body: 'body 129' } });
+  });
+
+  it('listings send no rkeyStart/rkeyEnd (not in the listRecords lexicon)', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    await ContentiaStream.runPromiseCollect(repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }));
+    await ContentiaTask.runPromise(repo.getFolder('notes'));
+    const lists = mock.requests.filter(r => r.xrpc === 'com.atproto.repo.listRecords');
+    expect(lists.length).toBeGreaterThan(0);
+    for (const r of lists) {
+      expect(r.query.has('rkeyStart')).toBe(false);
+      expect(r.query.has('rkeyEnd')).toBe(false);
+    }
   });
 
   it('createFolder creates a record in the folder collection', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    const stored = store.get('dev.contentia.folder:empty');
-    expect(stored?.value).toMatchObject({
+    expect(mock.records.get('dev.contentia.folder/empty')?.value).toMatchObject({
       $type: 'dev.contentia.folder',
       path: 'empty',
       name: 'empty',
     });
-
     const folder = await ContentiaTask.runPromise(repo.getFolder('empty'));
     expect(folder.type).toBe('folder');
   });
 
   it('getFolder recognises a folder via descendants (implicit)', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'x' } }),
-    );
-    const folder = await ContentiaTask.runPromise(repo.getFolder('notes'));
-    expect(folder.type).toBe('folder');
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/deep/x', content: { body: 'x' } }));
+    expect((await ContentiaTask.runPromise(repo.getFolder('notes'))).type).toBe('folder');
+    expect((await ContentiaTask.runPromise(repo.getAtom('notes/deep'))).type).toBe('folder');
   });
 
-  it('getFolder fails for a missing path', async () => {
-    const repo = makeRepo();
-    await expect(ContentiaTask.runPromise(repo.getFolder('nowhere'))).rejects.toThrow(/not found|empty/i);
-  });
-
-  it('record URIs use the at:// scheme with DID/collection/rkey segments', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/hello', content: { body: 'hi' } }),
-    );
-    const stored = store.get('dev.contentia.file:notes:hello.md');
-    expect(stored?.uri).toBe(`at://${REPO}/dev.contentia.file/notes:hello.md`);
+  it('getFolder fails with NotFoundError for a missing path', async () => {
+    const error = await failureOf(ContentiaTask.runPromise(makeRepo().getFolder('nowhere')));
+    expect(error).toBeInstanceOf(NotFoundError);
   });
 });
-
-// Reference unused symbols to keep lints quiet.
-void getRecordCount;
 
 runStorageRepositoryContract(atprotoContractCase);

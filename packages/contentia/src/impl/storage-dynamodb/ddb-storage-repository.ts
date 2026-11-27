@@ -8,6 +8,7 @@ import {
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  ForbiddenError,
   InvalidData,
   NotFoundError,
 } from 'contentia/core';
@@ -203,20 +204,20 @@ export class DdbStorageRepository extends StorageRepository {
   }
 
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
-    return ContentiaTask.make<Atom>(() =>
+    return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
         const { parent, name } = splitKey(key);
         const direct = yield* liftResult(this.dataSource.getItem(parent, name));
         if (direct?.type === 'folder') {
-          return yield* ContentiaTask.runValue(this.getFolder(key)) as Effect.Effect<Atom, ContentiaError>;
+          return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
         }
-        return yield* ContentiaTask.runValue(this.getObject(key)) as Effect.Effect<Atom, ContentiaError>;
+        return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
       })
     );
   }
 
   createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
@@ -233,13 +234,13 @@ export class DdbStorageRepository extends StorageRepository {
         const extension = this.resolveExtension(create.key, create.metadata);
         const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
         yield* liftResult(this.dataSource.putFile(parent, `${name}.${extension}`, serialized, extension));
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const { parent, name } = splitKey(update.key);
         const existing = yield* liftResult(this.dataSource.findFile(parent, name));
@@ -250,13 +251,13 @@ export class DdbStorageRepository extends StorageRepository {
           const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
           yield* liftResult(this.dataSource.putFile(parent, existing.item.name, serialized, existing.extension));
         }
-        return yield* ContentiaTask.runValue(this.getObject(update.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
   }
 
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const { parent, name } = splitKey(create.key);
         const existing = yield* liftResult(this.dataSource.findFile(parent, name));
@@ -265,16 +266,16 @@ export class DdbStorageRepository extends StorageRepository {
           ? yield* Effect.promise(() => this.serialize(extension, create.content!))
           : '';
         yield* liftResult(this.dataSource.putFile(parent, `${name}.${extension}`, serialized, extension));
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
   createFolder(folderCreate: FolderCreate): ContentiaTask.ContentiaTask<Folder> {
-    return ContentiaTask.make<Folder>(() =>
+    return ContentiaTask.make<Folder>(emit =>
       Effect.gen({ self: this }, function*() {
         yield* liftResult(this.dataSource.ensureFolderChain(folderCreate.key));
-        return yield* ContentiaTask.runValue(this.getFolder(folderCreate.key));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(folderCreate.key), emit);
       })
     );
   }
@@ -302,7 +303,7 @@ export class DdbStorageRepository extends StorageRepository {
               continue;
             }
             if (children.success.length > 0) {
-              yield* emit.recoverableError(new NotFoundError(`Refusing to delete non-empty folder "${key}"`));
+              yield* emit.recoverableError(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
               skipped += 1;
               continue;
             }
@@ -366,11 +367,11 @@ export class DdbStorageRepository extends StorageRepository {
         if (missingFolder) yield* emit.recoverableError(missingFolder);
         for (const summary of summaries) {
           if (summary.type === 'object-summary') {
-            const result = yield* Effect.result(ContentiaTask.runValue(this.getObject(summary.key)));
+            const result = yield* Effect.result(ContentiaTask.runValueForwarding(this.getObject(summary.key), emit));
             if (Result.isFailure(result)) yield* emit.recoverableError(result.failure);
             else yield* emit.data(result.success);
           } else {
-            const result = yield* Effect.result(ContentiaTask.runValue(this.getFolder(summary.key)));
+            const result = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(summary.key), emit));
             if (Result.isFailure(result)) yield* emit.recoverableError(result.failure);
             else yield* emit.data(result.success);
           }

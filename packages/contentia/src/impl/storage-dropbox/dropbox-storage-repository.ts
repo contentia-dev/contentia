@@ -175,19 +175,6 @@ export class DropboxStorageRepository extends StorageRepository {
     return Result.succeed(null);
   }
 
-  private contentTypeFor(extension: string): string {
-    const map: Record<string, string> = {
-      json: 'application/json',
-      md: 'text/markdown',
-      yaml: 'text/yaml',
-      yml: 'text/yaml',
-      txt: 'text/plain',
-      html: 'text/html',
-      xml: 'application/xml',
-    };
-    return map[extension] ?? 'application/octet-stream';
-  }
-
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {

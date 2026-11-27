@@ -1,23 +1,28 @@
 import type { StorageContractCase } from 'contentia/storage/testing';
 
-import { ClickHouseDataSource, parseNdjson, serializeNdjson } from '../clickhouse-datasource.js';
+import { ClickHouseDataSource, parseNdjson } from '../clickhouse-datasource.js';
 import { ClickHouseStorageRepository } from '../clickhouse-storage-repository.js';
 
 // ---------------------------------------------------------------------------
-// In-memory ClickHouse mock.
+// In-memory ClickHouse HTTP interface.
 //
-// Honors the ClickHouse wire shape:
-//   POST /?database=...&query=SELECT...FORMAT JSONEachRow   (empty body)
-//   POST /?database=...&query=INSERT INTO t FORMAT JSONEachRow (NDJSON body)
-//   POST /?database=...&query=DELETE FROM t WHERE ...        (empty body)
+//   POST /?database=…&query=SELECT … FORMAT JSONEachRow       (empty body)
+//   POST /?database=…&query=INSERT INTO t FORMAT JSONEachRow  (NDJSON body)
+//   POST /?database=…&query=DELETE FROM t WHERE …             (empty body)
 //
-// Uses `param_<name>` URL parameters for ClickHouse parameterised queries.
+// `{name:Type}` placeholders take their value from `param_<name>`, parsed
+// from ClickHouse's escaped text format: a raw tab or newline is an error,
+// `\N` is NULL. Tables behave as `ReplacingMergeTree(version)` ordered by
+// `(type, parent, name)`: `FINAL` keeps the highest version per key, the
+// last insert winning a tie. Errors use ClickHouse's HTTP statuses: 400 for
+// a syntax error, 404 for an unknown table, database or setting.
 // ---------------------------------------------------------------------------
 
-const API_URL = 'http://ch-mock.test:8123';
-const DATABASE = 'contentia_test';
+export const CLICKHOUSE_FAKE_URL = 'http://ch-mock.test:8123';
+const DEFAULT_DATABASE = 'contentia_test';
+const DEFAULT_TABLE = 'contentia_storage';
 
-interface Row {
+export interface ClickHouseFakeRow {
   path: string;
   parent: string;
   name: string;
@@ -29,177 +34,299 @@ interface Row {
   updatedAt: string;
 }
 
-const substituteParams = (sql: string, params: Record<string, string>): string =>
-  sql.replace(/\{(\w+):(\w+(?:\([^)]+\))?)\}/g, (_, name) => {
-    const v = params[name as string];
-    if (v === undefined) return `{${name}:UNBOUND}`;
-    return `'${v.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
-  });
+export interface ClickHouseFakeRequest {
+  readonly url: string;
+  /** The SQL from the `query` URL parameter, placeholders intact. */
+  readonly sql: string;
+  readonly params: Readonly<Record<string, string>>;
+  readonly body: string;
+}
 
-const norm = (s: string): string => s.replace(/\s+/g, ' ').trim().replace(/\s+FORMAT\s+JSONEachRow$/i, '');
+export interface ClickHouseFakeOptions {
+  readonly url?: string;
+  readonly database?: string;
+  readonly table?: string;
+  /** Expected `Authorization` header; any other value gets HTTP 401. Unchecked when omitted. */
+  readonly authorization?: string;
+  /** Server-side `max_result_rows` with `result_overflow_mode = 'break'`: every SELECT returns at most this many rows. */
+  readonly maxResultRows?: number;
+  /** `output_format_json_quote_64bit_integers`: `UInt64` values as JSON strings. Default `true`. */
+  readonly quote64BitIntegers?: boolean;
+}
 
-const createMockClickHouse = () => {
-  // path → array of Row versions (highest version wins with FINAL semantics)
-  const store = new Map<string, Row[]>();
+export interface ClickHouseFake {
+  readonly fetch: typeof fetch;
+  /** Every request, in order. */
+  readonly requests: ClickHouseFakeRequest[];
+  /** Physical rows, including versions a merge would collapse, optionally for one `path`. */
+  physicalRows(path?: string): ClickHouseFakeRow[];
+  /** Answer every request whose SQL matches with this status and body instead of running it. */
+  failWhen(match: (sql: string) => boolean, status: number, body?: string): void;
+}
 
-  // Insertion sequence counter — used as tiebreaker when two rows share the
-  // same version timestamp (can happen if Date.now() ticks at 1 ms precision).
-  let insertionSeq = 0;
-  const insertionIndex = new Map<Row, number>();
+type Value = string | number | null;
+type Cell = Record<string, unknown>;
 
-  const upsertRow = (row: Row): void => {
-    const versions = store.get(row.path) ?? [];
-    insertionIndex.set(row, insertionSeq++);
-    versions.push(row);
-    store.set(row.path, versions);
-  };
+class FakeError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
 
-  // ReplacingMergeTree FINAL semantics — highest version per path wins.
-  // Insertion sequence breaks ties so the last-inserted row always wins.
-  const finalRows = (): Row[] => {
-    const out: Row[] = [];
-    for (const versions of store.values()) {
-      if (versions.length === 0) continue;
-      const latest = [...versions].sort((a, b) => {
-        const vDiff = b.version - a.version;
-        if (vDiff !== 0) return vDiff;
-        return (insertionIndex.get(b) ?? 0) - (insertionIndex.get(a) ?? 0);
-      })[0]!;
-      out.push(latest);
-    }
-    return out;
-  };
+const syntaxError = (sql: string) => new FakeError(400, `Code: 62. DB::Exception: Syntax error: ${sql.slice(0, 120)}`);
 
-  const evalSelect = (sql: string): Row[] | { c: number } => {
-    const q = norm(sql);
-
-    let m = q.match(/^SELECT count\(\) AS c FROM \w+ FINAL$/);
-    if (m) return { c: finalRows().length };
-
-    m = q.match(/^SELECT count\(\) AS c FROM \w+ FINAL WHERE parent = '([^']*)'$/);
-    if (m) return { c: finalRows().filter(r => r.parent === m![1]).length };
-
-    m = q.match(
-      /^SELECT .+ FROM \w+ FINAL WHERE type = 'file' AND parent = '([^']*)' AND name = '([^']*)' LIMIT 1$/,
+/** Parse a `param_<name>` value from ClickHouse's escaped text format. */
+const parseEscaped = (name: string, raw: string): string | null => {
+  if (raw === '\\N') return null;
+  if (/[\t\n]/.test(raw)) {
+    throw new FakeError(
+      400,
+      `Code: 457. DB::Exception: Value ${raw} cannot be parsed as String for query parameter '${name}'`,
     );
-    if (m) {
-      const [, parent, name] = m;
-      return finalRows().filter(r => r.type === 'file' && r.parent === parent && r.name === name).slice(0, 1);
+  }
+  const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', 0: '\0', b: '\b', f: '\f' };
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw[i]!;
+    if (c === '\\' && i + 1 < raw.length) {
+      const next = raw[i + 1]!;
+      out += escapes[next] ?? next;
+      i += 1;
+    } else {
+      out += c;
     }
+  }
+  return out;
+};
 
-    m = q.match(/^SELECT \* FROM \w+ FINAL WHERE type = 'folder' AND path = '([^']*)' LIMIT 1$/);
-    if (m) {
-      return finalRows().filter(r => r.type === 'folder' && r.path === m![1]).slice(0, 1);
+/** Read a single-quoted SQL string literal at `start`; returns the value and the index after it. */
+const readLiteral = (src: string, start: number): { value: string, end: number } => {
+  if (src[start] !== "'") throw syntaxError(src);
+  let value = '';
+  let i = start + 1;
+  while (i < src.length && src[i] !== "'") {
+    if (src[i] === '\\') {
+      value += src[i + 1] ?? '';
+      i += 2;
+    } else {
+      value += src[i];
+      i += 1;
     }
+  }
+  if (i >= src.length) throw syntaxError(src);
+  return { value, end: i + 1 };
+};
 
-    m = q.match(/^SELECT .+ FROM \w+ FINAL WHERE parent = '([^']*)'$/);
-    if (m) return finalRows().filter(r => r.parent === m![1]);
+export const createClickHouseFake = (options: ClickHouseFakeOptions = {}): ClickHouseFake => {
+  const baseUrl = options.url ?? CLICKHOUSE_FAKE_URL;
+  const database = options.database ?? DEFAULT_DATABASE;
+  const table = options.table ?? DEFAULT_TABLE;
+  const quote64 = options.quote64BitIntegers ?? true;
+  const stored: ClickHouseFakeRow[] = [];
+  const requests: ClickHouseFakeRequest[] = [];
+  const failures: Array<{ match: (sql: string) => boolean, status: number, body: string }> = [];
 
-    throw new Error(`mock: unrecognised SELECT: ${q.slice(0, 200)}`);
+  const finalRows = (): ClickHouseFakeRow[] => {
+    const latest = new Map<string, ClickHouseFakeRow>();
+    for (const row of stored) {
+      const key = `${row.type}\0${row.parent}\0${row.name}`;
+      const current = latest.get(key);
+      // Later inserts come later in `stored`, so `>=` lets the last one win a tie.
+      if (!current || row.version >= current.version) latest.set(key, row);
+    }
+    return [...latest.values()];
   };
 
-  const evalDelete = (sql: string): void => {
-    const q = norm(sql);
-    const m = q.match(
-      /^DELETE FROM \w+ WHERE type = 'file' AND path IN \(([^)]+)\) SETTINGS mutations_sync = 1$/,
-    );
-    if (!m) throw new Error(`mock: unrecognised DELETE: ${q.slice(0, 200)}`);
-    const tupleSrc = m[1]!;
-    const paths: string[] = [];
-    let pos = 0;
-    while (pos < tupleSrc.length) {
-      while (pos < tupleSrc.length && /\s/.test(tupleSrc[pos]!)) pos += 1;
-      if (tupleSrc[pos] === "'") {
-        pos += 1;
-        let value = '';
-        while (pos < tupleSrc.length && tupleSrc[pos] !== "'") {
-          if (tupleSrc[pos] === '\\') {
-            value += tupleSrc[pos + 1];
-            pos += 2;
-          } else {
-            value += tupleSrc[pos];
-            pos += 1;
-          }
-        }
-        paths.push(value);
-        pos += 1;
+  const checkTable = (name: string) => {
+    if (name !== table) throw new FakeError(404, `Code: 60. DB::Exception: Unknown table ${database}.${name}`);
+  };
+
+  const resolve = (token: string, params: Record<string, string>): Value => {
+    const placeholder = token.match(/^\{(\w+):(\w+)\}$/);
+    if (placeholder) {
+      const [, name, type] = placeholder;
+      const raw = params[name!];
+      if (raw === undefined) {
+        throw new FakeError(400, `Code: 456. DB::Exception: Substitution \`${name}\` is not set`);
       }
-      while (pos < tupleSrc.length && tupleSrc[pos] !== "'") pos += 1;
+      const value = parseEscaped(name!, raw);
+      return type === 'String' || value === null ? value : Number(value);
     }
-    for (const p of paths) store.delete(p);
+    if (token.startsWith("'")) {
+      const { value, end } = readLiteral(token, 0);
+      if (end !== token.length) throw syntaxError(token);
+      return value;
+    }
+    if (/^\d+$/.test(token)) return Number(token);
+    throw syntaxError(token);
+  };
+
+  const matches = (row: ClickHouseFakeRow, where: string | undefined, params: Record<string, string>): boolean => {
+    if (!where) return true;
+    return where.split(' AND ').every(cond => {
+      const eq = cond.match(/^(\w+) = (.+)$/);
+      if (eq) return String((row as unknown as Cell)[eq[1]!]) === String(resolve(eq[2]!, params));
+      const inList = cond.match(/^(\w+) IN \((.+)\)$/);
+      if (inList) {
+        const values = inList[2]!.split(', ').map(t => String(resolve(t, params)));
+        return values.includes(String((row as unknown as Cell)[inList[1]!]));
+      }
+      throw syntaxError(cond);
+    });
+  };
+
+  const output = (row: Cell): Cell => {
+    if (!quote64 || !('version' in row)) return row;
+    return { ...row, version: String(row['version']) };
+  };
+
+  const select = (sql: string, params: Record<string, string>): Cell[] => {
+    const m = sql.match(
+      /^SELECT (.+?) FROM (\w+) FINAL(?: WHERE (.+?))?(?: ORDER BY (.+?))?(?: LIMIT (\d+)(?: OFFSET (\d+))?)?$/,
+    );
+    if (!m) throw syntaxError(sql);
+    const [, columns, tableName, where, orderBy, limit, offset] = m;
+    checkTable(tableName!);
+    let rows = finalRows().filter(row => matches(row, where, params));
+    if (columns === 'count() AS c') {
+      return [{ c: quote64 ? String(rows.length) : rows.length }];
+    }
+    if (orderBy) {
+      const keys = orderBy.split(', ');
+      rows = [...rows].sort((a, b) => {
+        for (const k of keys) {
+          const x = String((a as unknown as Cell)[k]);
+          const y = String((b as unknown as Cell)[k]);
+          if (x !== y) return x < y ? -1 : 1;
+        }
+        return 0;
+      });
+    }
+    const from = Number(offset ?? 0);
+    rows = rows.slice(from, limit === undefined ? undefined : from + Number(limit));
+    if (options.maxResultRows !== undefined) rows = rows.slice(0, options.maxResultRows);
+    const picked = columns === '*' ? null : columns!.split(', ');
+    return rows.map(row => {
+      if (!picked) return output({ ...row });
+      const out: Cell = {};
+      for (const c of picked) {
+        if (!(c in row)) throw new FakeError(404, `Code: 47. DB::Exception: Unknown identifier ${c}`);
+        out[c] = (row as unknown as Cell)[c];
+      }
+      return output(out);
+    });
+  };
+
+  const insert = (tableName: string, body: string) => {
+    checkTable(tableName);
+    for (const raw of parseNdjson<Cell>(body)) {
+      if (raw['version'] !== undefined && typeof raw['version'] !== 'number') {
+        throw new FakeError(400, 'Code: 27. DB::Exception: Cannot parse input: expected a number for version');
+      }
+      stored.push({
+        path: String(raw['path'] ?? ''),
+        parent: String(raw['parent'] ?? ''),
+        name: String(raw['name'] ?? ''),
+        type: raw['type'] === 'folder' ? 'folder' : 'file',
+        extension: String(raw['extension'] ?? ''),
+        content: String(raw['content'] ?? ''),
+        version: (raw['version'] as number | undefined) ?? Date.now(),
+        createdAt: String(raw['createdAt'] ?? new Date().toISOString()),
+        updatedAt: String(raw['updatedAt'] ?? new Date().toISOString()),
+      });
+    }
+  };
+
+  const remove = (sql: string) => {
+    const m = sql.match(/^DELETE FROM (\w+) WHERE \(type, path\) IN \((.+)\)(?: SETTINGS (.+))?$/);
+    if (!m) throw syntaxError(sql);
+    checkTable(m[1]!);
+    for (const setting of (m[3] ?? '').split(', ').filter(Boolean)) {
+      const name = setting.split(' = ')[0];
+      if (name !== 'lightweight_deletes_sync' && name !== 'mutations_sync') {
+        throw new FakeError(404, `Code: 115. DB::Exception: Unknown setting ${name}`);
+      }
+    }
+    const src = m[2]!;
+    const targets: Array<{ type: string, path: string }> = [];
+    let i = 0;
+    while (i < src.length) {
+      if (src[i] !== '(') throw syntaxError(sql);
+      const type = readLiteral(src, i + 1);
+      if (src.slice(type.end, type.end + 2) !== ', ') throw syntaxError(sql);
+      const path = readLiteral(src, type.end + 2);
+      if (src[path.end] !== ')') throw syntaxError(sql);
+      targets.push({ type: type.value, path: path.value });
+      i = path.end + 1;
+      if (src.slice(i, i + 2) === ', ') i += 2;
+    }
+    for (let j = stored.length - 1; j >= 0; j -= 1) {
+      const row = stored[j]!;
+      if (targets.some(t => t.type === row.type && t.path === row.path)) stored.splice(j, 1);
+    }
   };
 
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : (input as URL).toString();
-    if (!url.startsWith(API_URL)) return new Response('not found', { status: 404 });
+    if (!url.startsWith(baseUrl)) return new Response('not found', { status: 404 });
     const u = new URL(url);
     if (u.pathname !== '/' || (init?.method ?? 'GET').toUpperCase() !== 'POST') {
-      return new Response('not found', { status: 404 });
+      return new Response('There is no handle', { status: 404 });
     }
-
-    const rawSql = u.searchParams.get('query');
-    if (!rawSql) return new Response('Bad request: missing query', { status: 400 });
-
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    if (options.authorization !== undefined && headers['Authorization'] !== options.authorization) {
+      return new Response('Code: 516. DB::Exception: Authentication failed', { status: 401 });
+    }
+    const rawSql = u.searchParams.get('query') ?? '';
     const params: Record<string, string> = {};
     for (const [k, v] of u.searchParams.entries()) {
       if (k.startsWith('param_')) params[k.slice(6)] = v;
     }
-    const sql = substituteParams(rawSql, params);
-    const body = (init?.body as string) ?? '';
+    const body = (init?.body as string | undefined) ?? '';
+    requests.push({ url, sql: rawSql, params, body });
 
-    // INSERT — body is NDJSON
-    const insertMatch = sql.match(/^INSERT INTO (\w+) FORMAT JSONEachRow$/);
-    if (insertMatch) {
-      const inserted = parseNdjson<Row>(body);
-      for (const row of inserted) {
-        upsertRow({
-          path: String(row.path),
-          parent: String(row.parent),
-          name: String(row.name),
-          type: row.type === 'folder' ? 'folder' : 'file',
-          extension: String(row.extension ?? ''),
-          content: String(row.content ?? ''),
-          version: Number(row.version ?? Date.now()),
-          createdAt: String(row.createdAt ?? new Date().toISOString()),
-          updatedAt: String(row.updatedAt ?? new Date().toISOString()),
+    const failure = failures.find(f => f.match(rawSql));
+    if (failure) return new Response(failure.body, { status: failure.status });
+
+    if (u.searchParams.get('database') !== database) {
+      return new Response(`Code: 81. DB::Exception: Database ${u.searchParams.get('database')} does not exist`, {
+        status: 404,
+      });
+    }
+
+    const sql = rawSql.replace(/\s+/g, ' ').trim().replace(/ FORMAT JSONEachRow$/, '');
+    try {
+      const insertMatch = sql.match(/^INSERT INTO (\w+)$/);
+      if (insertMatch && /FORMAT JSONEachRow$/.test(rawSql.trim())) {
+        insert(insertMatch[1]!, body);
+        return new Response('', { status: 200 });
+      }
+      if (sql.startsWith('SELECT ')) {
+        const rows = select(sql, params);
+        return new Response(rows.map(r => `${JSON.stringify(r)}\n`).join(''), {
+          status: 200,
+          headers: { 'content-type': 'application/x-ndjson' },
         });
       }
-      return new Response('', { status: 200 });
-    }
-
-    // SELECT
-    if (/^SELECT/i.test(sql)) {
-      try {
-        const result = evalSelect(sql);
-        if ('c' in result) {
-          return new Response(`${JSON.stringify(result)}\n`, {
-            status: 200,
-            headers: { 'content-type': 'application/x-ndjson' },
-          });
-        }
-        return new Response(
-          serializeNdjson((result as unknown as Array<Record<string, unknown>>) ?? []) + '\n',
-          { status: 200, headers: { 'content-type': 'application/x-ndjson' } },
-        );
-      } catch (err) {
-        return new Response((err as Error).message, { status: 400 });
-      }
-    }
-
-    // DELETE
-    if (/^DELETE/i.test(sql)) {
-      try {
-        evalDelete(sql);
+      if (sql.startsWith('DELETE ')) {
+        remove(sql);
         return new Response('', { status: 200 });
-      } catch (err) {
-        return new Response((err as Error).message, { status: 400 });
       }
+      throw syntaxError(sql);
+    } catch (error) {
+      if (error instanceof FakeError) return new Response(error.message, { status: error.status });
+      return new Response(`Code: 1001. DB::Exception: ${(error as Error).message}`, { status: 500 });
     }
-
-    return new Response(`mock: unsupported SQL: ${sql.slice(0, 100)}`, { status: 400 });
   };
 
-  return { fetchImpl };
+  return {
+    fetch: fetchImpl,
+    requests,
+    physicalRows: path => stored.filter(row => path === undefined || row.path === path),
+    failWhen: (match, status, body = '') => {
+      failures.push({ match, status, body });
+    },
+  };
 };
 
 const serializerRegistry = {
@@ -214,12 +341,13 @@ export const clickhouseContractCase: StorageContractCase = {
   name: 'ClickHouseStorageRepository',
   missingFolderBehavior: 'silent',
   async makeRepo() {
-    const { fetchImpl } = createMockClickHouse();
+    const authorization = `Basic ${btoa('test:test')}`;
+    const fake = createClickHouseFake({ authorization });
     const dataSource = new ClickHouseDataSource({
-      url: API_URL,
-      database: DATABASE,
+      url: CLICKHOUSE_FAKE_URL,
+      database: DEFAULT_DATABASE,
       auth: { basic: { username: 'test', password: 'test' } },
-      fetch: fetchImpl,
+      fetch: fake.fetch,
     });
     return new ClickHouseStorageRepository({
       dataSource,

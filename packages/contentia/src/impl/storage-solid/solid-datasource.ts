@@ -9,6 +9,7 @@ import {
   NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
+  VersionMismatchError,
 } from 'contentia/core';
 
 import { parseTurtle, resolveIri, type TurtleTriple } from './turtle.js';
@@ -47,7 +48,6 @@ import { parseTurtle, resolveIri, type TurtleTriple } from './turtle.js';
 
 const LDP_BASIC_CONTAINER = 'http://www.w3.org/ns/ldp#BasicContainer';
 const LDP_CONTAINER = 'http://www.w3.org/ns/ldp#Container';
-const LDP_RESOURCE = 'http://www.w3.org/ns/ldp#Resource';
 const LDP_CONTAINS = 'http://www.w3.org/ns/ldp#contains';
 
 export interface SolidAuth {
@@ -84,6 +84,13 @@ export interface SolidResource {
   readonly etag?: string;
 }
 
+/** Returned by {@link SolidDataSource.head} when the resource exists. */
+export interface SolidResourceHead {
+  readonly url: string;
+  /** ETag — opaque per RFC 9110; included when the server emits one. */
+  readonly etag?: string;
+}
+
 /** One child entry parsed from a container's Turtle listing. */
 export interface SolidContainerChild {
   readonly url: string;
@@ -98,6 +105,12 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
+/**
+ * 404 and 410 both mean the resource doesn't exist: the Solid Protocol says a request for a
+ * deleted resource "usually" gets one or the other.
+ */
+const isMissing = (status: number): boolean => status === 404 || status === 410;
+
 const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
   const detail = body ? `: ${body.slice(0, 200)}` : '';
   switch (status) {
@@ -106,6 +119,7 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
     case 403:
       return Result.fail(new ForbiddenError(`Solid Pod access denied for ${context}${detail}`));
     case 404:
+    case 410:
       return Result.fail(new NotFoundError(`Solid Pod not found: ${context}`));
     case 409:
       return Result.fail(new EntryAlreadyExistsError(`Solid Pod conflict for ${context}${detail}`));
@@ -131,7 +145,7 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
  *                            `If-None-Match: *` header makes it
  *                            create-only.
  *  - `deleteResource(url)` — `DELETE <url>`
- *  - `head(url)`           — `HEAD <url>` (existence probe, no body)
+ *  - `head(url)`           — `HEAD <url>` (existence and ETag probe, no body)
  *  - `listContainer(url)`  — `GET <url>` with `Accept: text/turtle`,
  *                            then parse `ldp:contains` triples
  *  - `createContainer(url)`— `PUT <url>` with
@@ -159,7 +173,7 @@ export class SolidDataSource {
     this.podRoot = options.podRoot;
   }
 
-  /** GET a resource. Returns `null` on 404. */
+  /** GET a resource. Returns `null` on 404 or 410. */
   async getResource(url: string, accept: string = '*/*'): Promise<ContentiaResult<SolidResource | null>> {
     let response: Response;
     try {
@@ -167,7 +181,7 @@ export class SolidDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Solid Pod unreachable', { cause }));
     }
-    if (response.status === 404) return Result.succeed(null);
+    if (isMissing(response.status)) return Result.succeed(null);
     if (!response.ok) return errorForResponse(response.status, await safeText(response), url);
     return Result.succeed({
       url,
@@ -178,32 +192,37 @@ export class SolidDataSource {
     });
   }
 
-  /** HEAD a resource. Returns `true` if the resource exists. */
-  async head(url: string): Promise<ContentiaResult<boolean>> {
+  /**
+   * HEAD a resource. Returns `null` on 404 or 410; any other failure is an error, never a
+   * miss.
+   */
+  async head(url: string): Promise<ContentiaResult<SolidResourceHead | null>> {
     let response: Response;
     try {
       response = await this.request('HEAD', url);
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Solid Pod unreachable', { cause }));
     }
-    if (response.status === 404) return Result.succeed(false);
+    if (isMissing(response.status)) return Result.succeed(null);
     if (!response.ok) return errorForResponse(response.status, '', url);
-    return Result.succeed(true);
+    return Result.succeed({ url, etag: response.headers.get('etag') ?? undefined });
   }
 
   /**
-   * PUT a resource. Pass `createOnly: true` to set `If-None-Match: *`
-   * (the LDP / HTTP convention for create-only PUT).
+   * PUT a resource. Pass `createOnly: true` to send `If-None-Match: *` (a 412 then fails with
+   * `EntryAlreadyExistsError`), or `ifMatch` to send `If-Match` (a 412 then fails with
+   * `VersionMismatchError`).
    */
   async putResource(
     url: string,
     content: string,
-    options: { contentType?: string, createOnly?: boolean } = {},
+    options: { contentType?: string, createOnly?: boolean, ifMatch?: string } = {},
   ): Promise<ContentiaResult<void>> {
     const headers: Record<string, string> = {
       'Content-Type': options.contentType ?? 'application/octet-stream',
     };
     if (options.createOnly) headers['If-None-Match'] = '*';
+    if (options.ifMatch !== undefined) headers['If-Match'] = options.ifMatch;
 
     let response: Response;
     try {
@@ -211,17 +230,26 @@ export class SolidDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Solid Pod unreachable', { cause }));
     }
+    if (response.status === 412 && options.ifMatch !== undefined) {
+      return Result.fail(new VersionMismatchError(`Solid resource changed since revision ${options.ifMatch}: ${url}`));
+    }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), url);
     return Result.succeed(undefined);
   }
 
-  /** DELETE a resource. */
+  /**
+   * DELETE a resource. A 409 on a container means it still contains resources (the Solid
+   * Protocol requires that answer) and fails with `ForbiddenError`.
+   */
   async deleteResource(url: string): Promise<ContentiaResult<void>> {
     let response: Response;
     try {
       response = await this.request('DELETE', url);
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Solid Pod unreachable', { cause }));
+    }
+    if (response.status === 409 && url.endsWith('/')) {
+      return Result.fail(new ForbiddenError(`Solid Pod refused to delete a container that isn't empty: ${url}`));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), url);
     return Result.succeed(undefined);
@@ -256,8 +284,8 @@ export class SolidDataSource {
   }
 
   /**
-   * List a container's children. GET `<container/>` with `Accept:
-   * text/turtle`, then parse the `ldp:contains` triples. The Link headers
+   * List a container's children. GET `<container/>` with
+   * `Accept: text/turtle`, then parse the `ldp:contains` triples. The Link headers
    * also identify the resource as a container — when both are present,
    * the Turtle body is authoritative.
    */

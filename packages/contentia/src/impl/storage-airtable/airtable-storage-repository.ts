@@ -100,8 +100,9 @@ const splitKey = (key: string): { parent: string, name: string } => {
  *   the minimum 5 + N HTTP calls instead of one big batch the server would
  *   reject.
  *
- * `metadata.revisionId` carries the `createdTime` timestamp — Airtable
- * doesn't expose a monotonic version field, so OCC isn't enforced.
+ * No `metadata.revisionId` is reported: an Airtable record carries no
+ * version or modified time (only `createdTime`), so updates are
+ * last-writer-wins.
  */
 export class AirtableStorageRepository extends StorageRepository {
   private readonly dataSource: AirtableDataSource;
@@ -173,7 +174,7 @@ export class AirtableStorageRepository extends StorageRepository {
     const formula = `AND({Type} = ${escapeAirtableString(TYPE_FILE)}, {Parent} = ${
       escapeAirtableString(parent)
     }, OR(${nameClause}))`;
-    const rows = await this.dataSource.list<StorageFields>(formula, { pageSize: 1 });
+    const rows = await this.dataSource.list<StorageFields>(formula, { maxRecords: 1 });
     if (Result.isFailure(rows)) return Result.fail(rows.failure);
     return Result.succeed(rows.success[0] ?? null);
   }
@@ -182,7 +183,7 @@ export class AirtableStorageRepository extends StorageRepository {
     const trimmed = trimSlashes(path);
     if (trimmed === '') return Result.succeed(null);
     const formula = `AND({Type} = ${escapeAirtableString(TYPE_FOLDER)}, {Path} = ${escapeAirtableString(trimmed)})`;
-    const rows = await this.dataSource.list<StorageFields>(formula, { pageSize: 1 });
+    const rows = await this.dataSource.list<StorageFields>(formula, { maxRecords: 1 });
     if (Result.isFailure(rows)) return Result.fail(rows.failure);
     return Result.succeed(rows.success[0] ?? null);
   }
@@ -229,7 +230,7 @@ export class AirtableStorageRepository extends StorageRepository {
           createdAt: found.createdTime,
           updatedAt: found.createdTime,
           content,
-          metadata: { extension, revisionId: found.createdTime },
+          metadata: { extension },
         } satisfies StorageObject;
       })
     );
@@ -384,7 +385,7 @@ export class AirtableStorageRepository extends StorageRepository {
           if (folder.success) {
             const children = yield* Effect.result(liftResult(this.dataSource.list<StorageFields>(
               `{Parent} = ${escapeAirtableString(trimmed)}`,
-              { pageSize: 1 },
+              { maxRecords: 1 },
             )));
             if (Result.isFailure(children)) {
               yield* emit.recoverableError(children.failure);

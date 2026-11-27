@@ -1,6 +1,6 @@
 import * as Result from 'effect/Result';
 
-import type { ContentiaResult } from 'contentia/core';
+import type { ContentiaError, ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
   EntryAlreadyExistsError,
@@ -9,6 +9,7 @@ import {
   NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
+  VersionMismatchError,
 } from 'contentia/core';
 
 /**
@@ -51,6 +52,9 @@ export interface StorageDoc extends CouchDbDoc {
   readonly content?: string;
 }
 
+/** A document to write: `_rev` is the revision being replaced, absent for a new document. */
+export type StorageDocWrite = Omit<StorageDoc, '_rev'> & { readonly _rev?: string };
+
 /** One entry in a `POST /_bulk_docs` response — per-doc success or conflict. */
 export interface BulkDocsResultEntry {
   readonly id: string;
@@ -68,15 +72,20 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
+/** The parsed JSON body, or an `InternalError` when it isn't JSON. */
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed(await response.json() as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`CouchDB returned a body that isn't JSON for ${context}`, { cause }));
+  }
+};
+
 const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
   let detail = '';
-  let reason = '';
   try {
     const parsed = JSON.parse(body) as { error?: string, reason?: string };
-    if (parsed.reason) {
-      reason = parsed.reason;
-      detail = `: ${parsed.error ?? ''} ${parsed.reason}`.trim();
-    }
+    if (parsed.reason) detail = `: ${parsed.error ?? ''} ${parsed.reason}`.trim();
   } catch { /* not JSON */ }
   switch (status) {
     case 401:
@@ -85,15 +94,6 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
       return Result.fail(new ForbiddenError(`CouchDB access denied for ${context}${detail}`));
     case 404:
       return Result.fail(new NotFoundError(`CouchDB resource not found: ${context}`));
-    case 409:
-      // 409 means the doc already exists *and* the revision the caller passed
-      // doesn't match (or none was passed for an existing id). It's both an
-      // already-exists and a stale-rev signal — we surface as already-exists,
-      // which is what the create paths care about. Update paths must check
-      // for 409 themselves before this default fires.
-      return Result.fail(
-        new EntryAlreadyExistsError(`CouchDB document conflict for ${context}${reason ? `: ${reason}` : ''}`),
-      );
     case 429:
       return Result.fail(new TooManyRequestsError(`CouchDB rate-limited request for ${context}`));
     case 503:
@@ -107,6 +107,34 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
 };
 
 /**
+ * Error for a database-level request (`_find`, `_bulk_docs`). A 404 there
+ * means the database itself is missing, which is a configuration problem,
+ * not a missing key.
+ */
+const errorForDatabaseResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> =>
+  status === 404
+    ? Result.fail(new InternalError(`CouchDB database not found for ${context}; check the data source \`url\``))
+    : errorForResponse(status, body, context);
+
+/**
+ * The error for a failed `_bulk_docs` entry. `conflict` means the document
+ * isn't at the `_rev` the entry carried (or exists, for an entry without one).
+ */
+export const errorForBulkEntry = (entry: BulkDocsResultEntry): ContentiaError => {
+  const detail = `${entry.id}: ${entry.reason ?? entry.error}`;
+  switch (entry.error) {
+    case 'conflict':
+      return new VersionMismatchError(`CouchDB document conflict for ${detail}`);
+    case 'forbidden':
+      return new ForbiddenError(`CouchDB refused the write for ${detail}`);
+    case 'unauthorized':
+      return new AuthenticationError(`CouchDB refused the write for ${detail}`);
+    default:
+      return new InternalError(`CouchDB write failed for ${detail}`);
+  }
+};
+
+/**
  * Talks the [Apache CouchDB](https://docs.couchdb.org/) HTTP API over `fetch`.
  *
  * Five endpoints carry the work:
@@ -115,11 +143,13 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
  *   the `ETag` header (with quotes).
  * - `GET /db/{id}` — full document fetch.
  * - `PUT /db/{id}` (body must include `_rev` on updates) — write one document.
- *   On stale-rev or already-exists, CouchDB returns **409 Conflict**.
+ *   CouchDB returns **409 Conflict** when the id already exists (no `_rev`)
+ *   or the `_rev` is not the current one; `put` maps those to
+ *   `EntryAlreadyExistsError` and `VersionMismatchError`.
  * - `POST /db/_find` body `{selector: {...}}` — Mango query, the JSON-based
  *   query DSL CouchDB ships since 2.0. Used for child listings and
  *   extension-free key resolution.
- * - `POST /db/_bulk_docs` body `{docs: [...]}` — atomic multi-document
+ * - `POST /db/_bulk_docs` body `{docs: [...]}` — multi-document
  *   write/delete. Returns one result entry per submitted doc; conflicts
  *   are reported per-doc rather than failing the whole batch.
  *
@@ -166,7 +196,7 @@ export class CouchDbDataSource {
     if (response.status === 404) return Result.succeed(null);
     if (!response.ok) return errorForResponse(response.status, '', id);
     const etag = response.headers.get('etag');
-    if (!etag) return Result.succeed(null);
+    if (!etag) return Result.fail(new InternalError(`CouchDB answered HEAD ${id} without an ETag`));
     return Result.succeed(etag.replace(/^"|"$/g, ''));
   }
 
@@ -180,12 +210,15 @@ export class CouchDbDataSource {
     }
     if (response.status === 404) return Result.succeed(null);
     if (!response.ok) return errorForResponse(response.status, await safeText(response), id);
-    const doc = await response.json() as T;
-    return Result.succeed(doc);
+    return readJson<T>(response, id);
   }
 
-  /** `PUT /db/{id}` — body must include `_rev` for updates. */
-  async put(doc: StorageDoc): Promise<ContentiaResult<{ id: string, rev: string }>> {
+  /**
+   * `PUT /db/{id}`. Without `_rev` it creates the document, and a 409 means
+   * the id is taken (`EntryAlreadyExistsError`). With `_rev` it replaces that
+   * revision, and a 409 means the document has moved on (`VersionMismatchError`).
+   */
+  async put(doc: StorageDocWrite): Promise<ContentiaResult<{ id: string, rev: string }>> {
     let response: Response;
     try {
       response = await this.request('PUT', this.docUrl(doc._id), {
@@ -195,9 +228,17 @@ export class CouchDbDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('CouchDB unreachable', { cause }));
     }
+    if (response.status === 409) {
+      return Result.fail(
+        doc._rev === undefined
+          ? new EntryAlreadyExistsError(`CouchDB document already exists: ${doc._id}`)
+          : new VersionMismatchError(`CouchDB document ${doc._id} is no longer at revision ${doc._rev}`),
+      );
+    }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), doc._id);
-    const body = await response.json() as { id: string, rev: string };
-    return Result.succeed({ id: body.id, rev: body.rev });
+    const body = await readJson<{ id: string, rev: string }>(response, doc._id);
+    if (Result.isFailure(body)) return Result.fail(body.failure);
+    return Result.succeed({ id: body.success.id, rev: body.success.rev });
   }
 
   /**
@@ -223,18 +264,19 @@ export class CouchDbDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('CouchDB unreachable', { cause }));
     }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), '_find');
-    const body = await response.json() as { docs: T[] };
-    return Result.succeed(body.docs);
+    if (!response.ok) return errorForDatabaseResponse(response.status, await safeText(response), '_find');
+    const body = await readJson<{ docs: T[] }>(response, '_find');
+    if (Result.isFailure(body)) return Result.fail(body.failure);
+    return Result.succeed(body.success.docs);
   }
 
   /**
-   * `POST /db/_bulk_docs` — atomic multi-document write. Pass `_deleted: true`
+   * `POST /db/_bulk_docs` — multi-document write. Pass `_deleted: true`
    * on a doc (with its current `_rev`) to delete it.
    *
    * The response is per-doc — one entry can succeed while
-   * another reports `error: 'conflict'`. Callers (i.e. `removeAtoms`) must
-   * inspect the result array, not just the HTTP status.
+   * another reports `error: 'conflict'`. Callers must inspect the result
+   * array (see {@link errorForBulkEntry}), not just the HTTP status.
    */
   async bulkDocs(
     docs: Array<Partial<StorageDoc> & { _id: string, _rev?: string, _deleted?: boolean }>,
@@ -248,9 +290,8 @@ export class CouchDbDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('CouchDB unreachable', { cause }));
     }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), '_bulk_docs');
-    const body = await response.json() as BulkDocsResultEntry[];
-    return Result.succeed(body);
+    if (!response.ok) return errorForDatabaseResponse(response.status, await safeText(response), '_bulk_docs');
+    return readJson<BulkDocsResultEntry[]>(response, '_bulk_docs');
   }
 
   // ───────────────────────── plumbing ─────────────────────────

@@ -1,286 +1,20 @@
-import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
-import { OneDriveDataSource, type OneDriveItem } from './onedrive-datasource.js';
+import { OneDriveDataSource } from './onedrive-datasource.js';
 import { OneDriveStorageRepository } from './onedrive-storage-repository.js';
-import { oneDriveContractCase } from './testing/index.js';
+import { API, createMockOneDrive, type MockOneDriveOptions, oneDriveContractCase, TOKEN } from './testing/index.js';
 
 runStorageRepositoryContract(oneDriveContractCase);
-
-// ---------------------------------------------------------------------------
-// In-memory Microsoft Graph / OneDrive mock.
-//
-// Handles the path-addressed REST shape:
-//
-//   GET    /me/drive/root:/<path>:                  → metadata
-//   GET    /me/drive/root:/<path>:/children         → list children
-//   PUT    /me/drive/root:/<path>:/content?...      → upload
-//   DELETE /me/drive/root:/<path>:                  → delete
-//   POST   /me/drive/root:/<parent>:/children       → create folder
-//   POST   /$batch  { requests: [...] }             → batch dispatcher
-//
-// The mock returns pre-signed downloadUrls like `https://cdn.test/dl/<path>`,
-// which a separate fetch handler resolves against the same in-memory store.
-// ---------------------------------------------------------------------------
-
-const API = 'https://graph.test/v1.0';
-const CDN = 'https://cdn.test';
-const TOKEN = 'graph_test_token';
-
-interface Item {
-  id: string;
-  name: string;
-  path: string; // full path including the basePath prefix
-  type: 'file' | 'folder';
-  content?: string;
-  mimeType?: string;
-  parentPath: string;
-  createdDateTime: string;
-  lastModifiedDateTime: string;
-  eTag: string;
-}
-
-let items: Map<string, Item>;
-let idCounter: number;
-let batchCallCount: number;
-let putCount: number;
-let cdnGetCount: number;
-
-const nextId = (): string => {
-  idCounter += 1;
-  return `item${idCounter}`;
-};
-const nextETag = (): string => `"{${Math.random().toString(36).slice(2, 10)}}"`;
-
-const downloadUrlFor = (path: string): string => `${CDN}/dl/${encodeURIComponent(path)}`;
-const pathFromDownloadUrl = (url: string): string | null => {
-  if (!url.startsWith(`${CDN}/dl/`)) return null;
-  return decodeURIComponent(url.slice(CDN.length + 4));
-};
-
-const itemToGraphResponse = (item: Item): OneDriveItem => ({
-  id: item.id,
-  name: item.name,
-  parentReference: { path: item.parentPath },
-  ...(item.type === 'file'
-    ? {
-      file: { mimeType: item.mimeType },
-      '@microsoft.graph.downloadUrl': downloadUrlFor(item.path),
-    }
-    : {
-      folder: {
-        childCount: [...items.values()].filter(
-          i => i.parentPath === item.path,
-        ).length,
-      },
-    }),
-  size: item.content?.length ?? 0,
-  createdDateTime: item.createdDateTime,
-  lastModifiedDateTime: item.lastModifiedDateTime,
-  eTag: item.eTag,
-});
-
-// ---- URL parser ----------------------------------------------------------
-
-const parseGraphUrl = (
-  url: string,
-): { kind: 'metadata' | 'children' | 'content' | 'create-folder' | 'batch' | 'unknown', path?: string } => {
-  if (url === `${API}/$batch` || url === '/$batch') return { kind: 'batch' };
-  if (!url.startsWith(`${API}/me/drive/root`) && !url.startsWith('/me/drive/root')) return { kind: 'unknown' };
-
-  const relative = url.startsWith(API) ? url.slice(API.length) : url;
-  // Patterns:
-  //   /me/drive/root                       → root metadata
-  //   /me/drive/root:/<path>:              → metadata
-  //   /me/drive/root:/<path>:/children     → children
-  //   /me/drive/root:/<path>:/content?...  → upload
-  //   /me/drive/root:/children             → root children
-  //   /me/drive/root:/<path>:/children (POST) → create folder under <path>
-
-  // Strip query string.
-  const pathOnly = relative.split('?')[0]!;
-
-  if (pathOnly === '/me/drive/root') return { kind: 'metadata', path: '' };
-  // Root children endpoint has NO colons — the colon-segment syntax only
-  // delimits a non-empty path.
-  if (pathOnly === '/me/drive/root/children') return { kind: 'children', path: '' };
-  if (pathOnly === '/me/drive/root/content') return { kind: 'content', path: '' };
-
-  const match = pathOnly.match(/^\/me\/drive\/root:\/(.+?):(\/.*)?$/);
-  if (!match) return { kind: 'unknown' };
-  const encodedPath = match[1]!;
-  const path = encodedPath.split('/').map(decodeURIComponent).join('/');
-  const suffix = match[2] ?? '';
-
-  if (suffix === '') return { kind: 'metadata', path };
-  if (suffix === '/children') return { kind: 'children', path };
-  if (suffix === '/content') return { kind: 'content', path };
-  return { kind: 'unknown', path };
-};
-
-// ---- Dispatchers ---------------------------------------------------------
-
-interface MockResponse {
-  status: number;
-  body?: unknown;
-  headers?: Record<string, string>;
-}
-
-const handleRequest = (
-  method: string,
-  url: string,
-  body: unknown,
-): MockResponse => {
-  const parsed = parseGraphUrl(url);
-
-  if (parsed.kind === 'metadata' && method === 'GET') {
-    if (parsed.path === '') {
-      return {
-        status: 200,
-        body: itemToGraphResponse({
-          id: 'root',
-          name: 'root',
-          path: '',
-          type: 'folder',
-          parentPath: '',
-          createdDateTime: new Date(0).toISOString(),
-          lastModifiedDateTime: new Date(0).toISOString(),
-          eTag: '"root"',
-        }),
-      };
-    }
-    const item = items.get(parsed.path!);
-    if (!item) return { status: 404, body: { error: { code: 'itemNotFound' } } };
-    return { status: 200, body: itemToGraphResponse(item) };
-  }
-
-  if (parsed.kind === 'metadata' && method === 'DELETE') {
-    const item = items.get(parsed.path!);
-    if (!item) return { status: 404, body: { error: { code: 'itemNotFound' } } };
-    items.delete(parsed.path!);
-    return { status: 204 };
-  }
-
-  if (parsed.kind === 'content' && method === 'PUT') {
-    putCount += 1;
-    // Extract conflict behavior from URL.
-    const conflict = url.match(/conflictBehavior=(\w+)/)?.[1] ?? 'replace';
-    const existing = items.get(parsed.path!);
-    if (existing && conflict === 'fail') {
-      return { status: 409, body: { error: { code: 'nameAlreadyExists', message: 'File already exists' } } };
-    }
-    const name = parsed.path!.includes('/') ? parsed.path!.slice(parsed.path!.lastIndexOf('/') + 1) : parsed.path!;
-    const parentPath = parsed.path!.includes('/') ? parsed.path!.slice(0, parsed.path!.lastIndexOf('/')) : '';
-    const now = new Date().toISOString();
-    const item: Item = {
-      id: existing?.id ?? nextId(),
-      name,
-      path: parsed.path!,
-      type: 'file',
-      content: typeof body === 'string' ? body : '',
-      mimeType: 'application/octet-stream',
-      parentPath,
-      createdDateTime: existing?.createdDateTime ?? now,
-      lastModifiedDateTime: now,
-      eTag: nextETag(),
-    };
-    items.set(parsed.path!, item);
-    return { status: existing ? 200 : 201, body: itemToGraphResponse(item) };
-  }
-
-  if (parsed.kind === 'children' && method === 'GET') {
-    const parent = parsed.path!;
-    const children = [...items.values()].filter(it => it.parentPath === parent);
-    return { status: 200, body: { value: children.map(itemToGraphResponse) } };
-  }
-
-  if (parsed.kind === 'children' && method === 'POST') {
-    const folderBody = body as { name?: string, folder?: unknown, '@microsoft.graph.conflictBehavior'?: string };
-    const parent = parsed.path!;
-    const name = folderBody.name!;
-    const fullPath = parent === '' ? name : `${parent}/${name}`;
-    if (items.has(fullPath) && folderBody['@microsoft.graph.conflictBehavior'] === 'fail') {
-      return { status: 409, body: { error: { code: 'nameAlreadyExists', message: 'Folder already exists' } } };
-    }
-    const now = new Date().toISOString();
-    const item: Item = {
-      id: nextId(),
-      name,
-      path: fullPath,
-      type: 'folder',
-      parentPath: parent,
-      createdDateTime: now,
-      lastModifiedDateTime: now,
-      eTag: nextETag(),
-    };
-    items.set(fullPath, item);
-    return { status: 201, body: itemToGraphResponse(item) };
-  }
-
-  return { status: 404, body: { error: { code: 'itemNotFound', message: `mock: no route for ${method} ${url}` } } };
-};
-
-// ---- Mock fetch ----------------------------------------------------------
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const url = typeof input === 'string' ? input : (input as URL).toString();
-  const method = (init?.method ?? 'GET').toUpperCase();
-
-  // ---- Pre-signed CDN download URL — no auth header ----------------------
-  if (url.startsWith(`${CDN}/dl/`)) {
-    cdnGetCount += 1;
-    if (method !== 'GET') return new Response('method not allowed', { status: 405 });
-    const path = pathFromDownloadUrl(url)!;
-    const item = items.get(path);
-    if (!item || item.type !== 'file') return new Response('not found', { status: 404 });
-    return new Response(item.content ?? '', {
-      status: 200,
-      headers: { 'content-type': item.mimeType ?? 'application/octet-stream' },
-    });
-  }
-
-  // ---- Auth check on Graph requests -------------------------------------
-  const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
-  if (auth !== `Bearer ${TOKEN}`) return new Response('Unauthorized', { status: 401 });
-
-  // ---- $batch dispatch ---------------------------------------------------
-  if (url === `${API}/$batch` && method === 'POST') {
-    batchCallCount += 1;
-    const body = JSON.parse(init?.body as string) as {
-      requests: Array<{ id: string, method: string, url: string, body?: unknown }>,
-    };
-    const responses = body.requests.map(req => {
-      const result = handleRequest(req.method.toUpperCase(), req.url, req.body);
-      return { id: req.id, status: result.status, body: result.body };
-    });
-    return new Response(JSON.stringify({ responses }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-  }
-
-  // ---- Direct (non-batch) request ---------------------------------------
-  let parsedBody: unknown = undefined;
-  if (init?.body) {
-    parsedBody = typeof init.body === 'string' ? init.body : init.body;
-    // For PUT /content the body is raw text; for POST /children it's JSON.
-    if (init.body && typeof init.body === 'string' && init.body.startsWith('{')) {
-      try {
-        parsedBody = JSON.parse(init.body);
-      } catch { /* keep as string */ }
-    }
-  }
-  const result = handleRequest(method, url, parsedBody);
-  return new Response(
-    result.body !== undefined ? JSON.stringify(result.body) : null,
-    { status: result.status, headers: { 'content-type': 'application/json' } },
-  );
-};
-
-// ---------------------------------------------------------------------------
-// Minimal serializer registry.
-// ---------------------------------------------------------------------------
 
 const serializerRegistry = {
   md: {
@@ -297,30 +31,38 @@ const serializerRegistry = {
 
 const PAGE = { offset: 0, limit: 100 };
 
-const makeRepo = (basePath?: string, fetchImpl: typeof fetch = mockFetch): OneDriveStorageRepository => {
-  const ds = new OneDriveDataSource({
-    auth: { accessToken: TOKEN },
-    apiUrl: API,
-    fetch: fetchImpl,
-  });
-  return new OneDriveStorageRepository({
-    dataSource: ds,
-    basePath,
+let mock: ReturnType<typeof createMockOneDrive>;
+
+const makeRepo = (
+  options: { basePath?: string, drivePath?: string, fetch?: typeof fetch } = {},
+): OneDriveStorageRepository =>
+  new OneDriveStorageRepository({
+    dataSource: new OneDriveDataSource({
+      auth: { accessToken: TOKEN },
+      apiUrl: API,
+      drivePath: options.drivePath,
+      fetch: options.fetch ?? mock.fetch,
+    }),
+    basePath: options.basePath,
     serializerRegistry: serializerRegistry as never,
     defaultFileExtension: 'md',
   });
+
+const useDrive = (options: MockOneDriveOptions): void => {
+  mock = createMockOneDrive(options);
+};
+
+const failureOf = async (task: PromiseLike<unknown>): Promise<unknown> => {
+  try {
+    await task;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected the task to fail, and it succeeded');
 };
 
 beforeEach(() => {
-  items = new Map();
-  idCounter = 0;
-  batchCallCount = 0;
-  putCount = 0;
-  cdnGetCount = 0;
-});
-
-afterEach(() => {
-  items.clear();
+  mock = createMockOneDrive();
 });
 
 describe('OneDriveStorageRepository', () => {
@@ -332,119 +74,162 @@ describe('OneDriveStorageRepository', () => {
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
     // eTag surfaces as revisionId.
-    expect(created.metadata?.revisionId).toMatch(/^"\{/);
-
-    // Stored at the native filesystem path — no .keep markers, no flat-blob hacks.
-    expect(items.has('notes/hello.md')).toBe(true);
-    expect(items.get('notes/hello.md')?.content).toBe('hi');
+    expect(created.metadata?.revisionId).toBe(mock.items.get('notes/hello.md')?.eTag);
+    expect(mock.items.get('notes/hello.md')?.content).toBe('hi');
 
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
     expect(fetched.content).toEqual({ body: 'hi' });
   });
 
-  it('reads content via the pre-signed @microsoft.graph.downloadUrl, not /content', async () => {
+  it('reads content via the pre-signed @microsoft.graph.downloadUrl, after one $batch probe', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    cdnGetCount = 0;
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    mock.counts.batch = 0;
+    mock.counts.cdnGet = 0;
     await ContentiaTask.runPromise(repo.getObject('notes/x'));
-    // *The* distinctive trait — content is fetched from the CDN URL, not
-    // the authenticated Graph endpoint.
-    expect(cdnGetCount).toBe(1);
+    expect(mock.counts.batch).toBe(1);
+    expect(mock.counts.cdnGet).toBe(1);
+  });
+
+  it('createObject creates the folders above a nested key', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a/b/c/leaf', content: { body: 'x' } }));
+    for (const folder of ['a', 'a/b', 'a/b/c']) expect(mock.items.get(folder)?.type).toBe('folder');
+    expect(mock.items.get('a/b/c/leaf.md')?.type).toBe('file');
+  });
+
+  it('createFolder creates the folders above it, and is idempotent', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'x/y/z' }));
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'x/y/z' }));
+    expect([...mock.items.keys()].sort()).toEqual(['x', 'x/y', 'x/y/z']);
+    // No `.keep` placeholder — OneDrive supports empty folders natively.
+    expect(mock.items.has('x/y/z/.keep')).toBe(false);
   });
 
   it('createObject uses conflictBehavior=fail; duplicates surface as EntryAlreadyExistsError', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    const error = await failureOf(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } })),
     );
-    await expect(
-      ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
-      ),
-    ).rejects.toThrow(/already exists|conflict/i);
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
   });
 
-  it('removeAtoms ships as ONE $batch request with N DELETE sub-requests', async () => {
+  it('updateObject with a stale metadata.revisionId fails with VersionMismatchError', async () => {
+    const repo = makeRepo();
+    const v1 = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    const v2 = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(v2.metadata?.revisionId).not.toBe(v1.metadata?.revisionId);
+    const error = await failureOf(
+      ContentiaTask.runPromise(
+        repo.updateObject({
+          key: 'notes/x',
+          content: { body: 'c' },
+          metadata: { revisionId: v1.metadata?.revisionId },
+        }),
+      ),
+    );
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(mock.items.get('notes/x.md')?.content).toBe('b');
+  });
+
+  it('a failing probe propagates instead of reading as "not found"', async () => {
+    const failing: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : (input as URL).toString();
+      if (url.endsWith('/$batch')) {
+        const body = JSON.parse(init!.body as string) as { requests: Array<{ id: string }> };
+        return Response.json({
+          responses: body.requests.map(r => ({
+            id: r.id,
+            status: 503,
+            body: { error: { code: 'serviceNotAvailable' } },
+          })),
+        });
+      }
+      return mock.fetch(input, init);
+    };
+    const repo = makeRepo({ fetch: failing });
+    expect(await failureOf(ContentiaTask.runPromise(repo.getObject('notes/x')))).toBeInstanceOf(
+      ServiceUnavailableError,
+    );
+    expect(await failureOf(ContentiaTask.runPromise(repo.getAtom('notes/x')))).toBeInstanceOf(
+      ServiceUnavailableError,
+    );
+    const createError = await failureOf(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } })),
+    );
+    expect(createError).toBeInstanceOf(ServiceUnavailableError);
+    expect(mock.counts.put).toBe(0);
+    const removed = await failureOf(ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/x'])));
+    expect(removed).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('drivePath is used by the $batch lookups and deletes', async () => {
+    useDrive({ drivePath: '/drives/drive-123' });
+    const repo = makeRepo({ drivePath: '/drives/drive-123' });
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+
+    const fetched = await ContentiaTask.runPromise(repo.getObject('notes/a'));
+    expect(fetched.content).toEqual({ body: 'a' });
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(mock.items.has('notes/a.md')).toBe(false);
+    const urls = mock.batchBodies.flatMap(b => b.requests.map(r => r.url));
+    expect(urls.length).toBeGreaterThan(0);
+    expect(urls.every(u => u.startsWith('/drives/drive-123/root:/'))).toBe(true);
+  });
+
+  it('removeAtoms ships the DELETEs as ONE $batch request', async () => {
     const repo = makeRepo();
     for (const k of ['a', 'b', 'c']) {
-      await ContentiaTask.runPromise(
-        repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }),
-      );
+      await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }));
     }
-    batchCallCount = 0;
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
-    );
+    mock.counts.batch = 0;
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/b', 'notes/c']));
     expect(removed.done).toEqual({ removed: 3, skipped: 0 });
     expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
-
-    // *The* distinctive trait. resolveFile also uses $batch (one per key),
-    // so the total batchCallCount is 4 (3 resolves + 1 delete).
-    // But the DELETEs themselves are packed into exactly ONE $batch call.
-    expect(batchCallCount).toBe(4);
-    expect(items.size).toBe(0);
-  });
-
-  it('resolveFile uses $batch to probe extensions in parallel', async () => {
-    // Verify: a single getObject() triggers exactly 1 $batch (for the
-    // resolveFile probe across N extensions) plus the CDN content fetch.
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
-    );
-    batchCallCount = 0;
-    cdnGetCount = 0;
-    await ContentiaTask.runPromise(repo.getObject('notes/x'));
-    // ONE batch probes md + json in parallel. CDN content fetch is one.
-    expect(batchCallCount).toBe(1);
-    expect(cdnGetCount).toBe(1);
+    // One resolve $batch per key, then one $batch holding every DELETE.
+    expect(mock.counts.batch).toBe(4);
+    const deletes = mock.batchBodies.at(-1)!.requests;
+    expect(deletes.map(r => [r.method, r.url])).toEqual([
+      ['DELETE', '/me/drive/root:/notes/a.md:'],
+      ['DELETE', '/me/drive/root:/notes/b.md:'],
+      ['DELETE', '/me/drive/root:/notes/c.md:'],
+    ]);
+    expect([...mock.items.keys()]).toEqual(['notes']);
   });
 
   it('removeAtoms reports missing keys as skipped without aborting', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
-    );
-    const removed = await ContentiaStream.runPromiseCollect(
-      repo.removeAtoms(['notes/a', 'notes/nope']),
-    );
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a', 'notes/nope']));
     expect(removed.done).toEqual({ removed: 1, skipped: 1 });
-    expect(removed.recoverableErrors.length).toBe(1);
+    expect(removed.recoverableErrors).toHaveLength(1);
     expect(removed.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
   });
 
-  it('removeAtoms DELETEs an empty OneDrive folder via $batch and emits its key', async () => {
+  it('removeAtoms DELETEs an empty OneDrive folder and emits its key', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty-folder' }));
-    expect(items.has('empty-folder')).toBe(true);
-
-    batchCallCount = 0;
     const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty-folder']));
     expect(result.done).toEqual({ removed: 1, skipped: 0 });
     expect(result.data).toEqual(['empty-folder']);
     expect(result.recoverableErrors).toHaveLength(0);
-    expect(items.has('empty-folder')).toBe(false);
+    expect(mock.items.has('empty-folder')).toBe(false);
   });
 
-  it('removeAtoms emits ForbiddenError for a non-empty OneDrive folder', async () => {
+  it('removeAtoms refuses a non-empty OneDrive folder with a recoverable ForbiddenError', async () => {
     const repo = makeRepo();
-    // Create the folder explicitly then add a child file.
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/doc', content: { body: 'x' } }));
-    // The mock computes childCount dynamically — 'notes/doc.md' has parentPath='notes'.
-    expect(items.has('notes')).toBe(true);
-    expect(items.has('notes/doc.md')).toBe(true);
-    // Sanity: folder mock reflects child.
-    expect([...items.values()].filter(i => i.parentPath === 'notes').length).toBeGreaterThan(0);
-
     const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
     expect(result.done).toEqual({ removed: 0, skipped: 1 });
     expect(result.data).toHaveLength(0);
     expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
-    // Folder must still exist.
-    expect(items.has('notes')).toBe(true);
+    expect(mock.items.has('notes/doc.md')).toBe(true);
   });
 
   it('listAtomSummaries uses native server-side hierarchy', async () => {
@@ -456,64 +241,50 @@ describe('OneDriveStorageRepository', () => {
     const collected = await ContentiaStream.runPromiseCollect(
       repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
     );
-    const types = collected.data.reduce((acc, s) => {
-      acc[s.key] = s.type;
-      return acc;
-    }, {} as Record<string, string>);
-    expect(types).toEqual({
+    expect(Object.fromEntries(collected.data.map(s => [s.key, s.type]))).toEqual({
       'notes/a': 'object-summary',
       'notes/b': 'object-summary',
       'notes/sub': 'folder-summary',
     });
   });
 
-  it('createFolder creates a real OneDrive folder (no .keep marker)', async () => {
+  it('listings follow @odata.nextLink to the last page', async () => {
+    useDrive({ pageSize: 2 });
     const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
-    const stored = items.get('empty');
-    expect(stored?.type).toBe('folder');
-    // No `.keep` placeholder — OneDrive supports empty folders natively.
-    expect(items.has('empty/.keep')).toBe(false);
-  });
-
-  it('createFolder is idempotent (Graph 409 swallowed)', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'twice' }));
-    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'twice' }));
-    expect(items.size).toBe(1);
-  });
-
-  it('getFolder fails for a missing path', async () => {
-    const repo = makeRepo();
-    await expect(ContentiaTask.runPromise(repo.getFolder('nowhere'))).rejects.toThrow(/not found/i);
-  });
-
-  it('basePath scopes every operation', async () => {
-    const repo = makeRepo('cms');
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    for (const k of ['a', 'b', 'c', 'd', 'e']) {
+      await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }));
+    }
+    const summaries = await ContentiaStream.runPromiseCollect(
+      repo.listAtomSummaries('notes', { depth: 1, pagination: PAGE }),
     );
-    expect(items.has('cms/notes/x.md')).toBe(true);
+    expect(summaries.data.map(s => s.key)).toEqual(['notes/a', 'notes/b', 'notes/c', 'notes/d', 'notes/e']);
+    expect(summaries.done.total).toBe(5);
+  });
+
+  it('listing a missing folder completes empty with a recoverable NotFoundError', async () => {
+    const collected = await ContentiaStream.runPromiseCollect(
+      makeRepo().listAtoms('nowhere', { depth: 1, pagination: PAGE }),
+    );
+    expect(collected.data).toEqual([]);
+    expect(collected.done.total).toBe(0);
+    expect(collected.recoverableErrors).toHaveLength(1);
+    expect(collected.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+  });
+
+  it('getFolder and getAtom fail with NotFoundError for a missing path', async () => {
+    const repo = makeRepo();
+    expect(await failureOf(ContentiaTask.runPromise(repo.getFolder('nowhere')))).toBeInstanceOf(NotFoundError);
+    expect(await failureOf(ContentiaTask.runPromise(repo.getAtom('nowhere')))).toBeInstanceOf(NotFoundError);
+  });
+
+  it('basePath scopes every operation, and is created on first write', async () => {
+    const repo = makeRepo({ basePath: 'cms' });
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    expect(mock.items.get('cms')?.type).toBe('folder');
+    expect(mock.items.has('cms/notes/x.md')).toBe(true);
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/x'));
     expect(fetched.key).toBe('notes/x');
-  });
-
-  it('$batch URL format uses the path-addressed `root:/<path>:` syntax', async () => {
-    // Sniff a batch DELETE to verify the path-addressed URL syntax.
-    let lastBatchBody: { requests?: Array<{ url?: string }> } | null = null;
-    const sniff: typeof fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : (input as URL).toString();
-      if (url === `${API}/$batch` && (init?.method ?? 'GET') === 'POST') {
-        lastBatchBody = JSON.parse(init!.body as string);
-      }
-      return mockFetch(input, init);
-    };
-    const repo = makeRepo(undefined, sniff);
-    await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
-    );
-    await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a']));
-    // The DELETE sub-request URL has the colon-segment shape.
-    expect(lastBatchBody!.requests!.some(r => r.url?.startsWith('/me/drive/root:/notes/a.md:'))).toBe(true);
+    const root = await ContentiaStream.runPromiseCollect(repo.listAtomSummaries('', { depth: 1, pagination: PAGE }));
+    expect(root.data.map(s => s.key)).toEqual(['notes']);
   });
 });

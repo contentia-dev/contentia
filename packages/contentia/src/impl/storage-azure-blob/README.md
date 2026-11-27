@@ -93,7 +93,9 @@ without the SDK, or to test against a plain in-memory object.
 - **Errors.** SDK errors map to Contentia errors: `BlobNotFound`, `ContainerNotFound` and HTTP 404 →
   `NotFoundError`, 401 → `AuthenticationError`, 403 → `ForbiddenError`, 412 or `ConditionNotMet` →
   `VersionMismatchError`, 429 → `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, anything
-  else → `InternalError`.
+  else → `InternalError`. `getObject`, `getFolder` and `getAtom` fail with `NotFoundError` only when
+  nothing exists at the key. When an `exists`, `getProperties` or listing call fails, they fail with
+  that call's mapped error, and `createObject` does not upload.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full listing. Cursor
   pagination and `subscribeChanges` are not supported.
 

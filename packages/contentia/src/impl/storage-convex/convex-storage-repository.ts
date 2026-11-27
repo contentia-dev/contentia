@@ -3,12 +3,15 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  type ContentiaError,
+  ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -41,28 +44,29 @@ import type { ConvexDataSource } from './convex-datasource.js';
 /**
  * Names of the Convex functions the repository invokes. Users override
  * these to use their own module/function names. Defaults assume the
- * reference `convex/contentia.ts` module from the README.
+ * reference `convex/contentia.ts` module from the README, which also fixes
+ * each function's arguments and return value.
  */
 export interface ConvexFunctionPaths {
-  /** `query` — returns `{path, parent, name, extension, content, createdAt, updatedAt, _id} | null`. */
+  /** `query` — returns the file row (with its `revision`) or `null`. */
   readonly getFile?: string;
-  /** `query` — returns array of `{path, parent, name, extension, content?, type, ...}`. */
+  /** `query` — returns the files and folders directly inside `parent`. */
   readonly listChildren?: string;
-  /** `query` — returns `{path, parent, name, createdAt, updatedAt, _id} | null`. */
+  /** `query` — returns the folder row or `null`. */
   readonly getFolder?: string;
-  /** `query` — returns `boolean`. */
+  /** `query` — returns whether anything sits directly inside `parent`. */
   readonly hasDescendants?: string;
-  /** `mutation` — returns the created file row. Throws on duplicate. */
+  /** `mutation` — inserts a file at revision 1; `entry_already_exists` when the path is taken. */
   readonly createFile?: string;
-  /** `mutation` — returns the updated file row. */
+  /** `mutation` — updates a file and bumps its revision; `not_found` or `version_mismatch` when it can't. */
   readonly updateFile?: string;
-  /** `mutation` — returns the upserted file row. */
+  /** `mutation` — inserts a file at revision 1, or updates it and bumps its revision. */
   readonly upsertFile?: string;
-  /** `mutation` — returns `{removed: string[], missing: string[]}`. */
+  /** `mutation` — deletes files by path; returns `{ removed: string[], missing: string[] }`. */
   readonly removeFiles?: string;
-  /** `mutation` — returns the (newly-created or existing) folder row. */
+  /** `mutation` — inserts a folder row unless one exists for the path. */
   readonly upsertFolder?: string;
-  /** `mutation` — removes a folder by path. Returns `{removed: string[], missing: string[]}`. */
+  /** `mutation` — deletes an empty folder row; returns `'removed'`, `'missing'` or `'not_empty'`. */
   readonly removeFolder?: string;
 }
 
@@ -100,6 +104,13 @@ const DEFAULT_IGNORE_LIST = [
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
 
+/** Run a serializer call. A `ContentiaError` it throws is kept; anything else becomes `InternalError`. */
+const attempt = <A>(thunk: () => Promise<A>, message: string): Effect.Effect<A, ContentiaError> =>
+  Effect.tryPromise({
+    try: thunk,
+    catch: cause => (cause instanceof ContentiaError ? cause : new InternalError(message, { cause })),
+  });
+
 const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
 const splitPath = (key: string): { parent: string, name: string } => {
@@ -109,6 +120,17 @@ const splitPath = (key: string): { parent: string, name: string } => {
   return { parent: k.slice(0, last), name: k.slice(last + 1) };
 };
 
+/** `'a/b/c'` → `['a', 'a/b', 'a/b/c']`; `''` → `[]`. */
+const folderChain = (folder: string): string[] => {
+  const k = stripSlashes(folder);
+  if (k === '') return [];
+  const parts = k.split('/');
+  return parts.map((_, i) => parts.slice(0, i + 1).join('/'));
+};
+
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every(v => typeof v === 'string');
+
 interface ConvexFileRow {
   _id: string;
   _creationTime?: number;
@@ -117,6 +139,8 @@ interface ConvexFileRow {
   name: string;
   extension?: string;
   content?: string;
+  /** Write counter kept by the reference mutations: 1 on insert, +1 on every update. */
+  revision?: number;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -146,31 +170,22 @@ interface ConvexChildRow {
  * user's Convex project; this class adapts the storage contract to a fixed
  * set of those functions.
  *
- * Three idioms shape the wire format:
- *
- *  - **Named-function RPC.** Each contract method maps to one named
- *    Convex function. `getObject(key)` invokes `contentia:getFile`;
+ *  - **Named-function RPC.** Each contract method maps to named Convex
+ *    functions. `getObject(key)` invokes `contentia:getFile`;
  *    `removeAtoms(N)` invokes `contentia:removeFiles` with the full path
- *    array. The user's Convex function does the database work and
- *    returns a typed result.
+ *    array.
  *
- *  - **Transactional mutations.** Convex mutations are
- *    deterministic and transactional. The `removeAtoms` flow lives
- *    entirely inside one mutation call — the user's function loops
- *    over the path array and calls `ctx.db.delete()` in one
- *    transaction. Atomicity at the function boundary, not the wire
- *    protocol.
+ *  - **Transactional mutations.** Each mutation runs as one transaction,
+ *    so the reference functions check and write in one step: `createFile`
+ *    refuses a taken path, `updateFile` refuses a stale revision, and
+ *    `removeFolder` refuses a folder with something in it.
  *
- *  - **Reference function contract.** Users copy a reference TypeScript
- *    module (`convex/contentia.ts`, shown in the README) into their
- *    project. The function signatures are stable; the repository
- *    promises to invoke them with the documented arg shapes and
- *    consume the documented return shapes.
+ *  - **Typed failures.** The reference functions throw `ConvexError({ code })`
+ *    with a Contentia error code; the data source maps that code, never the
+ *    message, which production deployments redact.
  *
- * `removeAtoms(N)` ships as ONE mutation call with the path array as a
- * parameter. The user's `removeFiles` function returns
- * `{removed: string[], missing: string[]}` so the repository can
- * partition successes from skipped keys at the application layer.
+ * Writing an object, or a folder, also upserts a folder row for every
+ * folder above it, so listings show them.
  */
 export class ConvexStorageRepository extends StorageRepository {
   private readonly dataSource: ConvexDataSource;
@@ -251,15 +266,57 @@ export class ConvexStorageRepository extends StorageRepository {
   }
 
   /**
-   * Resolve an extension-free key to its row via one query call. The
-   * user's `contentia:getFile` function looks the row up by `(parent, name)`
-   * and returns it (or `null`).
+   * Resolve an extension-free key to its row via one `getFile` query, which
+   * looks the row up by `(parent, name)`. `null` only when the query answers
+   * `null`; a failed query fails with its mapped error.
    */
-  private async findFileRow(key: string): Promise<ConvexFileRow | null> {
+  private findFileRow(key: string): Effect.Effect<ConvexFileRow | null, ContentiaError> {
     const { parent, name } = splitPath(this.stripExtension(key));
-    const r = await this.dataSource.query<ConvexFileRow | null>(this.functions.getFile, { parent, name });
-    if (Result.isFailure(r)) return null;
-    return r.success;
+    return liftResult(this.dataSource.query<ConvexFileRow | null>(this.functions.getFile, { parent, name }));
+  }
+
+  private findFolderRow(path: string): Effect.Effect<ConvexFolderRow | null, ContentiaError> {
+    return liftResult(this.dataSource.query<ConvexFolderRow | null>(this.functions.getFolder, { path }));
+  }
+
+  private hasDescendants(parent: string): Effect.Effect<boolean, ContentiaError> {
+    return liftResult(this.dataSource.query<boolean>(this.functions.hasDescendants, { parent }));
+  }
+
+  /** Upsert a folder row for `folder` and every folder above it, top down, one mutation each. */
+  private ensureFolders(folder: string): Effect.Effect<void, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const now = new Date().toISOString();
+      for (const path of folderChain(folder)) {
+        yield* liftResult(this.dataSource.mutation(this.functions.upsertFolder, {
+          path,
+          ...splitPath(path),
+          createdAt: now,
+          updatedAt: now,
+        }));
+      }
+    });
+  }
+
+  private toObject(key: string, row: ConvexFileRow): Effect.Effect<StorageObject, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const extension = row.extension ?? this.defaultFileExtension;
+      const content = yield* attempt(
+        () => this.deserialize(extension, row.content ?? ''),
+        `Could not deserialize Convex file ${key}`,
+      );
+      return {
+        type: 'object',
+        key: stripSlashes(key),
+        createdAt: row.createdAt ?? new Date(row._creationTime ?? 0).toISOString(),
+        updatedAt: row.updatedAt ?? row.createdAt ?? new Date(row._creationTime ?? 0).toISOString(),
+        content,
+        metadata: {
+          extension,
+          ...(typeof row.revision === 'number' ? { revisionId: String(row.revision) } : {}),
+        },
+      } satisfies StorageObject;
+    });
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -267,21 +324,11 @@ export class ConvexStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const row = yield* Effect.promise(() => this.findFileRow(key));
+        const row = yield* this.findFileRow(key);
         if (!row) {
           return yield* Effect.fail(new NotFoundError(`Convex file not found: ${key}`));
         }
-        const extension = row.extension ?? this.defaultFileExtension;
-        const content = yield* Effect.promise(() => this.deserialize(extension, row.content ?? ''));
-        return {
-          type: 'object',
-          key: stripSlashes(key),
-          createdAt: row.createdAt ?? new Date(row._creationTime ?? 0).toISOString(),
-          updatedAt: row.updatedAt ?? row.createdAt ?? new Date(row._creationTime ?? 0).toISOString(),
-          content,
-          // Convex auto-generates `_id` (a short opaque ID) — surface as revisionId.
-          metadata: { extension, revisionId: row._id },
-        } satisfies StorageObject;
+        return yield* this.toObject(key, row);
       })
     );
   }
@@ -291,19 +338,14 @@ export class ConvexStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(key);
         if (k === '') {
-          // Root — succeed if anything exists in the deployment. Use hasDescendants(parent='')
-          // to probe.
-          const any = yield* liftResult(this.dataSource.query<boolean>(this.functions.hasDescendants, { parent: '' }));
-          if (!any) {
+          // Root — succeed if anything exists in the deployment.
+          if (!(yield* this.hasDescendants(''))) {
             return yield* Effect.fail(new NotFoundError('Convex root folder is empty'));
           }
           const now = new Date().toISOString();
           return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
         }
-        const explicit = yield* liftResult(this.dataSource.query<ConvexFolderRow | null>(
-          this.functions.getFolder,
-          { path: k },
-        ));
+        const explicit = yield* this.findFolderRow(k);
         if (explicit) {
           return {
             type: 'folder',
@@ -312,12 +354,8 @@ export class ConvexStorageRepository extends StorageRepository {
             updatedAt: explicit.updatedAt ?? new Date(explicit._creationTime ?? 0).toISOString(),
           } satisfies Folder;
         }
-        // Implicit folder — any descendant?
-        const implicit = yield* liftResult(this.dataSource.query<boolean>(
-          this.functions.hasDescendants,
-          { parent: k },
-        ));
-        if (implicit) {
+        // A folder with no row of its own still exists while something sits in it.
+        if (yield* this.hasDescendants(k)) {
           const now = new Date().toISOString();
           return { type: 'folder', key: k, createdAt: now, updatedAt: now } satisfies Folder;
         }
@@ -329,11 +367,10 @@ export class ConvexStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.findFileRow(key));
-        if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        const file = yield* this.findFileRow(key);
+        if (file) return yield* this.toObject(key, file);
+        // Fails with NotFoundError when the key is neither a file nor a folder.
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -344,7 +381,7 @@ export class ConvexStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.findFileRow(create.key));
+        const existing = yield* this.findFileRow(create.key);
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -355,9 +392,15 @@ export class ConvexStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* attempt(
+          () => this.serialize(extension, create.content),
+          `Could not serialize Convex file ${create.key}`,
+        );
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const now = new Date().toISOString();
+        yield* this.ensureFolders(parent);
+        // `createFile` checks the path again inside its transaction, so a concurrent
+        // create of the same key fails with `entry_already_exists`.
         yield* liftResult(this.dataSource.mutation(this.functions.createFile, {
           path: this.filePath(create.key, extension),
           parent,
@@ -375,17 +418,31 @@ export class ConvexStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileRow(update.key));
+        const existing = yield* this.findFileRow(update.key);
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`Convex file not found: ${update.key}`));
         }
+        const expected = update.metadata?.revisionId;
+        const current = typeof existing.revision === 'number' ? String(existing.revision) : undefined;
+        if (expected !== undefined && expected !== current) {
+          return yield* Effect.fail(
+            new VersionMismatchError(`Convex file ${update.key} is at revision ${current}, not ${expected}`),
+          );
+        }
         if (update.content) {
+          const content = update.content;
           const extension = existing.extension ?? this.defaultFileExtension;
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
+          const serialized = yield* attempt(
+            () => this.serialize(extension, content),
+            `Could not serialize Convex file ${update.key}`,
+          );
+          // `updateFile` compares `expectedRevision` inside its transaction, so a write
+          // that lands between the read above and this call fails with `version_mismatch`.
           yield* liftResult(this.dataSource.mutation(this.functions.updateFile, {
             path: existing.path,
             content: serialized,
             updatedAt: new Date().toISOString(),
+            ...(expected === undefined ? {} : { expectedRevision: Number(expected) }),
           }));
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
@@ -396,13 +453,15 @@ export class ConvexStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileRow(create.key));
+        const existing = yield* this.findFileRow(create.key);
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
-        const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+        const content = create.content;
+        const serialized = content
+          ? yield* attempt(() => this.serialize(extension, content), `Could not serialize Convex file ${create.key}`)
           : '';
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const now = new Date().toISOString();
+        yield* this.ensureFolders(parent);
         yield* liftResult(this.dataSource.mutation(this.functions.upsertFile, {
           path: this.filePath(create.key, extension),
           parent,
@@ -422,101 +481,100 @@ export class ConvexStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(folderCreate.key);
         if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
-        const { parent, name } = splitPath(k);
-        const now = new Date().toISOString();
-        yield* liftResult(this.dataSource.mutation(this.functions.upsertFolder, {
-          path: k,
-          parent,
-          name,
-          createdAt: now,
-          updatedAt: now,
-        }));
+        yield* this.ensureFolders(k);
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
     );
   }
 
   /**
-   * `removeAtoms(N)` ships as ONE mutation call with the full path array.
-   * The user's `contentia:removeFiles` function processes the array inside
-   * one transaction and returns `{removed: string[], missing: string[]}`.
-   *
-   * Atomicity comes from the Convex function's transactional execution,
-   * not from the wire protocol: the client supplies the array and the
-   * user-written function defines the iteration.
+   * Every key is resolved before anything is deleted, and a failed lookup
+   * fails the whole call. All files then go to ONE `removeFiles` mutation,
+   * and its `{ removed, missing }` report decides what was removed. Each
+   * folder goes to `removeFolder`, which deletes it only when it is empty,
+   * in the same transaction as the check.
    */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
         const cleanKeys = keys.map(s => stripSlashes(s)).filter(s => s !== '');
         const skipped0 = keys.length - cleanKeys.length;
-        if (cleanKeys.length === 0) {
-          for (let i = 0; i < skipped0; i++) {
-            yield* emit.recoverableError(new BadRequestError('Refusing to delete empty key'));
+        for (let i = 0; i < skipped0; i++) {
+          yield* emit.recoverableError(new BadRequestError('Refusing to delete empty key'));
+        }
+        if (cleanKeys.length === 0) return { removed: 0, skipped: skipped0 };
+
+        // ── Resolve every key: file, folder row, folder with no row but children, or nothing.
+        const files: Array<{ key: string, path: string }> = [];
+        const folders: Array<{ key: string, path: string }> = [];
+        const nonEmptyFolders: string[] = [];
+        const missing: string[] = [];
+        for (const k of cleanKeys) {
+          const fileRow = yield* this.findFileRow(k);
+          if (fileRow) {
+            files.push({ key: k, path: fileRow.path });
+            continue;
           }
-          return { removed: 0, skipped: skipped0 };
+          const folderRow = yield* this.findFolderRow(k);
+          if (folderRow) folders.push({ key: k, path: folderRow.path });
+          else if (yield* this.hasDescendants(k)) nonEmptyFolders.push(k);
+          else missing.push(k);
         }
 
-        // ── Round-trip 1: resolve every key — first as a file, then as a
-        // folder for any key that isn't a file.
-        const resolved = yield* Effect.promise(async () => {
-          const out: Array<{
-            key: string,
-            fileRow: ConvexFileRow | null,
-            folderRow: ConvexFolderRow | null,
-          }> = [];
-          for (const k of cleanKeys) {
-            const fileRow = await this.findFileRow(k);
-            let folderRow: ConvexFolderRow | null = null;
-            if (!fileRow) {
-              const r = await this.dataSource.query<ConvexFolderRow | null>(
-                this.functions.getFolder,
-                { path: k },
-              );
-              // Treat query failures the same as not-found — the error will
-              // surface as a NotFoundError below so the caller can see it.
-              folderRow = Result.isSuccess(r) ? (r.success as ConvexFolderRow | null) : null;
-            }
-            out.push({ key: k, fileRow, folderRow });
-          }
-          return out;
-        });
+        let removed = 0;
 
-        const fileItems = resolved.filter(r => r.fileRow !== null) as Array<
-          { key: string, fileRow: ConvexFileRow, folderRow: null }
-        >;
-        const folderItems = resolved.filter(r => r.fileRow === null && r.folderRow !== null) as Array<
-          { key: string, fileRow: null, folderRow: ConvexFolderRow }
-        >;
-        const notFound = resolved.filter(r => r.fileRow === null && r.folderRow === null);
-
-        // ── Round-trip 2a: ONE mutation call for all file paths.
-        if (fileItems.length > 0) {
-          const paths = fileItems.map(f => f.fileRow.path);
-          yield* liftResult(this.dataSource.mutation<{ removed: string[], missing: string[] }>(
+        // ── ONE mutation for every file path. Only paths it reports as removed count.
+        if (files.length > 0) {
+          const report = yield* liftResult(this.dataSource.mutation<unknown>(
             this.functions.removeFiles,
-            { paths },
+            { paths: files.map(f => f.path) },
           ));
+          const { removed: removedPaths, missing: missingPaths } = (report ?? {}) as Record<string, unknown>;
+          if (!isStringArray(removedPaths) || !isStringArray(missingPaths)) {
+            return yield* Effect.fail(
+              new InternalError(
+                `${this.functions.removeFiles} did not return { removed: string[], missing: string[] }`,
+              ),
+            );
+          }
+          const removedSet = new Set(removedPaths);
+          for (const f of files) {
+            if (removedSet.has(f.path)) {
+              removed += 1;
+              yield* emit.data(f.key);
+            } else {
+              missing.push(f.key);
+            }
+          }
         }
 
-        // ── Round-trip 2b: ONE mutation call per folder key (folders are
-        // removed individually because the reference mutation takes a
-        // single path, not a batch — consistent with Convex's per-document
-        // delete semantics and the fact that folder removals should check
-        // for descendants).
-        for (const fi of folderItems) {
-          yield* liftResult(this.dataSource.mutation<{ removed: string[], missing: string[] }>(
+        // ── One mutation per folder; it refuses a folder that is not empty.
+        for (const folder of folders) {
+          const outcome = yield* liftResult(this.dataSource.mutation<unknown>(
             this.functions.removeFolder,
-            { path: fi.folderRow.path },
+            { path: folder.path },
           ));
+          if (outcome === 'removed') {
+            removed += 1;
+            yield* emit.data(folder.key);
+          } else if (outcome === 'not_empty') {
+            nonEmptyFolders.push(folder.key);
+          } else if (outcome === 'missing') {
+            missing.push(folder.key);
+          } else {
+            return yield* Effect.fail(
+              new InternalError(`${this.functions.removeFolder} did not return 'removed', 'missing' or 'not_empty'`),
+            );
+          }
         }
 
-        for (const f of fileItems) yield* emit.data(f.key);
-        for (const fi of folderItems) yield* emit.data(fi.key);
-        for (const m of notFound) {
-          yield* emit.recoverableError(new NotFoundError(`Convex atom not found: ${m.key}`));
+        for (const k of nonEmptyFolders) {
+          yield* emit.recoverableError(new ForbiddenError(`Cannot remove non-empty folder: ${k}`));
         }
-        return { removed: fileItems.length + folderItems.length, skipped: skipped0 + notFound.length };
+        for (const k of missing) {
+          yield* emit.recoverableError(new NotFoundError(`Convex atom not found: ${k}`));
+        }
+        return { removed, skipped: skipped0 + nonEmptyFolders.length + missing.length };
       })
     );
   }
@@ -554,7 +612,7 @@ export class ConvexStorageRepository extends StorageRepository {
     );
   }
 
-  /** One `query` call to `contentia:listChildren` — returns mixed files + folders. */
+  /** One `query` call to `contentia:listChildren` per folder level — returns mixed files + folders. */
   private collectFilteredSummaries(
     folderKey: string,
     options: ListAtomsOptions,

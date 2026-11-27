@@ -54,16 +54,18 @@ UI or with a migration before pointing the repository at it:
 
 ## Operations
 
-| Operation                    | PocketBase requests                                                                                          |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `getObject('hello')`         | one lookup: `type="file" && parent="" && (name="hello.md" \|\| name="hello.json" \|\| ...)`                  |
-| `getFolder('notes')`         | one lookup: `type="folder" && path="notes"`                                                                  |
-| `listAtomSummaries('notes')` | a folder lookup (skipped at the root), then a list with `parent="notes"` per level                           |
-| `createObject`               | duplicate check, a lookup and possibly a `POST` per ancestor folder, one `POST`; no read-back                |
-| `updateObject`               | lookup, one `PATCH /records/<id>`, read-back                                                                 |
-| `removeAtoms`, per key       | lookup by `path`, then a children check (folders) or an object lookup (objects), then `DELETE /records/<id>` |
+| Operation                    | PocketBase requests                                                                                       |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `getObject('hello')`         | one lookup: `type="file" && parent="" && (name="hello.md" \|\| name="hello.json" \|\| ...)`               |
+| `getFolder('notes')`         | one lookup: `type="folder" && path="notes"`                                                               |
+| `listAtomSummaries('notes')` | a folder lookup (skipped at the root), then a list with `parent="notes"` per level                        |
+| `createObject`               | duplicate check, a lookup and possibly a `POST` per ancestor folder, one `POST`; no read-back             |
+| `updateObject`               | lookup, one `PATCH /records/<id>`, read-back                                                              |
+| `removeAtoms`, per key       | lookup by `path`, then a child check (folders) or an object lookup (objects), then `DELETE /records/<id>` |
 
-Lists drain every page (`page`/`perPage`, 500 per page) before the repository slices them.
+Lists drain every page (`page`/`perPage`, 500 per page) before the repository slices them. Lookups,
+including the check for whether a folder has children, ask for one record with `perPage=1` and
+`skipTotal=1`, so each is one request and PocketBase skips the count query.
 
 The exported `escapePbFilterValue` quotes a value for PocketBase's filter syntax:
 
@@ -83,8 +85,12 @@ escapePbFilterValue(`hello "world"`);
 - **Deletes.** `removeAtoms` refuses the root and non-empty folders with a recoverable
   `ForbiddenError`, and reports missing keys as skipped with a recoverable `NotFoundError`. A
   `DELETE` that answers 404 counts as done.
-- **No optimistic concurrency.** `metadata.revisionId` is the record's `updated` timestamp, but
-  PocketBase's `PATCH` takes no precondition, so updates are last-writer-wins.
+- **Revisions.** `metadata.revisionId` is the record's `updated` timestamp plus a fingerprint of its
+  content, so it changes whenever the content does, even for two writes in the same millisecond
+  (`updated` has millisecond resolution). Pass it back in `updateObject`'s `metadata.revisionId` and
+  the update fails with `VersionMismatchError` if the record changed since. PocketBase's `PATCH`
+  takes no precondition, so the repository compares before it writes: a write that lands between
+  that read and the `PATCH` still wins.
 - **Text only.** Content is stored as serialized text in the `content` field. The PocketBase files
   API is not used.
 - **Capabilities.** Pagination is in-memory offset/page slicing. Cursor pagination and
@@ -101,3 +107,4 @@ escapePbFilterValue(`hello "world"`);
 | 429           | `TooManyRequestsError`    |
 | 5xx           | `ServiceUnavailableError` |
 | other non-2xx | `InternalError`           |
+| non-JSON 2xx  | `InternalError`           |

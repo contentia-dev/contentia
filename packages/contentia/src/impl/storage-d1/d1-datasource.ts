@@ -3,9 +3,9 @@ import * as Result from 'effect/Result';
 import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
-  NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
 } from 'contentia/core';
@@ -46,19 +46,35 @@ const safeText = async (response: Response): Promise<string> => {
   }
 };
 
-const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
-  let detail = '';
+/** SQLite reports a duplicate key as `UNIQUE constraint failed: …`; D1 passes that text on. */
+const isUniqueViolation = (message: string): boolean => /UNIQUE constraint failed/i.test(message);
+
+const messagesOf = (body: string): string => {
   try {
     const parsed = JSON.parse(body) as { errors?: Array<{ message?: string }> };
-    if (parsed.errors?.length) detail = `: ${parsed.errors.map(e => e.message).filter(Boolean).join('; ')}`;
-  } catch { /* not JSON */ }
+    return parsed.errors?.map(e => e.message).filter(Boolean).join('; ') ?? '';
+  } catch {
+    return '';
+  }
+};
+
+const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
+  const messages = messagesOf(body);
+  const detail = messages ? `: ${messages}` : '';
+  if (isUniqueViolation(messages)) {
+    return Result.fail(new EntryAlreadyExistsError(`Cloudflare D1 unique constraint failed for ${context}${detail}`));
+  }
   switch (status) {
     case 401:
       return Result.fail(new AuthenticationError(`Cloudflare D1 authentication failed for ${context}${detail}`));
     case 403:
       return Result.fail(new ForbiddenError(`Cloudflare D1 access denied for ${context}${detail}`));
     case 404:
-      return Result.fail(new NotFoundError(`Cloudflare D1 resource not found: ${context}`));
+      // Keys never travel in the URL, so a 404 means the account, database or
+      // endpoint doesn't exist, not that a row is missing.
+      return Result.fail(
+        new InternalError(`Cloudflare D1 database or endpoint not found for ${context}${detail}; check the ids`),
+      );
     case 429:
       return Result.fail(new TooManyRequestsError(`Cloudflare D1 rate-limited request for ${context}`));
     case 503:
@@ -74,16 +90,18 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
 /**
  * Talks the [Cloudflare D1 REST API](https://developers.cloudflare.com/d1/platform/client-api/)
  * over `fetch`. The API endpoint accepts a SQL string + positional parameter
- * array and returns a JSON envelope: `{success, result: [{results, success,
- * meta}]}`. This datasource normalizes that surface into two methods:
+ * array and returns a JSON envelope:
+ * `{success, result: [{results, success, meta}]}`. This datasource
+ * normalizes that surface into two methods:
  *
  * - `query(sql, params)` — returns the rows.
  * - `execute(sql, params)` — returns `{rowsAffected}`. Use for `INSERT` /
  *   `UPDATE` / `DELETE` / `CREATE TABLE`.
  *
- * Errors are mapped onto the Contentia error hierarchy. Cloudflare returns
- * `success: false` with details inside `errors[]` for SQL-level problems —
- * those land as `InternalError` so callers can inspect the underlying cause.
+ * Errors are mapped onto the Contentia error hierarchy. Cloudflare reports
+ * SQL-level problems in `errors[]` (with `success: false`): a unique
+ * constraint violation lands as `EntryAlreadyExistsError`, anything else as
+ * `InternalError` carrying the upstream message.
  */
 export class D1DataSource {
   private readonly fetchImpl: typeof fetch;
@@ -140,7 +158,7 @@ export class D1DataSource {
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), sql.slice(0, 80));
 
-    const data = (await response.json()) as {
+    let data: {
       success: boolean,
       errors?: Array<{ message?: string }>,
       result?: Array<{
@@ -149,8 +167,16 @@ export class D1DataSource {
         meta?: { rows_written?: number, changes?: number },
       }>,
     };
+    try {
+      data = (await response.json()) as typeof data;
+    } catch (cause) {
+      return Result.fail(new InternalError('Cloudflare D1 returned an unreadable response', { cause }));
+    }
     if (!data.success) {
-      const message = data.errors?.map(e => e.message).filter(Boolean).join('; ') ?? 'unknown D1 error';
+      const message = data.errors?.map(e => e.message).filter(Boolean).join('; ') || 'unknown D1 error';
+      if (isUniqueViolation(message)) {
+        return Result.fail(new EntryAlreadyExistsError(`Cloudflare D1 unique constraint failed: ${message}`));
+      }
       return Result.fail(new InternalError(`Cloudflare D1 query failed: ${message}`));
     }
     const first = data.result?.[0];

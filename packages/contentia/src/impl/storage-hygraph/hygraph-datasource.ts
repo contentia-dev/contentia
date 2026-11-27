@@ -14,7 +14,7 @@ import {
 export const TYPE_FILE_MODEL = 'ContentiaObject' as const;
 export const TYPE_FOLDER_MODEL = 'ContentiaFolder' as const;
 
-/** Hygraph publication stages. The repository reads/writes `DRAFT` by default. */
+/** Hygraph publication stages. The repository reads `DRAFT` by default. */
 export type HygraphStage = 'DRAFT' | 'PUBLISHED';
 
 /** Auth for the Hygraph GraphQL Content API. */
@@ -37,7 +37,10 @@ export interface HygraphDataSourceOptions {
   readonly auth: HygraphAuth;
   /** Custom `fetch` — useful for tests and non-standard runtimes. */
   readonly fetch?: typeof fetch;
-  /** Stage to read from and write to. Defaults to `DRAFT`. */
+  /**
+   * Stage to read from. Defaults to `DRAFT`. Hygraph mutations only change
+   * `DRAFT`; with `PUBLISHED`, the repository publishes every entry it writes.
+   */
   readonly stage?: HygraphStage;
 }
 
@@ -83,8 +86,8 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
 /**
  * Talks the [Hygraph GraphQL Content API](https://hygraph.com/docs/api-reference/content-api/queries)
  * over `fetch`. Both reads and writes go through the single `endpoint` URL
- * with the standard GraphQL request envelope: `{query, variables,
- * operationName?}`.
+ * with the standard GraphQL request envelope:
+ * `{query, variables, operationName?}`.
  *
  * Hygraph is **schema-aware** — content models you define in the Hygraph
  * project show up as typed GraphQL fields. This repository assumes two
@@ -150,7 +153,12 @@ export class HygraphDataSource {
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), operationName ?? 'graphql');
 
-    const envelope = (await response.json()) as HygraphResponse<T>;
+    let envelope: HygraphResponse<T>;
+    try {
+      envelope = (await response.json()) as HygraphResponse<T>;
+    } catch (cause) {
+      return Result.fail(new InternalError('Hygraph returned a body that is not JSON', { cause }));
+    }
     if (envelope.errors && envelope.errors.length > 0) {
       const msg = envelope.errors.map(e => e.message).join('; ');
       return Result.fail(new InternalError(`Hygraph GraphQL errors: ${msg}`));

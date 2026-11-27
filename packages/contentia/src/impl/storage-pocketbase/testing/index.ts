@@ -7,16 +7,22 @@ import { PocketBaseStorageRepository } from '../pocketbase-storage-repository.js
 // gets a fully isolated record store.
 // ---------------------------------------------------------------------------
 
-interface PbRecord {
+export interface PbRecord {
   id: string;
   collectionName: string;
   created: string;
   updated: string;
+  parent?: string;
+  name?: string;
+  path?: string;
+  type?: string;
+  extension?: string;
+  content?: string;
   [key: string]: unknown;
 }
 
-const COLLECTION = 'contentia_storage';
-const URL_BASE = 'https://mock.pb.contract.test';
+export const COLLECTION = 'contentia_storage';
+export const URL_BASE = 'https://mock.pb.test';
 
 type Expr =
   | { kind: 'cmp', field: string, op: '=' | '!=', value: string }
@@ -110,14 +116,24 @@ const evalExpr = (expr: Expr, record: PbRecord): boolean => {
   return expr.op === '=' ? lhs === expr.value : lhs !== expr.value;
 };
 
-const matchFilter = (filter: string, record: PbRecord): boolean => {
+export const matchFilter = (filter: string, record: PbRecord): boolean => {
   if (filter === '') return true;
   const parsed = new FilterParser(filter).parse();
   return evalExpr(parsed, record);
 };
 
-const createMockPb = () => {
+/**
+ * In-memory PocketBase collection behind a `fetch`. Lists page by
+ * `page`/`perPage` and report `totalItems: -1, totalPages: -1` under
+ * `skipTotal`, as the real API does. Every request is recorded in
+ * `requests`. `created`/`updated` come from `now`, at millisecond
+ * resolution like PocketBase's autodate fields, so two writes in the same
+ * millisecond get the same `updated`.
+ */
+export const createMockPb = (options: { now?: () => Date } = {}) => {
+  const now = options.now ?? (() => new Date());
   const records = new Map<string, PbRecord>();
+  const requests: Array<{ method: string, url: URL }> = [];
   let idCounter = 0;
   const newId = (): string => `r${(++idCounter).toString().padStart(14, '0')}`;
 
@@ -127,6 +143,7 @@ const createMockPb = () => {
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
     const method = (init?.method ?? 'GET').toUpperCase();
+    requests.push({ method, url });
     const prefix = `/api/collections/${COLLECTION}/records`;
     if (!url.pathname.startsWith(prefix)) return new Response('not found', { status: 404 });
     const tail = url.pathname.slice(prefix.length);
@@ -143,20 +160,21 @@ const createMockPb = () => {
       }
       const start = (page - 1) * perPage;
       const items = matched.slice(start, start + perPage);
+      const skipTotal = ['1', 'true'].includes(url.searchParams.get('skipTotal') ?? '');
       return json({
         items,
         page,
         perPage,
-        totalItems: matched.length,
-        totalPages: Math.max(1, Math.ceil(matched.length / perPage)),
+        totalItems: skipTotal ? -1 : matched.length,
+        totalPages: skipTotal ? -1 : Math.max(1, Math.ceil(matched.length / perPage)),
       });
     }
 
     if (tail === '' && method === 'POST') {
       const body = JSON.parse((init?.body as string) ?? '{}') as Record<string, unknown>;
       const id = newId();
-      const now = new Date().toISOString();
-      const record: PbRecord = { id, collectionName: COLLECTION, created: now, updated: now, ...body };
+      const stamp = now().toISOString();
+      const record: PbRecord = { id, collectionName: COLLECTION, created: stamp, updated: stamp, ...body };
       records.set(id, record);
       return json(record);
     }
@@ -172,11 +190,14 @@ const createMockPb = () => {
       if (method === 'PATCH') {
         if (!existing) return json({ message: 'not found' }, { status: 404 });
         const body = JSON.parse((init?.body as string) ?? '{}') as Record<string, unknown>;
-        const updated: PbRecord = { ...existing, ...body, updated: new Date().toISOString() };
+        const updated: PbRecord = { ...existing, ...body, updated: now().toISOString() };
         records.set(id, updated);
         return json(updated);
       }
       if (method === 'DELETE') {
+        if (!existing) {
+          return json({ status: 404, message: "The requested resource wasn't found.", data: {} }, { status: 404 });
+        }
         records.delete(id);
         return new Response(null, { status: 204 });
       }
@@ -185,7 +206,7 @@ const createMockPb = () => {
     return new Response(`{"unhandled":"${method} ${url.pathname}"}`, { status: 501 });
   };
 
-  return fetchImpl;
+  return { records, requests, fetch: fetchImpl };
 };
 
 const serializerRegistry = {
@@ -200,11 +221,11 @@ export const pocketbaseContractCase: StorageContractCase = {
   name: 'PocketBaseStorageRepository',
   missingFolderBehavior: 'warning',
   async makeRepo(): Promise<PocketBaseStorageRepository> {
-    const fetchImpl = createMockPb();
+    const mock = createMockPb();
     return new PocketBaseStorageRepository({
       url: URL_BASE,
       auth: { token: 'pb-contract-jwt' },
-      fetch: fetchImpl,
+      fetch: mock.fetch,
       serializerRegistry: serializerRegistry as never,
       defaultFileExtension: 'json',
     });

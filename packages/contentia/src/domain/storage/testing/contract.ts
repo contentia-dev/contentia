@@ -1,4 +1,4 @@
-import { ContentiaStream } from 'contentia/core';
+import { ContentiaStream, NotFoundError } from 'contentia/core';
 import type { Atom, AtomSummary, Folder, StorageObject } from 'contentia/storage';
 import type { StorageRepository } from 'contentia/storage';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -56,6 +56,20 @@ export interface StorageContractCase {
 }
 
 const DEFAULT_PAGINATION = { offset: 0, limit: 100 };
+
+/** The error a task fails with; fails the test when the task succeeds. */
+const failureOf = async (task: PromiseLike<unknown>): Promise<unknown> => {
+  try {
+    await task;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected the task to fail, and it succeeded');
+};
+
+const expectNotFound = (error: unknown): void => {
+  expect((error as { code?: unknown }).code).toBe(NotFoundError.CODE);
+};
 
 export function runStorageRepositoryContract(testCase: StorageContractCase): void {
   const { name, makeRepo, teardown, skip = [] } = testCase;
@@ -129,6 +143,18 @@ export function runStorageRepositoryContract(testCase: StorageContractCase): voi
     });
 
     // --- createFolder then getFolder ---
+    itOrSkip('updateObject')('updateObject: a revisionId changes when the content changes', async () => {
+      const key = `contract-test/update-revision-${Date.now()}`;
+      const created: StorageObject = await repo.createObject({ key, type: 'object', content: { rev: 1 } });
+      const updated: StorageObject = await repo.updateObject({ key, content: { rev: 2 } });
+      // A backend may not report revisions; one that does must report a new
+      // one, or callers can't use it to detect a concurrent change.
+      if (created.metadata?.revisionId !== undefined) {
+        expect(updated.metadata?.revisionId).toBeDefined();
+        expect(updated.metadata?.revisionId).not.toBe(created.metadata.revisionId);
+      }
+    });
+
     itOrSkip('createFolder')('createFolder then getFolder: returns the folder', async () => {
       const key = `contract-test/folder-${Date.now()}`;
       const created: Folder = await repo.createFolder({ key, type: 'folder' });
@@ -260,6 +286,32 @@ export function runStorageRepositoryContract(testCase: StorageContractCase): voi
     });
 
     // --- removeAtoms removes keys ---
+    it('getObject on a missing key: fails with NotFoundError', async () => {
+      expectNotFound(await failureOf(repo.getObject(`contract-test/missing-object-${Date.now()}`)));
+    });
+
+    itOrSkip('getAtom')('getAtom on a missing key: fails with NotFoundError', async () => {
+      expectNotFound(await failureOf(repo.getAtom(`contract-test/missing-atom-${Date.now()}`)));
+    });
+
+    itOrSkip('listAtomSummaries')(
+      'createObject at a nested key: listings show the folders above it',
+      async () => {
+        const prefix = `contract-test/implicit-folders-${Date.now()}`;
+        await repo.createObject({ key: `${prefix}/a/b/leaf`, type: 'object', content: { deep: true } });
+
+        const top = await repo.listAtomSummaries(prefix, { depth: 1, pagination: DEFAULT_PAGINATION }).collect();
+        expect((top.items as AtomSummary[]).map(s => s.key)).toContain(`${prefix}/a`);
+
+        const middle = await repo.listAtomSummaries(`${prefix}/a`, { depth: 1, pagination: DEFAULT_PAGINATION })
+          .collect();
+        expect((middle.items as AtomSummary[]).map(s => s.key)).toContain(`${prefix}/a/b`);
+
+        const folder: Folder = await repo.getFolder(`${prefix}/a`);
+        expect(folder.key).toBe(`${prefix}/a`);
+      },
+    );
+
     itOrSkip('removeAtoms')('removeAtoms: removes keys and reports removed > 0', async () => {
       const key1 = `contract-test/remove-${Date.now()}-1`;
       const key2 = `contract-test/remove-${Date.now()}-2`;

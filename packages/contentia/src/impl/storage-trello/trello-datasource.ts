@@ -41,10 +41,13 @@ import {
 //      and uses card names for file leaves.
 //
 //   5. **`dateLastActivity` as the change timestamp.** Trello sets
-//      this server-side on every card mutation; the repository uses it
-//      as the revision identifier.
+//      this server-side on card activity; the repository derives the
+//      revision identifier from it and the card's `desc`.
 
 const DEFAULT_API_URL = 'https://api.trello.com/1';
+
+/** Trello returns at most 1000 cards per request; more take `before` paging. */
+const CARDS_PAGE_SIZE = 1000;
 
 export interface TrelloAuth {
   /** Trello API key — provisioned at https://trello.com/app-key. */
@@ -113,11 +116,19 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
   }
 };
 
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed(await response.json() as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`Trello returned a body that is not JSON for ${context}`, { cause }));
+  }
+};
+
 /**
  * Talks the Trello REST API over `fetch`. Six endpoints carry the work:
  *
  *  - `GET    /1/boards/{id}/lists`       — enumerate non-archived lists
- *  - `GET    /1/lists/{id}/cards`        — enumerate cards in a list
+ *  - `GET    /1/lists/{id}/cards`        — enumerate cards in a list, 1000 per page
  *  - `POST   /1/lists`                   — create a list
  *  - `POST   /1/cards`                   — create a card
  *  - `PUT    /1/cards/{id}`              — update a card (desc, name, pos, …)
@@ -163,23 +174,40 @@ export class TrelloDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Trello unreachable', { cause }));
     }
-    if (!response.ok) {
-      return errorForResponse(response.status, await safeText(response), `lists in board ${this.boardId}`);
-    }
-    return Result.succeed(await response.json() as TrelloList[]);
+    const context = `lists in board ${this.boardId}`;
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
+    return readJson<TrelloList[]>(response, context);
   }
 
-  /** Enumerate cards in a list — only non-archived cards by default. */
+  /**
+   * Every open card in a list. Trello returns at most 1000 cards per request,
+   * newest first; further pages are read with `before` set to the oldest card
+   * id seen so far, until a page comes back short.
+   */
   async listListCards(listId: string): Promise<ContentiaResult<TrelloCard[]>> {
-    const url = `${this.apiUrl}/lists/${encodeURIComponent(listId)}/cards?filter=open`;
-    let response: Response;
-    try {
-      response = await this.request('GET', url);
-    } catch (cause) {
-      return Result.fail(new ServiceUnavailableError('Trello unreachable', { cause }));
+    const byId = new Map<string, TrelloCard>();
+    let before: string | undefined;
+    for (;;) {
+      const url = `${this.apiUrl}/lists/${encodeURIComponent(listId)}/cards?filter=open&limit=${CARDS_PAGE_SIZE}`
+        + (before ? `&before=${encodeURIComponent(before)}` : '');
+      let response: Response;
+      try {
+        response = await this.request('GET', url);
+      } catch (cause) {
+        return Result.fail(new ServiceUnavailableError('Trello unreachable', { cause }));
+      }
+      const context = `cards in list ${listId}`;
+      if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
+      const page = await readJson<TrelloCard[]>(response, context);
+      if (Result.isFailure(page)) return Result.fail(page.failure);
+      const fresh = page.success.filter(card => !byId.has(card.id));
+      for (const card of fresh) byId.set(card.id, card);
+      if (page.success.length < CARDS_PAGE_SIZE || fresh.length === 0) {
+        return Result.succeed([...byId.values()].sort((a, b) => a.pos - b.pos));
+      }
+      // Trello ids start with their creation time, so the smallest is the oldest.
+      before = fresh.reduce((oldest, card) => (card.id < oldest ? card.id : oldest), fresh[0]!.id);
     }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), `cards in list ${listId}`);
-    return Result.succeed(await response.json() as TrelloCard[]);
   }
 
   /** Get a single card by id. `null` on 404. */
@@ -192,7 +220,7 @@ export class TrelloDataSource {
     }
     if (response.status === 404) return Result.succeed(null);
     if (!response.ok) return errorForResponse(response.status, await safeText(response), `card ${cardId}`);
-    return Result.succeed(await response.json() as TrelloCard);
+    return readJson<TrelloCard>(response, `card ${cardId}`);
   }
 
   /** Create a list in the board. Returns the new list object. */
@@ -214,7 +242,7 @@ export class TrelloDataSource {
       return Result.fail(new ServiceUnavailableError('Trello unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), `create list ${name}`);
-    return Result.succeed(await response.json() as TrelloList);
+    return readJson<TrelloList>(response, `create list ${name}`);
   }
 
   /** Create a card in a list. */
@@ -238,7 +266,7 @@ export class TrelloDataSource {
       return Result.fail(new ServiceUnavailableError('Trello unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), `create card ${name}`);
-    return Result.succeed(await response.json() as TrelloCard);
+    return readJson<TrelloCard>(response, `create card ${name}`);
   }
 
   /** Update a card. Pass only the fields you want to change. */
@@ -261,7 +289,7 @@ export class TrelloDataSource {
       return Result.fail(new ServiceUnavailableError('Trello unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), `update card ${cardId}`);
-    return Result.succeed(await response.json() as TrelloCard);
+    return readJson<TrelloCard>(response, `update card ${cardId}`);
   }
 
   /** Archive a list — sets `closed=true`. There's no physical-delete endpoint. */

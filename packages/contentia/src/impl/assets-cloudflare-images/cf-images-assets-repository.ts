@@ -63,16 +63,23 @@ export interface CloudflareImagesAssetsRepositoryOptions extends CloudflareImage
    * Builds the public delivery URL for `(imageId, variantName)`. Defaults
    * to {@link defaultDeliveryUrl} which produces the standard
    * `imagedelivery.net/<hash>/<id>/<variant>` shape. Override for a
-   * Worker-fronted custom delivery domain.
+   * Worker-fronted custom delivery domain. `imageId` is the raw id; encode
+   * it when you put it in a URL.
    */
   readonly deliveryUrl?: (input: { accountHash: string, imageId: string, variant: string }) => string;
   /** Optional MIME-type allowlist for `createAsset`. */
   readonly allowedMimeTypes?: ReadonlyArray<string>;
 }
 
-/** Default delivery-URL builder — `https://imagedelivery.net/<hash>/<id>/<variant>`. */
+/**
+ * Default delivery-URL builder: `https://imagedelivery.net/<hash>/<id>/<variant>`,
+ * with each segment of the id percent-encoded (Cloudflare requires a `%` in
+ * an id to be sent as `%25`).
+ */
 export const defaultDeliveryUrl = (input: { accountHash: string, imageId: string, variant: string }): string =>
-  `https://imagedelivery.net/${input.accountHash}/${input.imageId}/${input.variant}`;
+  `https://imagedelivery.net/${input.accountHash}/${
+    input.imageId.split('/').map(encodeURIComponent).join('/')
+  }/${input.variant}`;
 
 const trimSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
@@ -183,18 +190,23 @@ export class CloudflareImagesAssetsRepository extends AssetsRepository {
     );
   }
 
-  updateAsset(_update: AssetUpdate): ContentiaTask.ContentiaTask<Asset> {
-    // Cloudflare Images has no metadata-update endpoint. Silently returning
-    // stale data would hide bugs in callers — fail explicitly instead.
-    // To replace an asset (binary + metadata), call `createAsset` with the
-    // same key; Cloudflare Images overwrites on a matching id.
+  /**
+   * Not supported. Cloudflare Images has no setting for an image's MIME type
+   * or `Cache-Control`, and its `PATCH` endpoint doesn't document whether new
+   * `metadata` replaces or merges the old, so an {@link AssetUpdate} can't be
+   * applied without guessing. To change an asset, delete it and create it
+   * again: an upload with an id that is already taken is refused.
+   */
+  updateAsset(update: AssetUpdate): ContentiaTask.ContentiaTask<Asset> {
     return ContentiaTask.fail(
       new NotImplementedError(
-        '`updateAsset` is not supported by Cloudflare Images. Call `createAsset` with the same key to replace the asset.',
+        `\`updateAsset\` is not supported by Cloudflare Images ("${update.key}"). Delete the asset, then create it `
+          + 'again with the new content and metadata.',
       ),
     );
   }
 
+  /** Deletes the image. A missing image counts as deleted. */
   deleteAsset(key: string): ContentiaTask.ContentiaTask<void> {
     return ContentiaTask.make<void>(() =>
       Effect.gen({ self: this }, function*() {
@@ -203,6 +215,7 @@ export class CloudflareImagesAssetsRepository extends AssetsRepository {
     );
   }
 
+  /** Deletes each image; a missing one is skipped with a `NotFoundError`, a failed delete with its error. */
   deleteAssets(keys: readonly string[]): ContentiaStream.ContentiaStream<string, DeleteAssetsDone> {
     return ContentiaStream.make<string, DeleteAssetsDone>(emit =>
       Effect.gen({ self: this }, function*() {
@@ -212,6 +225,9 @@ export class CloudflareImagesAssetsRepository extends AssetsRepository {
           const result = yield* Effect.result(liftResult(this.dataSource.deleteImage(key)));
           if (Result.isFailure(result)) {
             yield* emit.recoverableError(result.failure);
+            skipped += 1;
+          } else if (!result.success) {
+            yield* emit.recoverableError(new NotFoundError(`No asset found at key "${key}"`));
             skipped += 1;
           } else {
             yield* emit.data(key);
@@ -314,10 +330,9 @@ export class CloudflareImagesAssetsRepository extends AssetsRepository {
   getResource(key: string, _options?: GetResourceOptions): ContentiaTask.ContentiaTask<ReadonlyArray<Resource>> {
     return ContentiaTask.make<ReadonlyArray<Resource>>(emit =>
       Effect.gen({ self: this }, function*() {
-        const resource = yield* Effect.result(liftResult(this.dataSource.getImage(key)));
-        if (Result.isSuccess(resource) && resource.success) {
-          return [this.buildAsset(resource.success)] as ReadonlyArray<Resource>;
-        }
+        // A failed lookup propagates; only a missing image falls through to the folder check.
+        const resource = yield* liftResult(this.dataSource.getImage(key));
+        if (resource) return [this.buildAsset(resource)] as ReadonlyArray<Resource>;
         const folder = yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
         return [folder] as ReadonlyArray<Resource>;
       })

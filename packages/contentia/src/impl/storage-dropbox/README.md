@@ -53,9 +53,13 @@ The repository takes an access token; the OAuth2 flow is yours.
 ### Optimistic concurrency
 
 `getObject` returns the file's Dropbox `rev` as `metadata.revisionId`. Pass it back on
-`updateObject` and the upload only succeeds if the file is still at that revision; otherwise Dropbox
-answers with a conflict, which surfaces as a `ConflictError`. Without a `revisionId`, `updateObject`
-overwrites.
+`updateObject` and the upload only succeeds if the file is still at that revision; otherwise it
+fails with `VersionMismatchError`. Without a `revisionId`, `updateObject` overwrites.
+
+Revision-checked updates and `createObject` uploads send `strict_conflict: true`. Without it,
+Dropbox reports no conflict when the file already holds the same content, and recreates a file
+deleted since the given `rev`. A `createObject` that loses a race with another writer fails with
+`EntryAlreadyExistsError`.
 
 ```ts
 const obj = await repo.getObject('hello');
@@ -84,10 +88,13 @@ await repo.updateObject({
 - **Missing folders.** Listing a folder that doesn't exist returns `total: 0` with a recoverable
   `NotFoundError`.
 - **Two hostnames.** Metadata calls go to `api.dropboxapi.com`; uploads and downloads go to
-  `content.dropboxapi.com` with their arguments in the `Dropbox-API-Arg` header.
-- **Errors.** A 409 whose body says `not_found` → `NotFoundError`, any other 409 → `ConflictError`,
-  401 → `AuthenticationError`, 403 → `ForbiddenError`, 429 → `TooManyRequestsError`, 5xx or an
-  unreachable API → `ServiceUnavailableError`, anything else → `InternalError`.
+  `content.dropboxapi.com` with their arguments in the `Dropbox-API-Arg` header. Uploads are always
+  sent as `application/octet-stream`, the only `Content-Type` the upload endpoint accepts.
+- **Errors.** A 409 whose body says `not_found` → `NotFoundError`; a write conflict on a
+  revision-checked update → `VersionMismatchError`, on `createObject` → `EntryAlreadyExistsError`;
+  any other 409 → `ConflictError`. 401 → `AuthenticationError`, 403 → `ForbiddenError`, 429 →
+  `TooManyRequestsError`, 5xx, an unreachable API or a failing `tokenProvider` →
+  `ServiceUnavailableError`, an unreadable response or anything else → `InternalError`.
 - **Capabilities.** `/files/list_folder` is paged through `list_folder/continue` until `has_more` is
   false, then offset/page slicing is applied in memory. Cursor pagination and `subscribeChanges` are
   not supported.

@@ -1,213 +1,26 @@
-import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  ServiceUnavailableError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import { EtcdDataSource, prefixRangeEnd } from './etcd-datasource.js';
 import { EtcdStorageRepository } from './etcd-storage-repository.js';
-import { etcdContractCase } from './testing/index.js';
+import { b64decode, createMockEtcd, ETCD_TEST_URL, etcdContractCase, type MockEtcd } from './testing/index.js';
 
 runStorageRepositoryContract(etcdContractCase);
 
-// ---------------------------------------------------------------------------
-// In-memory etcd v3 JSON gateway mock.
-//
-// Four endpoints carry the test surface:
-//
-//   POST /v3/kv/range         body { key, rangeEnd?, limit? }
-//   POST /v3/kv/put           body { key, value }
-//   POST /v3/kv/deleterange   body { key, rangeEnd? }
-//   POST /v3/kv/txn           body { compare?, success?, failure? }
-//
-// All keys / values are base64-encoded on the wire — the mock decodes
-// them at the edge.
-// ---------------------------------------------------------------------------
+const API = ETCD_TEST_URL;
 
-const API = 'http://etcd.test:2379';
+let mock: MockEtcd;
+let store: MockEtcd['store'];
 
-interface Kv {
-  key: string;
-  value: string;
-  createRevision: string;
-  modRevision: string;
-  version: string;
-}
-
-let store: Map<string, Kv>;
-let revisionCounter: number;
-let rangeCount: number;
-let putCount: number;
-let deleteRangeCount: number;
-let txnCount: number;
-
-// ---- base64 helpers (mirror the data source's pair) ----------------------
-
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-
-const b64encode = (s: string): string => {
-  const bytes = enc.encode(s);
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-};
-
-const b64decode = (s: string): string => {
-  const binary = atob(s);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return dec.decode(bytes);
-};
-
-// ---- KV ops ---------------------------------------------------------------
-
-const nextRev = (): string => {
-  revisionCounter += 1;
-  return String(revisionCounter);
-};
-
-const doRange = (key: string, rangeEnd: string | undefined, limit?: number): Kv[] => {
-  if (rangeEnd === undefined) {
-    const kv = store.get(key);
-    return kv ? [kv] : [];
-  }
-  const out: Kv[] = [];
-  for (const [k, kv] of store) {
-    if (k >= key && k < rangeEnd) out.push(kv);
-  }
-  out.sort((a, b) => a.key.localeCompare(b.key));
-  return limit !== undefined ? out.slice(0, limit) : out;
-};
-
-const doPut = (key: string, value: string): void => {
-  const existing = store.get(key);
-  const rev = nextRev();
-  store.set(key, {
-    key,
-    value,
-    createRevision: existing?.createRevision ?? rev,
-    modRevision: rev,
-    version: String(Number(existing?.version ?? '0') + 1),
-  });
-};
-
-const doDeleteRange = (key: string, rangeEnd: string | undefined): number => {
-  if (rangeEnd === undefined) {
-    if (store.delete(key)) {
-      nextRev();
-      return 1;
-    }
-    return 0;
-  }
-  let deleted = 0;
-  for (const [k] of [...store]) {
-    if (k >= key && k < rangeEnd) {
-      store.delete(k);
-      deleted += 1;
-    }
-  }
-  if (deleted > 0) nextRev();
-  return deleted;
-};
-
-// ---- Txn evaluator --------------------------------------------------------
-
-interface RawCompare {
-  target: 'CREATE' | 'MOD';
-  result: 'EQUAL' | 'NOT_EQUAL';
-  key: string;
-  createRevision?: string;
-  modRevision?: string;
-}
-
-const evalCompare = (c: RawCompare): boolean => {
-  const decoded = b64decode(c.key);
-  const kv = store.get(decoded);
-  const actual = c.target === 'CREATE'
-    ? (kv?.createRevision ?? '0')
-    : (kv?.modRevision ?? '0');
-  const expected = c.target === 'CREATE' ? c.createRevision! : c.modRevision!;
-  return c.result === 'EQUAL' ? actual === expected : actual !== expected;
-};
-
-// ---- Mock fetch -----------------------------------------------------------
-
-const mockFetch: typeof fetch = async (input, init) => {
-  const url = typeof input === 'string' ? input : (input as URL).toString();
-  const method = (init?.method ?? 'GET').toUpperCase();
-  if (method !== 'POST' || !url.startsWith(API)) {
-    return new Response('not allowed', { status: 405 });
-  }
-  const path = new URL(url).pathname;
-  const body = JSON.parse(init?.body as string) as Record<string, unknown>;
-
-  if (path === '/v3/kv/range') {
-    rangeCount += 1;
-    const key = b64decode(body['key'] as string);
-    const rangeEnd = body['rangeEnd'] ? b64decode(body['rangeEnd'] as string) : undefined;
-    const limit = body['limit'] ? Number(body['limit']) : undefined;
-    const kvs = doRange(key, rangeEnd, limit);
-    return new Response(
-      JSON.stringify({
-        kvs: kvs.map(kv => ({
-          key: b64encode(kv.key),
-          value: b64encode(kv.value),
-          create_revision: kv.createRevision,
-          mod_revision: kv.modRevision,
-          version: kv.version,
-        })),
-        count: String(kvs.length),
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    );
-  }
-
-  if (path === '/v3/kv/put') {
-    putCount += 1;
-    doPut(b64decode(body['key'] as string), b64decode(body['value'] as string));
-    return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
-  }
-
-  if (path === '/v3/kv/deleterange') {
-    deleteRangeCount += 1;
-    const key = b64decode(body['key'] as string);
-    const rangeEnd = body['rangeEnd'] ? b64decode(body['rangeEnd'] as string) : undefined;
-    const deleted = doDeleteRange(key, rangeEnd);
-    return new Response(JSON.stringify({ deleted: String(deleted) }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-  }
-
-  if (path === '/v3/kv/txn') {
-    txnCount += 1;
-    const compares = (body['compare'] as RawCompare[] | undefined) ?? [];
-    const succeeded = compares.every(evalCompare);
-    const branch = (succeeded ? body['success'] : body['failure']) as Array<Record<string, unknown>> | undefined;
-    const responses: Array<Record<string, unknown>> = [];
-    for (const op of branch ?? []) {
-      if ('requestPut' in op) {
-        const reqPut = op['requestPut'] as { key: string, value: string };
-        doPut(b64decode(reqPut.key), b64decode(reqPut.value));
-        responses.push({ responsePut: {} });
-      } else if ('requestDeleteRange' in op) {
-        const reqDel = op['requestDeleteRange'] as { key: string, rangeEnd?: string };
-        const deleted = doDeleteRange(
-          b64decode(reqDel.key),
-          reqDel.rangeEnd ? b64decode(reqDel.rangeEnd) : undefined,
-        );
-        responses.push({ responseDeleteRange: { deleted: String(deleted) } });
-      } else if ('requestRange' in op) {
-        responses.push({ responseRange: { kvs: [] } });
-      }
-    }
-    return new Response(JSON.stringify({ succeeded, responses }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-  }
-
-  return new Response('not found', { status: 404 });
-};
+const mockFetch: typeof fetch = (input, init) => mock.fetch(input, init);
 
 // ---------------------------------------------------------------------------
 // Minimal test serializer registry.
@@ -239,16 +52,8 @@ const makeRepo = (basePath?: string, fetchImpl: typeof fetch = mockFetch): EtcdS
 };
 
 beforeEach(() => {
-  store = new Map();
-  revisionCounter = 0;
-  rangeCount = 0;
-  putCount = 0;
-  deleteRangeCount = 0;
-  txnCount = 0;
-});
-
-afterEach(() => {
-  store.clear();
+  mock = createMockEtcd();
+  store = mock.store;
 });
 
 describe('prefixRangeEnd helper', () => {
@@ -338,8 +143,8 @@ describe('EtcdStorageRepository', () => {
     };
     const sniffRepo = makeRepo(undefined, sniff);
 
-    txnCount = 0;
-    deleteRangeCount = 0;
+    mock.calls.txn = 0;
+    mock.calls.deleteRange = 0;
 
     const removed = await ContentiaStream.runPromiseCollect(
       sniffRepo.removeAtoms(['notes/a', 'notes/b', 'notes/c']),
@@ -348,8 +153,8 @@ describe('EtcdStorageRepository', () => {
 
     // Exactly one Txn — and its success array contains 3 delete ops.
     // (No /v3/kv/deleterange calls fired; everything went through Txn.)
-    expect(txnCount).toBe(1);
-    expect(deleteRangeCount).toBe(0);
+    expect(mock.calls.txn).toBe(1);
+    expect(mock.calls.deleteRange).toBe(0);
     expect(lastTxnBody!.success).toHaveLength(3);
     expect(
       (lastTxnBody!.success as Array<Record<string, unknown>>).every(op => 'requestDeleteRange' in op),
@@ -489,5 +294,58 @@ describe('EtcdStorageRepository', () => {
     expect([...store.keys()]).toEqual(['/site-a/f/notes/x.md']);
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/x'));
     expect(fetched.key).toBe('notes/x');
+  });
+});
+
+describe('EtcdStorageRepository lookup failures', () => {
+  /** Fail every range request with `status`; other endpoints pass through. */
+  const failingRanges = (status: number): typeof fetch => async (input, init) => {
+    const path = new URL(typeof input === 'string' ? input : (input as URL).toString()).pathname;
+    if (path === '/v3/kv/range') return new Response('{"error":"boom"}', { status });
+    return mockFetch(input, init);
+  };
+
+  it('getObject surfaces a failed lookup as the mapped error, not NotFoundError', async () => {
+    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    const error = await ContentiaTask.runPromise(makeRepo(undefined, failingRanges(503)).getObject('notes/a'))
+      .catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('getAtom surfaces a failed lookup as the mapped error, not NotFoundError', async () => {
+    const error = await ContentiaTask.runPromise(makeRepo(undefined, failingRanges(503)).getAtom('notes/a'))
+      .catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('createObject does not write when the existence probe fails', async () => {
+    const error = await ContentiaTask.runPromise(
+      makeRepo(undefined, failingRanges(503)).createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }),
+    ).catch(e => e);
+    expect(error).toBeInstanceOf(ServiceUnavailableError);
+    expect(store.size).toBe(0);
+  });
+
+  it('removeAtoms reports a failed lookup as that error, not as a missing key', async () => {
+    const removed = await ContentiaStream.runPromiseCollect(
+      makeRepo(undefined, failingRanges(503)).removeAtoms(['notes/a']),
+    );
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+  });
+
+  it('a gateway body that is not JSON fails the call instead of throwing', async () => {
+    const notJson: typeof fetch = async () => new Response('<html>proxy</html>', { status: 200 });
+    const error = await ContentiaTask.runPromise(makeRepo(undefined, notJson).getObject('notes/a')).catch(e => e);
+    expect(error).toBeInstanceOf(InternalError);
+  });
+});
+
+describe('EtcdStorageRepository implicit folders', () => {
+  it('getFolder finds a folder that only holds folder markers', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'parent/child' }));
+    const folder = await ContentiaTask.runPromise(repo.getFolder('parent'));
+    expect(folder.key).toBe('parent');
   });
 });

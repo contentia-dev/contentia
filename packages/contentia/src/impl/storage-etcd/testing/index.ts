@@ -4,13 +4,19 @@ import { EtcdDataSource } from '../etcd-datasource.js';
 import { EtcdStorageRepository } from '../etcd-storage-repository.js';
 
 // ---------------------------------------------------------------------------
-// Minimal in-memory etcd v3 JSON gateway mock. Mirrors the mock in the
-// existing test file — all keys/values are base64-encoded on the wire.
+// In-memory etcd v3 JSON gateway. Four endpoints carry the surface:
+//
+//   POST /v3/kv/range         body { key, rangeEnd?, limit? }
+//   POST /v3/kv/put           body { key, value }
+//   POST /v3/kv/deleterange   body { key, rangeEnd? }
+//   POST /v3/kv/txn           body { compare?, success?, failure? }
+//
+// Keys and values are base64-encoded on the wire, as on the real gateway.
 // ---------------------------------------------------------------------------
 
-const API = 'http://etcd.contract-test:2379';
+export const ETCD_TEST_URL = 'http://etcd.test:2379';
 
-interface Kv {
+export interface MockEtcdKv {
   key: string;
   value: string;
   createRevision: string;
@@ -18,17 +24,25 @@ interface Kv {
   version: string;
 }
 
+export interface MockEtcd {
+  readonly fetch: typeof fetch;
+  /** Decoded etcd key → stored kv. */
+  readonly store: Map<string, MockEtcdKv>;
+  /** Requests seen per endpoint. */
+  readonly calls: { range: number, put: number, deleteRange: number, txn: number };
+}
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-const b64encode = (s: string): string => {
+export const b64encode = (s: string): string => {
   const bytes = enc.encode(s);
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary);
 };
 
-const b64decode = (s: string): string => {
+export const b64decode = (s: string): string => {
   const binary = atob(s);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
@@ -43,8 +57,12 @@ interface RawCompare {
   modRevision?: string;
 }
 
-const createMockEtcd = () => {
-  const store = new Map<string, Kv>();
+const json = (body: unknown): Response =>
+  new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+
+export const createMockEtcd = (url: string = ETCD_TEST_URL): MockEtcd => {
+  const store = new Map<string, MockEtcdKv>();
+  const calls = { range: 0, put: 0, deleteRange: 0, txn: 0 };
   let revisionCounter = 0;
 
   const nextRev = (): string => {
@@ -52,17 +70,17 @@ const createMockEtcd = () => {
     return String(revisionCounter);
   };
 
-  const doRange = (key: string, rangeEnd: string | undefined, limit?: number): Kv[] => {
+  const doRange = (key: string, rangeEnd: string | undefined, limit?: number): MockEtcdKv[] => {
     if (rangeEnd === undefined) {
       const kv = store.get(key);
       return kv ? [kv] : [];
     }
-    const out: Kv[] = [];
+    const out: MockEtcdKv[] = [];
     for (const [k, kv] of store) {
       if (k >= key && k < rangeEnd) out.push(kv);
     }
-    out.sort((a, b) => a.key.localeCompare(b.key));
-    return limit !== undefined ? out.slice(0, limit) : out;
+    out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    return limit !== undefined && limit > 0 ? out.slice(0, limit) : out;
   };
 
   const doPut = (key: string, value: string): void => {
@@ -97,60 +115,52 @@ const createMockEtcd = () => {
   };
 
   const evalCompare = (c: RawCompare): boolean => {
-    const decoded = b64decode(c.key);
-    const kv = store.get(decoded);
-    const actual = c.target === 'CREATE'
-      ? (kv?.createRevision ?? '0')
-      : (kv?.modRevision ?? '0');
+    const kv = store.get(b64decode(c.key));
+    const actual = c.target === 'CREATE' ? (kv?.createRevision ?? '0') : (kv?.modRevision ?? '0');
     const expected = c.target === 'CREATE' ? c.createRevision! : c.modRevision!;
     return c.result === 'EQUAL' ? actual === expected : actual !== expected;
   };
 
   const fetchImpl: typeof fetch = async (input, init) => {
-    const url = typeof input === 'string' ? input : (input as URL).toString();
+    const href = typeof input === 'string' ? input : (input as URL).toString();
     const method = (init?.method ?? 'GET').toUpperCase();
-    if (method !== 'POST' || !url.startsWith(API)) {
-      return new Response('not allowed', { status: 405 });
-    }
-    const path = new URL(url).pathname;
+    if (method !== 'POST' || !href.startsWith(url)) return new Response('not allowed', { status: 405 });
+    const path = new URL(href).pathname;
     const body = JSON.parse(init?.body as string) as Record<string, unknown>;
 
     if (path === '/v3/kv/range') {
+      calls.range += 1;
       const key = b64decode(body['key'] as string);
       const rangeEnd = body['rangeEnd'] ? b64decode(body['rangeEnd'] as string) : undefined;
       const limit = body['limit'] ? Number(body['limit']) : undefined;
       const kvs = doRange(key, rangeEnd, limit);
-      return new Response(
-        JSON.stringify({
-          kvs: kvs.map(kv => ({
-            key: b64encode(kv.key),
-            value: b64encode(kv.value),
-            create_revision: kv.createRevision,
-            mod_revision: kv.modRevision,
-            version: kv.version,
-          })),
-          count: String(kvs.length),
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
-    }
-
-    if (path === '/v3/kv/put') {
-      doPut(b64decode(body['key'] as string), b64decode(body['value'] as string));
-      return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
-    }
-
-    if (path === '/v3/kv/deleterange') {
-      const key = b64decode(body['key'] as string);
-      const rangeEnd = body['rangeEnd'] ? b64decode(body['rangeEnd'] as string) : undefined;
-      const deleted = doDeleteRange(key, rangeEnd);
-      return new Response(JSON.stringify({ deleted: String(deleted) }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
+      return json({
+        kvs: kvs.map(kv => ({
+          key: b64encode(kv.key),
+          value: b64encode(kv.value),
+          create_revision: kv.createRevision,
+          mod_revision: kv.modRevision,
+          version: kv.version,
+        })),
+        count: String(kvs.length),
       });
     }
 
+    if (path === '/v3/kv/put') {
+      calls.put += 1;
+      doPut(b64decode(body['key'] as string), b64decode(body['value'] as string));
+      return json({});
+    }
+
+    if (path === '/v3/kv/deleterange') {
+      calls.deleteRange += 1;
+      const key = b64decode(body['key'] as string);
+      const rangeEnd = body['rangeEnd'] ? b64decode(body['rangeEnd'] as string) : undefined;
+      return json({ deleted: String(doDeleteRange(key, rangeEnd)) });
+    }
+
     if (path === '/v3/kv/txn') {
+      calls.txn += 1;
       const compares = (body['compare'] as RawCompare[] | undefined) ?? [];
       const succeeded = compares.every(evalCompare);
       const branch = (succeeded ? body['success'] : body['failure']) as Array<Record<string, unknown>> | undefined;
@@ -171,16 +181,13 @@ const createMockEtcd = () => {
           responses.push({ responseRange: { kvs: [] } });
         }
       }
-      return new Response(JSON.stringify({ succeeded, responses }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
+      return json({ succeeded, responses });
     }
 
     return new Response('not found', { status: 404 });
   };
 
-  return { fetchImpl };
+  return { fetch: fetchImpl, store, calls };
 };
 
 const makeSerializerRegistry = () => ({
@@ -195,10 +202,9 @@ export const etcdContractCase: StorageContractCase = {
   name: 'EtcdStorageRepository',
   missingFolderBehavior: 'silent',
   async makeRepo() {
-    const { fetchImpl } = createMockEtcd();
-    const ds = new EtcdDataSource({ url: API, fetch: fetchImpl });
+    const mock = createMockEtcd();
     return new EtcdStorageRepository({
-      dataSource: ds,
+      dataSource: new EtcdDataSource({ url: ETCD_TEST_URL, fetch: mock.fetch }),
       serializerRegistry: makeSerializerRegistry() as never,
       defaultFileExtension: 'json',
     });

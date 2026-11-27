@@ -4,147 +4,191 @@ import { AtprotoDataSource } from '../atproto-datasource.js';
 import { AtprotoStorageRepository } from '../atproto-storage-repository.js';
 
 // ---------------------------------------------------------------------------
-// In-memory AT Protocol PDS mock — stateful Map-based record store.
-// Covers the six XRPC endpoints the datasource uses:
-//   GET  /xrpc/com.atproto.repo.getRecord
-//   GET  /xrpc/com.atproto.repo.listRecords
-//   POST /xrpc/com.atproto.repo.createRecord
-//   POST /xrpc/com.atproto.repo.putRecord
+// In-memory AT Protocol PDS. Covers the six XRPC endpoints the data source
+// uses and answers the way the reference PDS (bluesky-social/atproto) does:
+//
+//   GET  /xrpc/com.atproto.repo.getRecord    missing → 400 `RecordNotFound`
+//   GET  /xrpc/com.atproto.repo.listRecords  pages of `limit` (default 50, max
+//        100), rkey-descending unless `reverse`, `cursor` = last rkey of a
+//        non-empty page; `rkeyStart`/`rkeyEnd` are not in the lexicon and are
+//        ignored
+//   POST /xrpc/com.atproto.repo.createRecord taken rkey → bare 500
+//   POST /xrpc/com.atproto.repo.putRecord    `swapRecord`: CID must match,
+//        `null` means "must not exist"; otherwise 400 `InvalidSwap`
 //   POST /xrpc/com.atproto.repo.deleteRecord
-//   POST /xrpc/com.atproto.repo.applyWrites
+//   POST /xrpc/com.atproto.repo.applyWrites  all-or-nothing
 // ---------------------------------------------------------------------------
 
-const PDS_URL = 'https://pds.test';
-const REPO = 'did:test:mock';
-const TOKEN = 'test-jwt';
+export const PDS_URL = 'https://pds.test';
+export const REPO = 'did:plc:test123';
+export const TOKEN = 'atproto_test_jwt';
 
-interface StoredRecord {
+const MAX_LIST_LIMIT = 100;
+const DEFAULT_LIST_LIMIT = 50;
+
+export interface MockPdsRecord {
   uri: string;
   cid: string;
+  collection: string;
+  rkey: string;
   value: Record<string, unknown>;
 }
 
-const createMockPDS = () => {
-  // Keyed by `<collection>/<rkey>`.
-  const records = new Map<string, StoredRecord>();
-  let cidCounter = 0;
-  const newCid = (): string => `bafycid${(++cidCounter).toString().padStart(10, '0')}`;
+export interface MockPdsRequest {
+  method: string;
+  xrpc: string;
+  query: URLSearchParams;
+  body: Record<string, unknown> | null;
+}
 
+/** Stable JSON with sorted keys, so equal values hash equally. */
+const canonical = (value: unknown): string => {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : 1));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+};
+
+/** FNV-1a: a content hash standing in for the real CBOR + SHA-256 CID. */
+const contentCid = (value: Record<string, unknown>): string => {
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(canonical(value))) {
+    hash ^= BigInt(byte);
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return `bafyrei${hash.toString(16).padStart(16, '0')}`;
+};
+
+export const createMockPds = () => {
+  const records = new Map<string, MockPdsRecord>(); // keyed by `<collection>/<rkey>`
+  const requests: MockPdsRequest[] = [];
   const storeKey = (collection: string, rkey: string): string => `${collection}/${rkey}`;
-
-  const mockFetch: typeof fetch = async (input, init) => {
-    const url = typeof input === 'string' ? input : (input as URL).toString();
-    if (!url.startsWith(PDS_URL)) return new Response('not found', { status: 404 });
-
-    const method = (init?.method ?? 'GET').toUpperCase();
-    const u = new URL(url);
-    const xrpc = u.pathname.replace('/xrpc/', '');
-
-    const json = (body: unknown, status = 200) =>
-      new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
-
-    if (xrpc === 'com.atproto.repo.getRecord' && method === 'GET') {
-      const collection = u.searchParams.get('collection') ?? '';
-      const rkey = u.searchParams.get('rkey') ?? '';
-      const record = records.get(storeKey(collection, rkey));
-      if (!record) return new Response(JSON.stringify({ error: 'NotFound' }), { status: 404 });
-      return json(record);
-    }
-
-    if (xrpc === 'com.atproto.repo.listRecords' && method === 'GET') {
-      const collection = u.searchParams.get('collection') ?? '';
-      const rkeyStart = u.searchParams.get('rkeyStart') ?? '';
-      const rkeyEnd = u.searchParams.get('rkeyEnd') ?? '';
-      const limit = parseInt(u.searchParams.get('limit') ?? '100', 10);
-
-      const prefix = `${collection}/`;
-      const matching: StoredRecord[] = [];
-      for (const [key, record] of records) {
-        if (!key.startsWith(prefix)) continue;
-        const rkey = key.slice(prefix.length);
-        if (rkeyStart && rkey < rkeyStart) continue;
-        if (rkeyEnd && rkey >= rkeyEnd) continue;
-        matching.push(record);
-        if (matching.length >= limit) break;
-      }
-      return json({ records: matching });
-    }
-
-    if (xrpc === 'com.atproto.repo.createRecord' && method === 'POST') {
-      const body = JSON.parse(init?.body as string) as {
-        collection: string,
-        rkey: string,
-        record: Record<string, unknown>,
-      };
-      const key = storeKey(body.collection, body.rkey);
-      if (records.has(key)) {
-        return json({ error: 'RecordAlreadyExists', message: 'record already exists' }, 400);
-      }
-      const cid = newCid();
-      const uri = `at://${REPO}/${body.collection}/${body.rkey}`;
-      records.set(key, { uri, cid, value: body.record });
-      return json({ uri, cid });
-    }
-
-    if (xrpc === 'com.atproto.repo.putRecord' && method === 'POST') {
-      const body = JSON.parse(init?.body as string) as {
-        collection: string,
-        rkey: string,
-        record: Record<string, unknown>,
-        swapRecord?: string,
-      };
-      const key = storeKey(body.collection, body.rkey);
-      const existing = records.get(key);
-      if (body.swapRecord && existing && existing.cid !== body.swapRecord) {
-        return json({ error: 'InvalidSwap', message: 'swap record mismatch' }, 400);
-      }
-      const cid = newCid();
-      const uri = existing?.uri ?? `at://${REPO}/${body.collection}/${body.rkey}`;
-      records.set(key, { uri, cid, value: body.record });
-      return json({ uri, cid });
-    }
-
-    if (xrpc === 'com.atproto.repo.deleteRecord' && method === 'POST') {
-      const body = JSON.parse(init?.body as string) as { collection: string, rkey: string };
-      const key = storeKey(body.collection, body.rkey);
-      records.delete(key);
-      return json({});
-    }
-
-    if (xrpc === 'com.atproto.repo.applyWrites' && method === 'POST') {
-      const body = JSON.parse(init?.body as string) as {
-        writes: Array<{ $type: string, collection: string, rkey: string, value?: Record<string, unknown> }>,
-      };
-      const results: Array<{ $type: string, uri?: string, cid?: string }> = [];
-      for (const write of body.writes) {
-        if (write.$type === 'com.atproto.repo.applyWrites#create') {
-          const key = storeKey(write.collection, write.rkey);
-          if (records.has(key)) {
-            return json({ error: 'RecordAlreadyExists' }, 400);
-          }
-          const cid = newCid();
-          const uri = `at://${REPO}/${write.collection}/${write.rkey}`;
-          records.set(key, { uri, cid, value: write.value ?? {} });
-          results.push({ $type: 'com.atproto.repo.applyWrites#createResult', uri, cid });
-        } else if (write.$type === 'com.atproto.repo.applyWrites#update') {
-          const key = storeKey(write.collection, write.rkey);
-          const cid = newCid();
-          const uri = records.get(key)?.uri ?? `at://${REPO}/${write.collection}/${write.rkey}`;
-          records.set(key, { uri, cid, value: write.value ?? {} });
-          results.push({ $type: 'com.atproto.repo.applyWrites#updateResult', uri, cid });
-        } else if (write.$type === 'com.atproto.repo.applyWrites#delete') {
-          const key = storeKey(write.collection, write.rkey);
-          records.delete(key);
-          results.push({ $type: 'com.atproto.repo.applyWrites#deleteResult' });
-        }
-      }
-      return json({ results });
-    }
-
-    return new Response(`{"error":"UnknownMethod"}`, { status: 501 });
+  const uriFor = (collection: string, rkey: string): string => `at://${REPO}/${collection}/${rkey}`;
+  const put = (collection: string, rkey: string, value: Record<string, unknown>): MockPdsRecord => {
+    const record = { uri: uriFor(collection, rkey), cid: contentCid(value), collection, rkey, value };
+    records.set(storeKey(collection, rkey), record);
+    return record;
   };
 
-  return { fetch: mockFetch };
+  const xrpcError = (status: number, error: string, message: string) => ({ status, body: { error, message } });
+  const internalError = () => xrpcError(500, 'InternalServerError', 'Internal Server Error');
+
+  const handle = (
+    method: string,
+    xrpc: string,
+    query: URLSearchParams,
+    body: Record<string, unknown> | null,
+  ): { status: number, body: unknown } => {
+    if (method === 'GET' && xrpc === 'com.atproto.repo.getRecord') {
+      const collection = query.get('collection') ?? '';
+      const rkey = query.get('rkey') ?? '';
+      const record = records.get(storeKey(collection, rkey));
+      if (!record) {
+        return xrpcError(400, 'RecordNotFound', `Could not locate record: ${uriFor(collection, rkey)}`);
+      }
+      return { status: 200, body: { uri: record.uri, cid: record.cid, value: record.value } };
+    }
+
+    if (method === 'GET' && xrpc === 'com.atproto.repo.listRecords') {
+      const collection = query.get('collection') ?? '';
+      const limit = Number(query.get('limit') ?? DEFAULT_LIST_LIMIT);
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+        return xrpcError(400, 'InvalidRequest', `limit must be between 1 and ${MAX_LIST_LIMIT}`);
+      }
+      const reverse = query.get('reverse') === 'true';
+      const cursor = query.get('cursor');
+      const page = [...records.values()]
+        .filter(r => r.collection === collection)
+        .sort((a, b) => (a.rkey < b.rkey ? -1 : a.rkey > b.rkey ? 1 : 0) * (reverse ? 1 : -1))
+        .filter(r => cursor === null || (reverse ? r.rkey > cursor : r.rkey < cursor))
+        .slice(0, limit);
+      return {
+        status: 200,
+        body: {
+          records: page.map(r => ({ uri: r.uri, cid: r.cid, value: r.value })),
+          ...(page.length > 0 ? { cursor: page[page.length - 1]!.rkey } : {}),
+        },
+      };
+    }
+
+    if (method === 'POST' && xrpc === 'com.atproto.repo.createRecord') {
+      const { collection, rkey, record } = body as {
+        collection: string,
+        rkey: string,
+        record: Record<string, unknown>,
+      };
+      if (records.has(storeKey(collection, rkey))) return internalError();
+      const stored = put(collection, rkey, record);
+      return { status: 200, body: { uri: stored.uri, cid: stored.cid } };
+    }
+
+    if (method === 'POST' && xrpc === 'com.atproto.repo.putRecord') {
+      const { collection, rkey, record } = body as {
+        collection: string,
+        rkey: string,
+        record: Record<string, unknown>,
+      };
+      const existing = records.get(storeKey(collection, rkey));
+      if (body !== null && 'swapRecord' in body) {
+        const swap = body['swapRecord'];
+        const matches = swap === null ? existing === undefined : existing?.cid === swap;
+        if (!matches) return xrpcError(400, 'InvalidSwap', `Record was at ${existing?.cid ?? 'null'}`);
+      }
+      const stored = put(collection, rkey, record);
+      return { status: 200, body: { uri: stored.uri, cid: stored.cid } };
+    }
+
+    if (method === 'POST' && xrpc === 'com.atproto.repo.deleteRecord') {
+      const { collection, rkey } = body as { collection: string, rkey: string };
+      records.delete(storeKey(collection, rkey));
+      return { status: 200, body: {} };
+    }
+
+    if (method === 'POST' && xrpc === 'com.atproto.repo.applyWrites') {
+      const { writes } = body as {
+        writes: Array<{ $type: string, collection: string, rkey: string, value?: Record<string, unknown> }>,
+      };
+      // Validate every write first: the commit applies all of them or none.
+      for (const w of writes) {
+        const exists = records.has(storeKey(w.collection, w.rkey));
+        if (w.$type.endsWith('#create') && exists) return internalError();
+        if ((w.$type.endsWith('#update') || w.$type.endsWith('#delete')) && !exists) return internalError();
+      }
+      const results = writes.map(w => {
+        if (w.$type.endsWith('#delete')) {
+          records.delete(storeKey(w.collection, w.rkey));
+          return { $type: 'com.atproto.repo.applyWrites#deleteResult' };
+        }
+        const stored = put(w.collection, w.rkey, w.value ?? {});
+        const kind = w.$type.endsWith('#create') ? 'createResult' : 'updateResult';
+        return { $type: `com.atproto.repo.applyWrites#${kind}`, uri: stored.uri, cid: stored.cid };
+      });
+      return { status: 200, body: { results } };
+    }
+
+    return xrpcError(501, 'MethodNotImplemented', `mock: no route for ${method} ${xrpc}`);
+  };
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : (input as URL).toString());
+    if (url.origin !== PDS_URL) return new Response('not found', { status: 404 });
+    const auth = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
+    if (auth !== `Bearer ${TOKEN}`) {
+      return Response.json({ error: 'AuthenticationRequired', message: 'Invalid token' }, { status: 401 });
+    }
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const xrpc = url.pathname.replace('/xrpc/', '');
+    const body = init?.body ? JSON.parse(init.body as string) as Record<string, unknown> : null;
+    requests.push({ method, xrpc, query: url.searchParams, body });
+    const result = handle(method, xrpc, url.searchParams, body);
+    return Response.json(result.body, { status: result.status });
+  };
+
+  const count = (xrpc: string): number => requests.filter(r => r.xrpc === `com.atproto.repo.${xrpc}`).length;
+
+  return { fetch: fetchImpl, records, requests, count };
 };
 
 const serializerRegistry = {
@@ -159,7 +203,7 @@ export const atprotoContractCase: StorageContractCase = {
   name: 'AtprotoStorageRepository',
   missingFolderBehavior: 'silent',
   async makeRepo() {
-    const mock = createMockPDS();
+    const mock = createMockPds();
     const dataSource = new AtprotoDataSource({
       auth: { accessJwt: TOKEN },
       repo: REPO,

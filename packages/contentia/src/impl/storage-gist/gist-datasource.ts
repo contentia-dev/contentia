@@ -59,6 +59,8 @@ export interface GistResponse {
   readonly created_at?: string;
   readonly updated_at?: string;
   readonly history?: ReadonlyArray<{ version: string }>;
+  /** `true` when the gist has more than 300 files and `files` holds only the first 300. */
+  readonly truncated?: boolean;
 }
 
 const safeText = async (response: Response): Promise<string> => {
@@ -66,6 +68,14 @@ const safeText = async (response: Response): Promise<string> => {
     return await response.text();
   } catch {
     return '';
+  }
+};
+
+const readJson = async <T>(response: Response, context: string): Promise<ContentiaResult<T>> => {
+  try {
+    return Result.succeed((await response.json()) as T);
+  } catch (cause) {
+    return Result.fail(new InternalError(`GitHub Gist returned an unreadable response for ${context}`, { cause }));
   }
 };
 
@@ -106,7 +116,8 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
  *   commit**, the same atomic multi-write pattern as
  *   `contentia/storage/bitbucket`'s `POST /src` and `contentia/storage/sanity`'s `/mutate`.
  * - `GET <raw_url>` — fetch a file's raw content when GitHub truncated it
- *   in the listing response.
+ *   in the gist response. `raw_url` is on `gist.githubusercontent.com`, so
+ *   this request carries no credentials.
  *
  * GitHub forbids `/` in gist filenames, so {@link encodeGistFilename} maps
  * `notes/hello.md` → `notes__hello.md` on the wire. Reversed on read.
@@ -162,19 +173,28 @@ export class GistDataSource {
       return Result.fail(new ServiceUnavailableError('GitHub Gist unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), this.gistId);
-    return Result.succeed((await response.json()) as GistResponse);
+    return readJson<GistResponse>(response, this.gistId);
   }
 
-  /** Resolve a file whose content was truncated by GitHub — fetch its `raw_url`. */
+  /**
+   * Fetch the full content of a file GitHub truncated, from its `raw_url`.
+   * That URL is on another host (`gist.githubusercontent.com`) and is readable
+   * without auth for public and secret gists alike, so neither the token nor
+   * `auth.headers` is sent there.
+   */
   async fetchRaw(rawUrl: string): Promise<ContentiaResult<string>> {
     let response: Response;
     try {
-      response = await this.request('GET', rawUrl);
+      response = await this.fetchImpl(rawUrl, { method: 'GET', headers: { 'User-Agent': this.userAgent } });
     } catch (cause) {
-      return Result.fail(new ServiceUnavailableError('GitHub Gist unreachable', { cause }));
+      return Result.fail(new ServiceUnavailableError('GitHub Gist raw content unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), rawUrl);
-    return Result.succeed(await response.text());
+    try {
+      return Result.succeed(await response.text());
+    } catch (cause) {
+      return Result.fail(new ServiceUnavailableError(`GitHub Gist raw content unreadable: ${rawUrl}`, { cause }));
+    }
   }
 
   /**
@@ -196,6 +216,6 @@ export class GistDataSource {
       return Result.fail(new ServiceUnavailableError('GitHub Gist unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), this.gistId);
-    return Result.succeed((await response.json()) as GistResponse);
+    return readJson<GistResponse>(response, this.gistId);
   }
 }

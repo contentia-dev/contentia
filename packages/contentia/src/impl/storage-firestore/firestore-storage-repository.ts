@@ -29,7 +29,6 @@ import type {
 import {
   applyPagination,
   type Capabilities,
-  collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
   type DetermineExtension,
@@ -90,9 +89,9 @@ const pathFromDocumentName = (name: string): string => {
  * Firestore values are typed on the wire; the data source's
  * `toFirestoreValue` / `fromFirestoreValue` helpers handle the wrapping.
  *
- * Path segments must match `^[A-Za-z0-9._-]+$` so they're safe as Firestore
- * document IDs. Anything outside that surface area is rejected upfront with
- * `BadRequestError`.
+ * Path segments must match `^[A-Za-z0-9._-]+$` and must not be `.`, `..`
+ * or `__*__`, so they're safe as Firestore document IDs. Anything outside
+ * that surface area is rejected upfront with `BadRequestError`.
  *
  * Runtime-agnostic — only depends on `fetch`. Caller owns OAuth2 refresh via
  * the optional `tokenProvider` callback.
@@ -280,8 +279,13 @@ export class FirestoreStorageRepository extends StorageRepository {
       const prefix = segments.slice(0, i + 1);
       const existing = await this.dataSource.getDocument(prefix);
       if (Result.isFailure(existing)) return Result.fail(existing.failure);
-      const fields = existing.success ? fromFirestoreFields(existing.success.fields ?? {}) : {};
-      if (fields[TYPE_FIELD] === 'folder') continue;
+      if (existing.success) {
+        if (fromFirestoreFields(existing.success.fields ?? {})[TYPE_FIELD] === 'folder') continue;
+        // A file's document id is `<name>.<ext>`, so the folder `a.md` would be the file `a`.
+        return Result.fail(
+          new EntryAlreadyExistsError(`Cannot create folder "${prefix.join('/')}": a file is stored there`),
+        );
+      }
       const put = await this.dataSource.putDocument(prefix, toFirestoreFields({ [TYPE_FIELD]: 'folder' }));
       if (Result.isFailure(put)) return Result.fail(put.failure);
     }
@@ -318,6 +322,7 @@ export class FirestoreStorageRepository extends StorageRepository {
 
         const baseName = segments[segments.length - 1];
         const fullSegments = [...parentSegments, `${baseName}.${extension}`];
+        // Create-only, so a concurrent create of the same key fails instead of being overwritten.
         yield* liftResult(this.dataSource.putDocument(
           fullSegments,
           toFirestoreFields({
@@ -325,6 +330,7 @@ export class FirestoreStorageRepository extends StorageRepository {
             [EXTENSION_FIELD]: extension,
             [CONTENT_FIELD]: serialized,
           }),
+          { exists: false },
         ));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
@@ -338,11 +344,14 @@ export class FirestoreStorageRepository extends StorageRepository {
         if (!found) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
+        const expected = update.metadata?.revisionId;
         if (update.content) {
           const serialized = yield* Effect.promise(() => this.serialize(found.extension, update.content!));
           // Reuse the doc's existing segments — we know its path from `doc.name`.
           const path = pathFromDocumentName(found.doc.name);
           const segments = this.segmentsFromWirePath(path);
+          // Conditional on the caller's revision when given; otherwise only on the document still
+          // existing, so an update never recreates a document deleted since it was read.
           yield* liftResult(this.dataSource.putDocument(
             segments,
             toFirestoreFields({
@@ -350,6 +359,7 @@ export class FirestoreStorageRepository extends StorageRepository {
               [EXTENSION_FIELD]: found.extension,
               [CONTENT_FIELD]: serialized,
             }),
+            expected !== undefined ? { updateTime: expected } : { exists: true },
           ));
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
@@ -478,8 +488,8 @@ export class FirestoreStorageRepository extends StorageRepository {
   ): ContentiaStream.ContentiaStream<AtomSummary, ListAtomsDone> {
     return ContentiaStream.make<AtomSummary, ListAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const { summaries, missingFolder, aggregateTotal } = yield* this.collectSummaries(folderKey, options);
-        if (missingFolder) yield* emit.recoverableError(missingFolder);
+        const { summaries, warnings, aggregateTotal } = yield* this.collectSummaries(folderKey, options);
+        for (const warning of warnings) yield* emit.recoverableError(warning);
         if (summaries.length > 0) yield* emit.dataMany(summaries);
         return { total: aggregateTotal };
       })
@@ -489,8 +499,8 @@ export class FirestoreStorageRepository extends StorageRepository {
   listAtoms(folderKey: string, options: ListAtomsOptions): ContentiaStream.ContentiaStream<Atom, ListAtomsDone> {
     return ContentiaStream.make<Atom, ListAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const { summaries, missingFolder, aggregateTotal } = yield* this.collectSummaries(folderKey, options);
-        if (missingFolder) yield* emit.recoverableError(missingFolder);
+        const { summaries, warnings, aggregateTotal } = yield* this.collectSummaries(folderKey, options);
+        for (const warning of warnings) yield* emit.recoverableError(warning);
         for (const summary of summaries) {
           if (summary.type === 'object-summary') {
             const result = yield* Effect.result(ContentiaTask.runValueForwarding(this.getObject(summary.key), emit));
@@ -507,26 +517,40 @@ export class FirestoreStorageRepository extends StorageRepository {
     );
   }
 
+  /**
+   * Walk `folderKey` up to `options.depth` levels. A folder without a marker
+   * document, whether the requested one or one removed mid-walk, lists as
+   * empty with a recoverable `NotFoundError`. Any other failure, at any
+   * depth, fails the listing.
+   */
   private collectSummaries(
     folderKey: string,
     options: ListAtomsOptions,
   ): Effect.Effect<
-    { summaries: ReadonlyArray<AtomSummary>, missingFolder?: ContentiaError, aggregateTotal: number },
+    { summaries: ReadonlyArray<AtomSummary>, warnings: ReadonlyArray<ContentiaError>, aggregateTotal: number },
     ContentiaError
   > {
     return Effect.gen({ self: this }, function*() {
-      const r = yield* Effect.result(
-        collectAtomSummariesWithDepth(folderKey, key => this.listFolderLevel(key), options.depth),
-      );
-      if (Result.isFailure(r)) {
-        if (r.failure instanceof NotFoundError) {
-          return { summaries: [] as ReadonlyArray<AtomSummary>, missingFolder: r.failure, aggregateTotal: 0 };
-        }
-        return yield* Effect.fail(r.failure);
-      }
-      const sorted = [...r.success].sort((a, b) => naturalCompare(a.key, b.key));
+      const warnings: ContentiaError[] = [];
+      const walk = (key: string, depth: number): Effect.Effect<AtomSummary[], ContentiaError> =>
+        Effect.gen({ self: this }, function*() {
+          const level = yield* Effect.result(this.listFolderLevel(key));
+          if (Result.isFailure(level)) {
+            if (!(level.failure instanceof NotFoundError)) return yield* Effect.fail(level.failure);
+            warnings.push(level.failure);
+            return [];
+          }
+          const summaries = [...level.success];
+          if (depth > 1) {
+            for (const child of level.success) {
+              if (child.type === 'folder-summary') summaries.push(...(yield* walk(child.key, depth - 1)));
+            }
+          }
+          return summaries;
+        });
+      const sorted = (yield* walk(folderKey, options.depth)).sort((a, b) => naturalCompare(a.key, b.key));
       const aggregateTotal = sorted.length;
-      return { summaries: applyPagination(sorted, options.pagination), aggregateTotal };
+      return { summaries: applyPagination(sorted, options.pagination), warnings, aggregateTotal };
     });
   }
 

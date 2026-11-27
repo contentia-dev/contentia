@@ -1,122 +1,54 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import {
+  BadRequestError,
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { type FirestoreFields, toFirestoreFields } from './firestore-datasource.js';
+import { toFirestoreFields } from './firestore-datasource.js';
 import { FirestoreStorageRepository } from './firestore-storage-repository.js';
-import { firestoreContractCase } from './testing/index.js';
+import { createMockFirestore, firestoreContractCase, type MockFirestore } from './testing/index.js';
 
 runStorageRepositoryContract(firestoreContractCase);
 
-// ---------------------------------------------------------------------------
-// In-memory Firestore — handles GET / PATCH / DELETE / collection-list for
-// the alternating-collection/document path scheme the repository emits.
-// ---------------------------------------------------------------------------
-
 const PROJECT = 'demo-project';
-const DB = '(default)';
 const API_URL = 'https://mock.firestore.test/v1';
-
-interface StoredDoc {
-  fields: FirestoreFields;
-  createTime: string;
-  updateTime: string;
-}
-
-const createMockFirestore = () => {
-  /** Path → document map. Path is the wire path under `documents/`. */
-  const docs = new Map<string, StoredDoc>();
-
-  const fullName = (path: string) => `projects/${PROJECT}/databases/${DB}/documents/${path}`;
-
-  const json = (body: unknown, init?: ResponseInit) =>
-    new Response(JSON.stringify(body), { ...init, headers: { 'Content-Type': 'application/json' } });
-
-  const stripPrefix = (pathname: string): string | null => {
-    const prefix = `/v1/projects/${PROJECT}/databases/${encodeURIComponent(DB)}/documents/`;
-    if (!pathname.startsWith(prefix)) return null;
-    return pathname.slice(prefix.length);
-  };
-
-  const isCollectionPath = (path: string): boolean => {
-    // Document paths have an *odd* number of segments; collection paths have
-    // an *even* number. (Both alternate but start on different sides.)
-    return path.split('/').length % 2 === 1;
-  };
-
-  const fetchImpl: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input.toString());
-    const path = stripPrefix(url.pathname);
-    if (path === null) return new Response('{"error":"bad route"}', { status: 404 });
-    const method = (init?.method ?? 'GET').toUpperCase();
-
-    if (method === 'GET' && isCollectionPath(path)) {
-      const documents: Array<{ name: string, fields: FirestoreFields, createTime: string, updateTime: string }> = [];
-      for (const [docPath, doc] of docs) {
-        // direct children of `path`: docPath must have exactly two more segments
-        if (!docPath.startsWith(`${path}/`)) continue;
-        const remainder = docPath.slice(path.length + 1);
-        if (remainder.split('/').length !== 1) continue;
-        documents.push({
-          name: fullName(docPath),
-          fields: doc.fields,
-          createTime: doc.createTime,
-          updateTime: doc.updateTime,
-        });
-      }
-      return json({ documents });
-    }
-
-    if (method === 'GET') {
-      const doc = docs.get(path);
-      if (!doc) return json({ error: { message: 'NOT_FOUND' } }, { status: 404 });
-      return json({ name: fullName(path), fields: doc.fields, createTime: doc.createTime, updateTime: doc.updateTime });
-    }
-    if (method === 'PATCH') {
-      const body = JSON.parse((init?.body as string) ?? '{}') as { fields?: FirestoreFields };
-      const now = new Date().toISOString();
-      const existing = docs.get(path);
-      docs.set(path, {
-        fields: body.fields ?? {},
-        createTime: existing?.createTime ?? now,
-        updateTime: now,
-      });
-      return json({
-        name: fullName(path),
-        fields: body.fields ?? {},
-        createTime: existing?.createTime ?? now,
-        updateTime: now,
-      });
-    }
-    if (method === 'DELETE') {
-      docs.delete(path);
-      return json({});
-    }
-    return new Response(`{"unhandled":"${method} ${url.pathname}"}`, { status: 501 });
-  };
-
-  return { docs, fetch: fetchImpl };
-};
 
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
 
-let mock: ReturnType<typeof createMockFirestore>;
+let mock: MockFirestore;
 
 beforeEach(() => {
-  mock = createMockFirestore();
+  mock = createMockFirestore({ projectId: PROJECT, apiUrl: API_URL });
+  requests = [];
 });
 afterEach(() => {
   mock.docs.clear();
 });
 
-const makeRepo = () =>
+type Intercept = (url: URL, method: string) => Response | Promise<Response> | undefined;
+
+/** Requests the repository sent, as `METHOD path?query`. */
+let requests: string[];
+
+const makeRepo = (intercept?: Intercept) =>
   new FirestoreStorageRepository({
     auth: { accessToken: 'ya29.fake' },
     projectId: PROJECT,
     apiUrl: API_URL,
-    fetch: mock.fetch,
+    fetch: async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      const method = (init?.method ?? 'GET').toUpperCase();
+      requests.push(`${method} ${url.pathname}${url.search}`);
+      return (await intercept?.(url, method)) ?? mock.fetch(input, init);
+    },
     rootCollection: 'contentia',
     itemsCollection: 'items',
     serializerRegistry: {
@@ -259,5 +191,170 @@ describe('FirestoreStorageRepository folder semantics', () => {
     const attempt = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['']));
     expect(attempt.done.skipped).toBe(1);
     expect(attempt.recoverableErrors).toHaveLength(1);
+  });
+});
+
+describe('FirestoreStorageRepository key validation', () => {
+  it.each(['notes/..', '../escape', 'a/./b', '.'])(
+    'rejects the dot segment in "%s" before sending a request',
+    async key => {
+      const repo = makeRepo();
+      await expect(
+        ContentiaTask.runPromise(repo.createObject({ type: 'object', key, content: { body: 'x' } })),
+      ).rejects.toBeInstanceOf(BadRequestError);
+      await expect(ContentiaTask.runPromise(repo.getObject(key))).rejects.toBeInstanceOf(BadRequestError);
+      await expect(ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key }))).rejects.toBeInstanceOf(
+        BadRequestError,
+      );
+      expect(requests).toEqual([]);
+    },
+  );
+});
+
+describe('FirestoreStorageRepository revisions', () => {
+  const docUpdateTime = (path: string) => mock.docs.get(path)?.updateTime;
+
+  it('reports a new revisionId for every write, even within one millisecond', async () => {
+    // Firestore's updateTime has microsecond precision and increases with every change.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const repo = makeRepo();
+      const created = await ContentiaTask.runPromise(
+        repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+      );
+      const first = await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'two' } }));
+      const second = await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'three' } }));
+      expect(new Set([created, first, second].map(o => o.metadata?.revisionId)).size).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('updateObject with a stale revisionId fails with VersionMismatchError and leaves the document alone', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'two' } }));
+
+    await expect(
+      ContentiaTask.runPromise(
+        repo.updateObject({ key: 'hello', content: { body: 'three' }, metadata: created.metadata }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(mock.docs.get('contentia/hello.md')?.fields['_content']).toEqual({ stringValue: 'two' });
+  });
+
+  it('updateObject with the current revisionId makes the write conditional on it', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    requests = [];
+    const updated = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'hello', content: { body: 'two' }, metadata: created.metadata }),
+    );
+    const patch = requests.find(r => r.startsWith('PATCH '));
+    expect(new URL(`https://x${patch!.slice('PATCH '.length)}`).searchParams.get('currentDocument.updateTime')).toBe(
+      created.metadata?.revisionId,
+    );
+    expect(updated.content).toEqual({ body: 'two' });
+    expect(updated.metadata?.revisionId).toBe(docUpdateTime('contentia/hello.md'));
+  });
+
+  it('a write that loses the race to another writer fails with VersionMismatchError', async () => {
+    const created = await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    // Another writer commits between the repository's read and its PATCH.
+    const repo = makeRepo((url, method) => {
+      const doc = mock.docs.get('contentia/hello.md');
+      if (method === 'PATCH' && doc) doc.updateTime = '2099-01-01T00:00:00.000001Z';
+      return undefined;
+    });
+    await expect(
+      ContentiaTask.runPromise(
+        repo.updateObject({ key: 'hello', content: { body: 'two' }, metadata: created.metadata }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(mock.docs.get('contentia/hello.md')?.fields['_content']).toEqual({ stringValue: 'one' });
+  });
+
+  it('updateObject does not recreate a document deleted after it was read', async () => {
+    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'hello', content: { body: 'one' } }));
+    const repo = makeRepo((url, method) => {
+      if (method === 'PATCH') mock.docs.delete('contentia/hello.md');
+      return undefined;
+    });
+    await expect(
+      ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'two' } })),
+    ).rejects.toBeInstanceOf(NotFoundError);
+    expect(mock.docs.has('contentia/hello.md')).toBe(false);
+  });
+
+  it('createObject that loses the race to another create fails with EntryAlreadyExistsError', async () => {
+    const repo = makeRepo((url, method) => {
+      if (method === 'PATCH' && url.pathname.endsWith('/hello.md')) {
+        seed('contentia/hello.md', { _type: 'file', _extension: 'md', _content: 'theirs' });
+      }
+      return undefined;
+    });
+    await expect(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'hello', content: { body: 'mine' } })),
+    ).rejects.toBeInstanceOf(EntryAlreadyExistsError);
+    expect(mock.docs.get('contentia/hello.md')?.fields['_content']).toEqual({ stringValue: 'theirs' });
+  });
+});
+
+describe('FirestoreStorageRepository folder chain', () => {
+  it('refuses to turn an existing file document into a folder', async () => {
+    seed('contentia/a.md', { _type: 'file', _extension: 'md', _content: 'keep me' });
+    await expect(
+      ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'a.md/b', content: { body: 'x' } })),
+    ).rejects.toBeInstanceOf(EntryAlreadyExistsError);
+    expect(mock.docs.get('contentia/a.md')?.fields['_type']).toEqual({ stringValue: 'file' });
+    expect(mock.docs.has('contentia/a.md/items/b.md')).toBe(false);
+  });
+});
+
+describe('FirestoreStorageRepository depth listings', () => {
+  const PAGE = { offset: 0, limit: 100 };
+
+  it('skips a nested folder whose marker is gone mid-walk, with a recoverable NotFoundError', async () => {
+    seed('contentia/a', { _type: 'folder' });
+    seed('contentia/a/items/b', { _type: 'folder' });
+    seed('contentia/a/items/d', { _type: 'folder' });
+    seed('contentia/a/items/d/items/e.md', { _type: 'file', _extension: 'md', _content: 'e' });
+
+    const repo = makeRepo((url, method) => {
+      if (method === 'GET' && url.pathname.endsWith('/contentia/a/items/b')) {
+        return new Response(JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', message: 'gone' } }), {
+          status: 404,
+        });
+      }
+      return undefined;
+    });
+    const collected = await ContentiaStream.runPromiseCollect(
+      repo.listAtomSummaries('a', { depth: 3, pagination: PAGE }),
+    );
+    expect(collected.data.map(s => s.key)).toEqual(['a/b', 'a/d', 'a/d/e']);
+    expect(collected.recoverableErrors).toHaveLength(1);
+    expect(collected.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+  });
+
+  it('fails the listing when a nested folder fails for any other reason', async () => {
+    seed('contentia/a', { _type: 'folder' });
+    seed('contentia/a/items/b', { _type: 'folder' });
+
+    const repo = makeRepo((url, method) =>
+      method === 'GET' && url.pathname.endsWith('/contentia/a/items/b/items')
+        ? new Response(JSON.stringify({ error: { code: 503, status: 'UNAVAILABLE', message: 'down' } }), {
+          status: 503,
+        })
+        : undefined
+    );
+    await expect(
+      ContentiaStream.runPromiseCollect(repo.listAtomSummaries('a', { depth: 3, pagination: PAGE })),
+    ).rejects.toBeInstanceOf(ServiceUnavailableError);
   });
 });

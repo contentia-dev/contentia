@@ -3,13 +3,15 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  type ContentiaError,
+  ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
+  InternalError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -69,6 +71,13 @@ const TYPE_FOLDER = 'folder';
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
 
+/** Run a serializer call. A `ContentiaError` it throws is kept; anything else becomes `InternalError`. */
+const attempt = <A>(thunk: () => Promise<A>, message: string): Effect.Effect<A, ContentiaError> =>
+  Effect.tryPromise({
+    try: thunk,
+    catch: cause => (cause instanceof ContentiaError ? cause : new InternalError(message, { cause })),
+  });
+
 const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
 const splitPath = (key: string): { parent: string, name: string } => {
@@ -76,6 +85,14 @@ const splitPath = (key: string): { parent: string, name: string } => {
   const last = k.lastIndexOf('/');
   if (last === -1) return { parent: '', name: k };
   return { parent: k.slice(0, last), name: k.slice(last + 1) };
+};
+
+/** `'a/b/c'` → `['a', 'a/b', 'a/b/c']`; `''` → `[]`. */
+const folderChain = (folder: string): string[] => {
+  const k = stripSlashes(folder);
+  if (k === '') return [];
+  const parts = k.split('/');
+  return parts.map((_, i) => parts.slice(0, i + 1).join('/'));
 };
 
 const validateCollectionName = (name: string): void => {
@@ -86,14 +103,27 @@ const validateCollectionName = (name: string): void => {
 };
 
 /**
- * Arango `_key` values must match `[A-Za-z0-9_\-:.@()+,=;$!*'%]`. Slashes
- * are reserved for `_id` (the qualified `collection/key`). For Contentia
- * paths with slashes we encode `/` as `--` (a sequence that's
- * vanishingly unlikely to appear in normal CMS paths).
+ * Bytes that pass through `pathToKey` unchanged: ArangoDB's allowed `_key` characters minus `%`,
+ * the escape character, and `:`, which SmartGraphs and SmartJoins reserve as a separator.
  */
-const pathToKey = (path: string): string => stripSlashes(path).replace(/\//g, '--');
+const KEY_SAFE_BYTE = /^[A-Za-z0-9_\-.@()+,=;$!*']$/;
 
-const keyToPath = (key: string): string => key.replace(/--/g, '/');
+/**
+ * Encode a Contentia path as an ArangoDB `_key`. `/` is reserved for `_id` (`collection/key`), so
+ * every byte outside the allowed key characters, `%` included, is written as `%XX` (UTF-8, upper
+ * case hex). The encoding is injective: two different paths never share a `_key`.
+ */
+const pathToKey = (path: string): string => {
+  let out = '';
+  for (const byte of new TextEncoder().encode(stripSlashes(path))) {
+    const char = String.fromCharCode(byte);
+    out += KEY_SAFE_BYTE.test(char) ? char : `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  return out;
+};
+
+/** Decode a `_key` made by {@link pathToKey}. Throws `URIError` on a malformed `%` escape. */
+const keyToPath = (key: string): string => decodeURIComponent(key);
 
 interface StoredRecord {
   _key: string;
@@ -107,33 +137,25 @@ interface StoredRecord {
   updatedAt: string;
 }
 
+type FileRecord = StoredRecord & ArangoDocMeta;
+
 /**
  * A {@link StorageRepository} backed by ArangoDB via the HTTP API. Two
  * document collections — `contentia_files` and `contentia_folders` — hold the
- * data. Every operation flows through AQL except the upsert path, which
- * uses the direct document endpoint for idempotency.
+ * data. Every operation flows through AQL except `createOrUpdateObject`,
+ * which uses the direct document endpoint in replace mode, and folder reads
+ * by `_key`.
  *
- * Five AQL idioms shape the wire format:
- *
- *  - **`FOR doc IN collection FILTER … RETURN doc`** — the canonical
- *    AQL read pattern. `getObject`, `findFileRecord`, and
- *    `collectFilteredSummaries` all use this.
- *
- *  - **`FOR doc IN collection FILTER doc.path IN @paths REMOVE doc IN
- *    collection RETURN OLD._key`** — atomic bulk delete: a single AQL
+ *  - Reads are `FOR doc IN collection FILTER … RETURN doc`.
+ *  - Writing an object also writes a folder document for every folder above
+ *    it (`INSERT … OPTIONS { overwriteMode: "ignore" }`), so listings show them.
+ *  - `updateObject` with a `metadata.revisionId` sends it as `_rev` with
+ *    `ignoreRevs: false`, so a stale revision fails with `VersionMismatchError`.
+ *  - `removeAtoms` deletes every object in one `FOR … REMOVE … RETURN OLD._key`
  *    query, which runs as one transaction.
  *
- *  - **`INSERT @doc INTO collection RETURN NEW`** — AQL insert with
- *    returning. The repository uses this for create operations to get
- *    back the `_rev` for surfacing as `revisionId`.
- *
- *  - **`UPDATE @key WITH @changes IN collection RETURN NEW`** — AQL
- *    update by document key. Distinct from SQL's `UPDATE ... SET`.
- *
- *  - **`@param`-style bind vars** (not `:param`, `$param`, or `?`).
- *
- * `_key` uses `--` as the slash-replacement encoding since Arango
- * reserves `/` for the qualified `_id` (`collection/key`).
+ * `_key` values are percent-encoded paths (see {@link pathToKey}), since
+ * Arango reserves `/` for the qualified `_id` (`collection/key`).
  */
 export class ArangoStorageRepository extends StorageRepository {
   private readonly dataSource: ArangoDataSource;
@@ -221,20 +243,81 @@ export class ArangoStorageRepository extends StorageRepository {
 
   /**
    * Resolve an extension-free key to its file record via one AQL query.
-   * Indexed lookup on `(parent, name)` if the user has declared the
-   * recommended persistent index.
+   * `null` only when the query succeeds and matches nothing; a failed query
+   * fails with its mapped error. Indexed lookup on `(type, parent, name)` if
+   * the recommended persistent index is declared.
    */
-  private async findFileRecord(key: string): Promise<(StoredRecord & ArangoDocMeta) | null> {
+  private findFileRecord(key: string): Effect.Effect<FileRecord | null, ContentiaError> {
     const { parent, name } = splitPath(this.stripExtension(key));
-    const r = await this.dataSource.aql<StoredRecord & ArangoDocMeta>(
-      `FOR doc IN ${this.fileCollection}
-         FILTER doc.type == @type AND doc.parent == @parent AND doc.name == @name
-         LIMIT 1
-         RETURN doc`,
-      { type: TYPE_FILE, parent, name },
+    return Effect.map(
+      liftResult(this.dataSource.aql<FileRecord>(
+        `FOR doc IN ${this.fileCollection}
+           FILTER doc.type == @type AND doc.parent == @parent AND doc.name == @name
+           LIMIT 1
+           RETURN doc`,
+        { type: TYPE_FILE, parent, name },
+      )),
+      rows => rows[0] ?? null,
     );
-    if (Result.isFailure(r)) return null;
-    return r.success[0] ?? null;
+  }
+
+  /** Whether any object or folder document sits directly inside `folder`. */
+  private hasChildren(folder: string): Effect.Effect<boolean, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      for (const collection of [this.fileCollection, this.folderCollection]) {
+        const rows = yield* liftResult(this.dataSource.aql<unknown>(
+          `FOR doc IN ${collection}
+             FILTER doc.parent == @parent
+             LIMIT 1
+             RETURN doc`,
+          { parent: folder },
+        ));
+        if (rows.length > 0) return true;
+      }
+      return false;
+    });
+  }
+
+  /**
+   * Write a folder document for `folder` and every folder above it, in one
+   * AQL query. Documents that already exist are left as they are.
+   */
+  private ensureFolders(folder: string): Effect.Effect<void, ContentiaError> {
+    const chain = folderChain(folder);
+    if (chain.length === 0) return Effect.void;
+    const now = new Date().toISOString();
+    const folders: StoredRecord[] = chain.map(path => ({
+      _key: pathToKey(path),
+      type: TYPE_FOLDER,
+      ...splitPath(path),
+      path,
+      createdAt: now,
+      updatedAt: now,
+    }));
+    return Effect.asVoid(liftResult(this.dataSource.aql(
+      `FOR f IN @folders INSERT f INTO ${this.folderCollection} OPTIONS { overwriteMode: "ignore" }`,
+      { folders },
+    )));
+  }
+
+  private toObject(key: string, row: FileRecord): Effect.Effect<StorageObject, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const extension = row.extension ?? this.defaultFileExtension;
+      const content = yield* attempt(
+        () => this.deserialize(extension, row.content ?? ''),
+        `Could not deserialize ArangoDB document ${key}`,
+      );
+      return {
+        type: 'object',
+        key: stripSlashes(key),
+        createdAt: row.createdAt ?? new Date(0).toISOString(),
+        updatedAt: row.updatedAt ?? new Date(0).toISOString(),
+        content,
+        // `_rev` is Arango's optimistic-concurrency token — bumped on
+        // every write, server-managed.
+        metadata: { extension, revisionId: row._rev },
+      } satisfies StorageObject;
+    });
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -242,22 +325,11 @@ export class ArangoStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const row = yield* Effect.promise(() => this.findFileRecord(key));
+        const row = yield* this.findFileRecord(key);
         if (!row) {
           return yield* Effect.fail(new NotFoundError(`ArangoDB document not found: ${key}`));
         }
-        const extension = row.extension ?? this.defaultFileExtension;
-        const content = yield* Effect.promise(() => this.deserialize(extension, row.content ?? ''));
-        return {
-          type: 'object',
-          key: stripSlashes(key),
-          createdAt: row.createdAt ?? new Date(0).toISOString(),
-          updatedAt: row.updatedAt ?? new Date(0).toISOString(),
-          content,
-          // `_rev` is Arango's optimistic-concurrency token — bumped on
-          // every write, server-managed.
-          metadata: { extension, revisionId: row._rev },
-        } satisfies StorageObject;
+        return yield* this.toObject(key, row);
       })
     );
   }
@@ -268,16 +340,17 @@ export class ArangoStorageRepository extends StorageRepository {
         const k = stripSlashes(key);
         if (k === '') {
           // Root — succeed if anything exists.
-          const probe = yield* liftResult(this.dataSource.aql<unknown>(
-            `FOR doc IN ${this.fileCollection} LIMIT 1 RETURN doc`,
-          ));
-          if (probe.length === 0) {
-            return yield* Effect.fail(new NotFoundError('ArangoDB root folder is empty'));
+          for (const collection of [this.fileCollection, this.folderCollection]) {
+            const probe = yield* liftResult(this.dataSource.aql<unknown>(
+              `FOR doc IN ${collection} LIMIT 1 RETURN doc`,
+            ));
+            if (probe.length > 0) {
+              const now = new Date().toISOString();
+              return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
+            }
           }
-          const now = new Date().toISOString();
-          return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
+          return yield* Effect.fail(new NotFoundError('ArangoDB root folder is empty'));
         }
-        // Explicit folder doc?
         const explicit = yield* liftResult(this.dataSource.getDocument<StoredRecord>(
           this.folderCollection,
           pathToKey(k),
@@ -290,15 +363,8 @@ export class ArangoStorageRepository extends StorageRepository {
             updatedAt: explicit.updatedAt ?? new Date(0).toISOString(),
           } satisfies Folder;
         }
-        // Implicit folder — any descendant file?
-        const childProbe = yield* liftResult(this.dataSource.aql<unknown>(
-          `FOR doc IN ${this.fileCollection}
-             FILTER doc.parent == @parent
-             LIMIT 1
-             RETURN doc`,
-          { parent: k },
-        ));
-        if (childProbe.length > 0) {
+        // A folder with no document of its own still exists while something sits in it.
+        if (yield* this.hasChildren(k)) {
           const now = new Date().toISOString();
           return { type: 'folder', key: k, createdAt: now, updatedAt: now } satisfies Folder;
         }
@@ -310,11 +376,10 @@ export class ArangoStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.findFileRecord(key));
-        if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        const file = yield* this.findFileRecord(key);
+        if (file) return yield* this.toObject(key, file);
+        // Fails with NotFoundError when the key is neither an object nor a folder.
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -325,7 +390,7 @@ export class ArangoStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.findFileRecord(create.key));
+        const existing = yield* this.findFileRecord(create.key);
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
@@ -336,7 +401,10 @@ export class ArangoStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* attempt(
+          () => this.serialize(extension, create.content),
+          `Could not serialize ArangoDB document ${create.key}`,
+        );
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const fullPath = this.filePath(create.key, extension);
         const now = new Date().toISOString();
@@ -351,8 +419,8 @@ export class ArangoStorageRepository extends StorageRepository {
           createdAt: now,
           updatedAt: now,
         };
-        // `INSERT @doc INTO collection` — AQL idiom for inserts with
-        // RETURN NEW (we discard the return since we re-fetch below).
+        yield* this.ensureFolders(parent);
+        // A concurrent create of the same key loses here with errorNum 1210 → EntryAlreadyExistsError.
         yield* liftResult(this.dataSource.aql(
           `INSERT @doc INTO ${this.fileCollection} RETURN NEW`,
           { doc },
@@ -365,18 +433,41 @@ export class ArangoStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileRecord(update.key));
+        const existing = yield* this.findFileRecord(update.key);
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`ArangoDB document not found: ${update.key}`));
         }
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && expected !== existing._rev) {
+          return yield* Effect.fail(
+            new VersionMismatchError(
+              `ArangoDB document ${update.key} is at revision ${existing._rev}, not ${expected}`,
+            ),
+          );
+        }
         if (update.content) {
+          const content = update.content;
           const extension = existing.extension ?? this.defaultFileExtension;
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
-          // `UPDATE @key WITH @changes IN collection` — AQL by-key update.
-          yield* liftResult(this.dataSource.aql(
-            `UPDATE @key WITH @changes IN ${this.fileCollection} RETURN NEW`,
-            { key: existing._key, changes: { content: serialized, updatedAt: new Date().toISOString() } },
-          ));
+          const serialized = yield* attempt(
+            () => this.serialize(extension, content),
+            `Could not serialize ArangoDB document ${update.key}`,
+          );
+          const changes = { content: serialized, updatedAt: new Date().toISOString() };
+          // With a revision, ArangoDB compares `_rev` itself, so a write that lands
+          // between the read above and this update still fails (errorNum 1200).
+          yield* liftResult(
+            expected === undefined
+              ? this.dataSource.aql(
+                `UPDATE @key WITH @changes IN ${this.fileCollection} RETURN NEW`,
+                { key: existing._key, changes },
+              )
+              : this.dataSource.aql(
+                `UPDATE { _key: @key, _rev: @rev } WITH @changes IN ${this.fileCollection}
+                   OPTIONS { ignoreRevs: false }
+                   RETURN NEW`,
+                { key: existing._key, rev: expected, changes },
+              ),
+          );
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -386,10 +477,14 @@ export class ArangoStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileRecord(create.key));
+        const existing = yield* this.findFileRecord(create.key);
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
-        const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+        const content = create.content;
+        const serialized = content
+          ? yield* attempt(
+            () => this.serialize(extension, content),
+            `Could not serialize ArangoDB document ${create.key}`,
+          )
           : '';
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const fullPath = this.filePath(create.key, extension);
@@ -405,9 +500,8 @@ export class ArangoStorageRepository extends StorageRepository {
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
         };
-        // Direct document upsert (replace mode) for idempotency. The AQL
-        // alternative is `UPSERT @lookup INSERT @doc UPDATE @changes` —
-        // wordier than the REST shortcut.
+        yield* this.ensureFolders(parent);
+        // Direct document upsert (replace mode) for idempotency.
         yield* liftResult(this.dataSource.upsertDocument(this.fileCollection, doc, { overwriteMode: 'replace' }));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
@@ -419,26 +513,16 @@ export class ArangoStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(folderCreate.key);
         if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
-        const { parent, name } = splitPath(k);
-        const now = new Date().toISOString();
-        yield* liftResult(this.dataSource.upsertDocument(this.folderCollection, {
-          _key: pathToKey(k),
-          type: TYPE_FOLDER,
-          path: k,
-          parent,
-          name,
-          createdAt: now,
-          updatedAt: now,
-        } as StoredRecord, { overwriteMode: 'ignore' }));
+        yield* this.ensureFolders(k);
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
     );
   }
 
   /**
-   * `removeAtoms(N)` removes every resolved object with ONE AQL query
-   * that traverses the bound paths and REMOVEs each. The whole query runs
-   * as one transaction per AQL semantics.
+   * Every key is resolved before anything is deleted, and a failed lookup
+   * fails the whole call. The objects are then removed by ONE AQL query,
+   * which runs as one transaction:
    *
    * ```aql
    * FOR doc IN contentia_files
@@ -447,116 +531,90 @@ export class ArangoStorageRepository extends StorageRepository {
    *   RETURN OLD._key
    * ```
    *
-   * When a key resolves to no file, we probe the folder collection
-   * before emitting NotFoundError — so folder keys are removed too.
+   * A key that is not an object is treated as a folder: one with something
+   * in it is skipped with a recoverable `ForbiddenError`, an empty folder
+   * document is removed, and anything else is skipped with a recoverable
+   * `NotFoundError`.
    */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
         const cleanKeys = keys.map(s => stripSlashes(s)).filter(s => s !== '');
         const skipped0 = keys.length - cleanKeys.length;
-        if (cleanKeys.length === 0) {
-          for (let i = 0; i < skipped0; i++) {
-            yield* emit.recoverableError(new BadRequestError('Refusing to delete empty key'));
+        for (let i = 0; i < skipped0; i++) {
+          yield* emit.recoverableError(new BadRequestError('Refusing to delete empty key'));
+        }
+        if (cleanKeys.length === 0) return { removed: 0, skipped: skipped0 };
+
+        // ── Resolve every key: object, non-empty folder, empty folder document, or nothing.
+        const files: Array<{ key: string, record: FileRecord }> = [];
+        const emptyFolders: Array<{ key: string, docKey: string }> = [];
+        const nonEmptyFolders: string[] = [];
+        const missing: string[] = [];
+        for (const k of cleanKeys) {
+          const record = yield* this.findFileRecord(k);
+          if (record) {
+            files.push({ key: k, record });
+            continue;
           }
-          return { removed: 0, skipped: skipped0 };
+          if (yield* this.hasChildren(k)) {
+            nonEmptyFolders.push(k);
+            continue;
+          }
+          const folder = yield* liftResult(this.dataSource.getDocument<StoredRecord>(
+            this.folderCollection,
+            pathToKey(k),
+          ));
+          if (folder) emptyFolders.push({ key: k, docKey: folder._key });
+          else missing.push(k);
         }
 
-        // ── Round-trip 1: resolve every key to its full path.
-        const resolved = yield* Effect.promise(async () => {
-          const out: Array<{ key: string, resolved: (StoredRecord & ArangoDocMeta) | null }> = [];
-          for (const k of cleanKeys) {
-            out.push({ key: k, resolved: await this.findFileRecord(k) });
-          }
-          return out;
-        });
-
-        const found = resolved.filter(r => r.resolved !== null) as Array<{
-          key: string,
-          resolved: StoredRecord & ArangoDocMeta,
-        }>;
-        const fileMissing = resolved.filter(r => r.resolved === null).map(r => r.key);
-
-        // ── Round-trip 1b: for keys with no matching file, probe folder collection.
-        interface FolderProbeResult {
-          key: string;
-          explicit: (StoredRecord & ArangoDocMeta) | null;
-          hasChildren: boolean;
-        }
-        const folderProbes = yield* Effect.promise(async (): Promise<FolderProbeResult[]> => {
-          const results: FolderProbeResult[] = [];
-          for (const k of fileMissing) {
-            const explicitResult = await this.dataSource.getDocument<StoredRecord>(
-              this.folderCollection,
-              pathToKey(k),
-            );
-            const explicit = Result.isSuccess(explicitResult) ? explicitResult.success : null;
-            let hasChildren = false;
-            if (explicit) {
-              const childResult = await this.dataSource.aql<unknown>(
-                `FOR doc IN ${this.fileCollection}
-                   FILTER doc.parent == @parent
-                   LIMIT 1
-                   RETURN doc`,
-                { parent: k },
-              );
-              if (Result.isSuccess(childResult) && childResult.success.length > 0) {
-                hasChildren = true;
-              } else {
-                const folderChildResult = await this.dataSource.aql<unknown>(
-                  `FOR doc IN ${this.folderCollection}
-                     FILTER doc.parent == @parent
-                     LIMIT 1
-                     RETURN doc`,
-                  { parent: k },
-                );
-                hasChildren = Result.isSuccess(folderChildResult) && folderChildResult.success.length > 0;
-              }
+        // ── ONE AQL `FOR ... REMOVE` query for every object. It returns the
+        // `_key` of each document it removed; one deleted in the meantime is missing.
+        let removed = 0;
+        if (files.length > 0) {
+          const removedKeys = new Set(
+            yield* liftResult(this.dataSource.aql<string>(
+              `FOR doc IN ${this.fileCollection}
+                 FILTER doc.path IN @paths
+                 REMOVE doc IN ${this.fileCollection}
+                 RETURN OLD._key`,
+              { paths: files.map(f => f.record.path) },
+            )),
+          );
+          for (const f of files) {
+            if (removedKeys.has(f.record._key)) {
+              removed += 1;
+              yield* emit.data(f.key);
+            } else {
+              missing.push(f.key);
             }
-            results.push({ key: k, explicit, hasChildren });
           }
-          return results;
-        });
-
-        const emptyFolders = folderProbes.filter(p => p.explicit !== null && !p.hasChildren) as Array<
-          FolderProbeResult & { explicit: StoredRecord & ArangoDocMeta }
-        >;
-        const nonEmptyFolders = folderProbes.filter(p => p.explicit !== null && p.hasChildren);
-        const trulyMissing = folderProbes.filter(p => p.explicit === null);
-
-        // ── Round-trip 2: ONE AQL `FOR ... REMOVE` query, atomic at the
-        // collection level.
-        if (found.length > 0) {
-          const paths = found.map(f => f.resolved.path);
-          yield* liftResult(this.dataSource.aql<string>(
-            `FOR doc IN ${this.fileCollection}
-               FILTER doc.path IN @paths
-               REMOVE doc IN ${this.fileCollection}
-               RETURN OLD._key`,
-            { paths },
-          ));
         }
 
-        // ── Round-trip 3: delete empty folder records one by one.
+        // ── Empty folder documents, one query each.
         for (const ef of emptyFolders) {
-          yield* liftResult(this.dataSource.aql<string>(
+          const result = yield* Effect.result(liftResult(this.dataSource.aql<string>(
             `REMOVE @key IN ${this.folderCollection} RETURN OLD._key`,
-            { key: ef.explicit._key },
-          ));
+            { key: ef.docKey },
+          )));
+          if (Result.isSuccess(result)) {
+            removed += 1;
+            yield* emit.data(ef.key);
+          } else if (result.failure instanceof NotFoundError) {
+            missing.push(ef.key);
+          } else {
+            return yield* Effect.fail(result.failure);
+          }
         }
 
-        for (const f of found) yield* emit.data(f.key);
-        for (const ef of emptyFolders) yield* emit.data(ef.key);
-        for (const nef of nonEmptyFolders) {
-          yield* emit.recoverableError(new ForbiddenError(`Cannot remove non-empty folder: ${nef.key}`));
+        for (const k of nonEmptyFolders) {
+          yield* emit.recoverableError(new ForbiddenError(`Cannot remove non-empty folder: ${k}`));
         }
-        for (const m of trulyMissing) {
-          yield* emit.recoverableError(new NotFoundError(`ArangoDB document not found: ${m.key}`));
+        for (const k of missing) {
+          yield* emit.recoverableError(new NotFoundError(`ArangoDB document not found: ${k}`));
         }
-        return {
-          removed: found.length + emptyFolders.length,
-          skipped: skipped0 + nonEmptyFolders.length + trulyMissing.length,
-        };
+        return { removed, skipped: skipped0 + nonEmptyFolders.length + missing.length };
       })
     );
   }

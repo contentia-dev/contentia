@@ -3,12 +3,15 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  type ContentiaError,
+  ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  ForbiddenError,
+  InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -62,6 +65,9 @@ const DEFAULT_IGNORE_LIST = [
 const TYPE_FILE = 'file';
 const TYPE_FOLDER = 'folder';
 
+/** Rows per listing request. Listings page until a request returns no rows. */
+const LIST_PAGE_SIZE = 1000;
+
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
 
@@ -81,6 +87,9 @@ const validateIdentifier = (name: string): void => {
   }
 };
 
+/** A ClickHouse string literal: backslashes and single quotes escaped. */
+const sqlString = (value: string): string => `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+
 interface StorageRow {
   path: string;
   parent: string;
@@ -88,17 +97,25 @@ interface StorageRow {
   type: 'file' | 'folder';
   extension?: string;
   content?: string;
+  /** `UInt64`. ClickHouse writes it as a JSON number or, with `output_format_json_quote_64bit_integers = 1`, a string. */
   version?: string | number;
   createdAt?: string;
   updatedAt?: string;
 }
 
+const versionOf = (row: StorageRow): number => Number(row.version ?? 0);
+
+const revisionOf = (row: StorageRow): string | undefined =>
+  row.version === undefined ? undefined : String(versionOf(row));
+
+/** A version newer than `previous`, so every write to a key changes its revision. */
+const nextVersion = (previous?: StorageRow): number => Math.max(Date.now(), previous ? versionOf(previous) + 1 : 0);
+
 /**
  * A {@link StorageRepository} backed by a ClickHouse `ReplacingMergeTree`
- * table. Designed around ClickHouse's append-mostly OLAP model — every
- * write is an INSERT with a monotonically increasing `version` column;
- * `ReplacingMergeTree` deduplicates by ORDER BY key, keeping the row
- * with the highest version.
+ * table. Every write is an INSERT of a whole row with a higher `version`;
+ * `ReplacingMergeTree` keeps the row with the highest version per ORDER BY
+ * key, and every read uses `FINAL` to see that row.
  *
  * Recommended schema (provision once via `clickhouse-client` or the UI):
  *
@@ -118,25 +135,14 @@ interface StorageRow {
  * ORDER BY (type, parent, name);
  * ```
  *
- * Four ClickHouse idioms shape the wire format:
+ * Wire format:
  *
- *  - **`INSERT … FORMAT JSONEachRow` + NDJSON body.** Writes batch
- *    naturally via the streaming format; we send N rows in one HTTP
- *    request, body is `{...}\n{...}\n{...}\n`.
- *
- *  - **`SELECT … FROM table FINAL`.** The `FINAL` keyword forces a
- *    merge-on-read for `ReplacingMergeTree`, returning the latest
- *    version per ORDER BY key.
- *
- *  - **`?query=…` URL parameter for SELECTs.** SQL lives in the URL,
- *    body stays empty (or carries INSERT data).
- *
- *  - **`DELETE FROM … WHERE path IN (?, ?, …)` lightweight deletes.**
- *    `removeAtoms(N)` packs into a single statement, the same shape as
- *    `contentia/storage/postgrest`. Older ClickHouse versions required
- *    `ALTER TABLE ... DELETE` mutations (asynchronous, eventual);
- *    lightweight deletes with `mutations_sync = 1` are synchronous at
- *    the statement level.
+ *  - Writes are `INSERT … FORMAT JSONEachRow` with an NDJSON body. Creating
+ *    an object inserts its missing ancestor folder rows in the same request.
+ *  - Reads are `SELECT … FROM table FINAL`, with values passed as
+ *    `{name:Type}` query parameters.
+ *  - `removeAtoms` sends one lightweight `DELETE` with
+ *    `lightweight_deletes_sync = 2`, so the rows are gone when it returns.
  */
 export class ClickHouseStorageRepository extends StorageRepository {
   private readonly dataSource: ClickHouseDataSource;
@@ -188,28 +194,42 @@ export class ClickHouseStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
+  private serializerFor(
+    extension: string,
+  ): Effect.Effect<NonNullable<StorageSerializerRegistry[string]>, ContentiaError> {
     const ext = extension.startsWith('.') ? extension.slice(1) : extension;
     const serializer = this.serializerRegistry[ext];
     if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
+      return Effect.fail(
+        new BadRequestError(
+          `No serializer found for file extension: .${ext}. `
+            + `Available formats: ${this.availableExtensions.join(', ')}`,
+        ),
       );
     }
-    return serializer.serializeDocumentFileContents(content, {});
+    return Effect.succeed(serializer);
   }
 
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
+  private serialize(extension: string, content: StorageObjectContent): Effect.Effect<string, ContentiaError> {
+    return Effect.flatMap(this.serializerFor(extension), serializer =>
+      Effect.tryPromise({
+        try: () => serializer.serializeDocumentFileContents(content, {}),
+        catch: cause =>
+          cause instanceof ContentiaError
+            ? cause
+            : new InvalidData(`Could not serialize content as .${extension}`, { cause }),
+      }));
+  }
+
+  private deserialize(extension: string, raw: string): Effect.Effect<StorageObjectContent, ContentiaError> {
+    return Effect.flatMap(this.serializerFor(extension), serializer =>
+      Effect.tryPromise({
+        try: () => serializer.deserializeDocumentFileContents(raw, {}),
+        catch: cause =>
+          cause instanceof ContentiaError
+            ? cause
+            : new InvalidData(`Could not parse stored .${extension} content`, { cause }),
+      }));
   }
 
   private filePath(key: string, extension: string): string {
@@ -218,27 +238,116 @@ export class ClickHouseStorageRepository extends StorageRepository {
   }
 
   /**
-   * Resolve an extension-free key to its row via a single SELECT FINAL.
-   * The `FINAL` modifier ensures latest-version-wins semantics for the
-   * `ReplacingMergeTree` engine — without it, in-flight merges might
-   * surface older versions.
-   *
-   *     SELECT path, parent, name, type, extension, content, version
-   *     FROM contentia_storage FINAL
-   *     WHERE type = {type:String} AND parent = {parent:String} AND name = {name:String}
-   *     LIMIT 1
+   * Resolve an extension-free key to its object row, or `null` when there is
+   * none. A failed query fails the effect; it never reads as a missing row.
    */
-  private async findFileRow(key: string): Promise<StorageRow | null> {
+  private findFileRow(key: string): Effect.Effect<StorageRow | null, ContentiaError> {
     const { parent, name } = splitPath(this.stripExtension(key));
-    const r = await this.dataSource.query<StorageRow>(
-      `SELECT path, parent, name, type, extension, content, version, createdAt, updatedAt
-       FROM ${this.tableName} FINAL
-       WHERE type = {type:String} AND parent = {parent:String} AND name = {name:String}
-       LIMIT 1`,
-      { type: TYPE_FILE, parent, name },
+    return Effect.map(
+      liftResult(this.dataSource.query<StorageRow>(
+        `SELECT path, parent, name, type, extension, content, version, createdAt, updatedAt
+         FROM ${this.tableName} FINAL
+         WHERE type = {type:String} AND parent = {parent:String} AND name = {name:String}
+         LIMIT 1`,
+        { type: TYPE_FILE, parent, name },
+      )),
+      rows => rows[0] ?? null,
     );
-    if (Result.isFailure(r)) return null;
-    return r.success[0] ?? null;
+  }
+
+  /** The folder row at `path`, or `null` when there is none. */
+  private findFolderRow(path: string): Effect.Effect<StorageRow | null, ContentiaError> {
+    return Effect.map(
+      liftResult(this.dataSource.query<StorageRow>(
+        `SELECT path, parent, name, type, createdAt, updatedAt
+         FROM ${this.tableName} FINAL
+         WHERE type = {type:String} AND path = {path:String}
+         LIMIT 1`,
+        { type: TYPE_FOLDER, path },
+      )),
+      rows => rows[0] ?? null,
+    );
+  }
+
+  /** Whether anything sits directly inside `folder` (`''` is the root). */
+  private hasChildren(folder: string): Effect.Effect<boolean, ContentiaError> {
+    return Effect.map(
+      liftResult(this.dataSource.query<StorageRow>(
+        `SELECT path FROM ${this.tableName} FINAL WHERE parent = {parent:String} LIMIT 1`,
+        { parent: folder },
+      )),
+      rows => rows.length > 0,
+    );
+  }
+
+  /**
+   * Rows for the folders on the way to `folderKey` (inclusive) that have no
+   * folder row yet. One query, whatever the depth. Existing folder rows are
+   * left alone, so their `createdAt` is kept.
+   */
+  private missingFolderRows(
+    folderKey: string,
+    now: string,
+  ): Effect.Effect<Array<Record<string, unknown>>, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const trimmed = stripSlashes(folderKey);
+      if (trimmed === '') return [];
+      const segments = trimmed.split('/');
+      const chain = segments.map((_, i) => segments.slice(0, i + 1).join('/'));
+      const params: Record<string, string> = { type: TYPE_FOLDER };
+      chain.forEach((path, i) => {
+        params[`a${i}`] = path;
+      });
+      const existing = yield* liftResult(this.dataSource.query<{ path: string }>(
+        `SELECT path FROM ${this.tableName} FINAL
+         WHERE type = {type:String} AND path IN (${chain.map((_, i) => `{a${i}:String}`).join(', ')})`,
+        params,
+      ));
+      const present = new Set(existing.map(row => row.path));
+      return chain.filter(path => !present.has(path)).map(path => {
+        const { parent, name } = splitPath(path);
+        return {
+          path,
+          parent,
+          name,
+          type: TYPE_FOLDER,
+          extension: '',
+          content: '',
+          version: nextVersion(),
+          createdAt: now,
+          updatedAt: now,
+        };
+      });
+    });
+  }
+
+  private toObject(key: string, row: StorageRow): Effect.Effect<StorageObject, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const extension = row.extension || this.defaultFileExtension;
+      const content = yield* this.deserialize(extension, row.content ?? '');
+      return {
+        type: 'object',
+        key: stripSlashes(key),
+        createdAt: row.createdAt ?? new Date(0).toISOString(),
+        updatedAt: row.updatedAt ?? new Date(0).toISOString(),
+        content,
+        metadata: { extension, revisionId: revisionOf(row) },
+      } satisfies StorageObject;
+    });
+  }
+
+  /** What `removeAtoms` deletes for `key`: its object row, or its folder row when the folder is empty. */
+  private resolveRemoval(key: string): Effect.Effect<{ type: 'file' | 'folder', path: string }, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const file = yield* this.findFileRow(key);
+      if (file) return { type: TYPE_FILE, path: file.path } as const;
+      if (yield* this.hasChildren(key)) {
+        return yield* Effect.fail(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
+      }
+      const folder = yield* this.findFolderRow(key);
+      if (folder) return { type: TYPE_FOLDER, path: key } as const;
+      return yield* Effect.fail(new NotFoundError(`ClickHouse row not found: ${key}`));
+    });
   }
 
   // ───────────────────────── contract methods ─────────────────────────
@@ -246,22 +355,11 @@ export class ClickHouseStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const row = yield* Effect.promise(() => this.findFileRow(key));
+        const row = yield* this.findFileRow(key);
         if (!row) {
           return yield* Effect.fail(new NotFoundError(`ClickHouse row not found: ${key}`));
         }
-        const extension = row.extension ?? this.defaultFileExtension;
-        const content = yield* Effect.promise(() => this.deserialize(extension, row.content ?? ''));
-        return {
-          type: 'object',
-          key: stripSlashes(key),
-          createdAt: row.createdAt ?? new Date(0).toISOString(),
-          updatedAt: row.updatedAt ?? new Date(0).toISOString(),
-          content,
-          // ClickHouse exposes the row's monotonic version — that IS the
-          // revision identifier (the ReplacingMergeTree dedup key).
-          metadata: { extension, revisionId: String(row.version ?? row.path) },
-        } satisfies StorageObject;
+        return yield* this.toObject(key, row);
       })
     );
   }
@@ -271,23 +369,17 @@ export class ClickHouseStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(key);
         if (k === '') {
-          const probe = yield* liftResult(this.dataSource.query<{ c: number }>(
-            `SELECT count() AS c FROM ${this.tableName} FINAL`,
+          const any = yield* liftResult(this.dataSource.query<StorageRow>(
+            `SELECT path FROM ${this.tableName} FINAL LIMIT 1`,
           ));
-          if ((probe[0]?.c ?? 0) === 0) {
+          if (any.length === 0) {
             return yield* Effect.fail(new NotFoundError('ClickHouse root folder is empty'));
           }
           const now = new Date().toISOString();
           return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
         }
-        const explicit = yield* liftResult(this.dataSource.query<StorageRow>(
-          `SELECT * FROM ${this.tableName} FINAL
-           WHERE type = {type:String} AND path = {path:String}
-           LIMIT 1`,
-          { type: TYPE_FOLDER, path: k },
-        ));
-        if (explicit.length > 0) {
-          const row = explicit[0]!;
+        const row = yield* this.findFolderRow(k);
+        if (row) {
           return {
             type: 'folder',
             key: k,
@@ -295,12 +387,8 @@ export class ClickHouseStorageRepository extends StorageRepository {
             updatedAt: row.updatedAt ?? new Date(0).toISOString(),
           } satisfies Folder;
         }
-        // Implicit folder — any descendant?
-        const child = yield* liftResult(this.dataSource.query<{ c: number }>(
-          `SELECT count() AS c FROM ${this.tableName} FINAL WHERE parent = {parent:String}`,
-          { parent: k },
-        ));
-        if ((child[0]?.c ?? 0) > 0) {
+        // No folder row (written by another tool): a folder with children still exists.
+        if (yield* this.hasChildren(k)) {
           const now = new Date().toISOString();
           return { type: 'folder', key: k, createdAt: now, updatedAt: now } satisfies Folder;
         }
@@ -312,11 +400,9 @@ export class ClickHouseStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* Effect.promise(() => this.findFileRow(key));
-        if (file) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
-        const folder = yield* Effect.result(ContentiaTask.runValueForwarding(this.getFolder(key), emit));
-        if (Result.isSuccess(folder)) return folder.success;
-        return yield* Effect.fail(new BadRequestError(`Path not found: ${key}`));
+        const file = yield* this.findFileRow(key);
+        if (file) return yield* this.toObject(key, file);
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
   }
@@ -327,30 +413,32 @@ export class ClickHouseStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* Effect.promise(() => this.findFileRow(create.key));
+        const { parent, name } = splitPath(this.stripExtension(create.key));
+        if (name === '') {
+          return yield* Effect.fail(new BadRequestError('Cannot create the storage root as an object'));
+        }
+        const existing = yield* this.findFileRow(create.key);
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
               `An object with key "${create.key}" already exists with extension .${
-                existing.extension ?? this.defaultFileExtension
+                existing.extension || this.defaultFileExtension
               }`,
             ),
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
-        const { parent, name } = splitPath(this.stripExtension(create.key));
-        const fullPath = this.filePath(create.key, extension);
+        const serialized = yield* this.serialize(extension, create.content);
         const now = new Date().toISOString();
-        // INSERT via the NDJSON (JSONEachRow) format.
-        yield* liftResult(this.dataSource.insertRows(this.tableName, [{
-          path: fullPath,
+        const folders = yield* this.missingFolderRows(parent, now);
+        yield* liftResult(this.dataSource.insertRows(this.tableName, [...folders, {
+          path: this.filePath(create.key, extension),
           parent,
           name,
           type: TYPE_FILE,
           extension,
           content: serialized,
-          version: Date.now(),
+          version: nextVersion(),
           createdAt: now,
           updatedAt: now,
         }]));
@@ -362,28 +450,34 @@ export class ClickHouseStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileRow(update.key));
+        const existing = yield* this.findFileRow(update.key);
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`ClickHouse row not found: ${update.key}`));
         }
-        if (update.content) {
-          const extension = existing.extension ?? this.defaultFileExtension;
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
-          // ReplacingMergeTree semantics — re-insert with a newer version
-          // and the old row is dedup'd away on the next merge. Reads with
-          // FINAL see the new row immediately.
-          yield* liftResult(this.dataSource.insertRows(this.tableName, [{
-            path: existing.path,
-            parent: existing.parent,
-            name: existing.name,
-            type: TYPE_FILE,
-            extension,
-            content: serialized,
-            version: Date.now(),
-            createdAt: existing.createdAt ?? new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          }]));
+        const expected = update.metadata?.revisionId;
+        const current = revisionOf(existing);
+        if (expected !== undefined && expected !== current) {
+          return yield* Effect.fail(
+            new VersionMismatchError(
+              `ClickHouse object "${update.key}" is at revision ${current}, not ${expected}`,
+            ),
+          );
         }
+        if (!update.content) return yield* this.toObject(update.key, existing);
+        const extension = existing.extension || this.defaultFileExtension;
+        const serialized = yield* this.serialize(extension, update.content);
+        // A newer version replaces the row; FINAL reads see it at once.
+        yield* liftResult(this.dataSource.insertRows(this.tableName, [{
+          path: existing.path,
+          parent: existing.parent,
+          name: existing.name,
+          type: TYPE_FILE,
+          extension,
+          content: serialized,
+          version: nextVersion(existing),
+          createdAt: existing.createdAt ?? new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        }]));
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
@@ -392,28 +486,14 @@ export class ClickHouseStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const existing = yield* Effect.promise(() => this.findFileRow(create.key));
-        const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
-        const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
-          : '';
-        const { parent, name } = splitPath(this.stripExtension(create.key));
-        const fullPath = existing?.path ?? this.filePath(create.key, extension);
-        const now = new Date().toISOString();
-        // Always INSERT — ReplacingMergeTree dedups on background merge.
-        // No conditional INSERT-or-UPDATE needed at the application layer.
-        yield* liftResult(this.dataSource.insertRows(this.tableName, [{
-          path: fullPath,
-          parent,
-          name,
-          type: TYPE_FILE,
-          extension,
-          content: serialized,
-          version: Date.now(),
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-        }]));
-        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
+        const existing = yield* this.findFileRow(create.key);
+        if (existing) {
+          return yield* ContentiaTask.runValueForwarding(
+            this.updateObject({ key: create.key, content: create.content, metadata: create.metadata }),
+            emit,
+          );
+        }
+        return yield* ContentiaTask.runValueForwarding(this.createObject(create), emit);
       })
     );
   }
@@ -423,21 +503,8 @@ export class ClickHouseStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const k = stripSlashes(folderCreate.key);
         if (k === '') return yield* ContentiaTask.runValueForwarding(this.getFolder(''), emit);
-        const { parent, name } = splitPath(k);
-        const now = new Date().toISOString();
-        // Idempotent — re-inserting an identical folder produces a new
-        // version that dedups away on merge.
-        yield* liftResult(this.dataSource.insertRows(this.tableName, [{
-          path: k,
-          parent,
-          name,
-          type: TYPE_FOLDER,
-          extension: '',
-          content: '',
-          version: Date.now(),
-          createdAt: now,
-          updatedAt: now,
-        }]));
+        const folders = yield* this.missingFolderRows(k, new Date().toISOString());
+        if (folders.length > 0) yield* liftResult(this.dataSource.insertRows(this.tableName, folders));
         return yield* ContentiaTask.runValueForwarding(this.getFolder(k), emit);
       })
     );
@@ -446,47 +513,39 @@ export class ClickHouseStorageRepository extends StorageRepository {
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
-        const cleanKeys = keys.map(s => stripSlashes(s)).filter(s => s !== '');
-        const skipped0 = keys.length - cleanKeys.length;
-        if (cleanKeys.length === 0) {
-          for (let i = 0; i < skipped0; i++) {
-            yield* emit.recoverableError(new BadRequestError('Refusing to delete empty key'));
+        let skipped = 0;
+        const targets: Array<{ key: string, type: 'file' | 'folder', path: string }> = [];
+        for (const key of keys) {
+          const k = stripSlashes(key);
+          if (k === '') {
+            yield* emit.recoverableError(new ForbiddenError('Refusing to delete the storage root'));
+            skipped += 1;
+            continue;
           }
-          return { removed: 0, skipped: skipped0 };
-        }
-
-        // ── Round-trip 1: resolve every key to its full path.
-        const resolved = yield* Effect.promise(async () => {
-          const out: Array<{ key: string, resolved: StorageRow | null }> = [];
-          for (const k of cleanKeys) {
-            out.push({ key: k, resolved: await this.findFileRow(k) });
+          const target = yield* Effect.result(this.resolveRemoval(k));
+          if (Result.isFailure(target)) {
+            yield* emit.recoverableError(target.failure);
+            skipped += 1;
+            continue;
           }
-          return out;
-        });
-
-        const found = resolved.filter(r => r.resolved !== null) as Array<{ key: string, resolved: StorageRow }>;
-        const missing = resolved.filter(r => r.resolved === null);
-
-        // ── Round-trip 2: single lightweight DELETE with IN-list.
-        if (found.length > 0) {
-          const paths = found.map(f => f.resolved.path);
-          // Encode as a literal tuple: ('a', 'b', 'c'). Each path is
-          // SQL-string-escaped (`'` → `\'`).
-          const escapedList = paths
-            .map(p => `'${p.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`)
-            .join(', ');
-          yield* liftResult(this.dataSource.exec(
-            `DELETE FROM ${this.tableName}
-             WHERE type = 'file' AND path IN (${escapedList})
-             SETTINGS mutations_sync = 1`,
-          ));
+          targets.push({ key: k, ...target.success });
         }
+        if (targets.length === 0) return { removed: 0, skipped };
 
-        for (const f of found) yield* emit.data(f.key);
-        for (const m of missing) {
-          yield* emit.recoverableError(new NotFoundError(`ClickHouse row not found: ${m.key}`));
+        // One lightweight DELETE for every resolved row. `(type, path)`
+        // keeps an object path from matching a folder of the same name.
+        const tuples = targets.map(t => `(${sqlString(t.type)}, ${sqlString(t.path)})`).join(', ');
+        const deleted = yield* Effect.result(liftResult(this.dataSource.exec(
+          `DELETE FROM ${this.tableName}
+           WHERE (type, path) IN (${tuples})
+           SETTINGS lightweight_deletes_sync = 2`,
+        )));
+        if (Result.isFailure(deleted)) {
+          for (const _target of targets) yield* emit.recoverableError(deleted.failure);
+          return { removed: 0, skipped: skipped + targets.length };
         }
-        return { removed: found.length, skipped: skipped0 + missing.length };
+        for (const t of targets) yield* emit.data(t.key);
+        return { removed: targets.length, skipped };
       })
     );
   }
@@ -524,12 +583,6 @@ export class ClickHouseStorageRepository extends StorageRepository {
     );
   }
 
-  /**
-   * Single `SELECT ... FROM table FINAL WHERE parent = ?` — one
-   * round-trip. The `FINAL` modifier costs some read performance but
-   * guarantees latest-version visibility, which the listing semantics
-   * require.
-   */
   private collectFilteredSummaries(
     folderKey: string,
     options: ListAtomsOptions,
@@ -542,15 +595,28 @@ export class ClickHouseStorageRepository extends StorageRepository {
     });
   }
 
+  /**
+   * The direct children of one folder: `SELECT … FINAL WHERE parent = …`
+   * in pages of {@link LIST_PAGE_SIZE}, until a page comes back empty. A
+   * short page doesn't end the listing: a server profile with
+   * `max_result_rows` and `result_overflow_mode = 'break'` cuts pages short.
+   */
   private listFolderLevel(folderKey: string): Effect.Effect<AtomSummary[], ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const parent = stripSlashes(folderKey);
-      const rows = yield* liftResult(this.dataSource.query<StorageRow>(
-        `SELECT path, parent, name, type, extension
-         FROM ${this.tableName} FINAL
-         WHERE parent = {parent:String}`,
-        { parent },
-      ));
+      const rows: StorageRow[] = [];
+      for (;;) {
+        const page = yield* liftResult(this.dataSource.query<StorageRow>(
+          `SELECT path, parent, name, type, extension
+           FROM ${this.tableName} FINAL
+           WHERE parent = {parent:String}
+           ORDER BY type, name
+           LIMIT ${LIST_PAGE_SIZE} OFFSET ${rows.length}`,
+          { parent },
+        ));
+        if (page.length === 0) break;
+        rows.push(...page);
+      }
       const summaries: AtomSummary[] = rows.map(row => {
         const callerKey = row.parent === '' ? row.name : `${row.parent}/${row.name}`;
         return row.type === TYPE_FILE
@@ -572,7 +638,7 @@ export class ClickHouseStorageRepository extends StorageRepository {
       },
       pagination: {
         supported: true,
-        description: 'In-memory slicing over JSONEachRow streams; native LIMIT/OFFSET pushdown not yet wired.',
+        description: 'In-memory slicing over the full folder listing.',
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,

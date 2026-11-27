@@ -1,12 +1,22 @@
-import { ContentiaStream, ContentiaTask, NotFoundError, NotImplementedError } from 'contentia/core';
+import { runAssetsRepositoryContract } from 'contentia/assets/testing';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  NotFoundError,
+  NotImplementedError,
+  ServiceUnavailableError,
+} from 'contentia/core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { CloudflareImagesAssetsRepository } from './cf-images-assets-repository.js';
+import { CloudflareImagesAssetsRepository, defaultDeliveryUrl } from './cf-images-assets-repository.js';
 import { type CloudflareImageResource } from './cf-images-datasource.js';
 
 // ---------------------------------------------------------------------------
 // In-memory Cloudflare Images mock. Cloudflare's API wraps every response
 // in `{result, success, errors, messages}` — the mock honours that envelope.
+// An upload with an id that is already taken is refused with 409 (code
+// 5409), and GET / DELETE of a missing id answer 404.
 // ---------------------------------------------------------------------------
 
 const ACCOUNT_ID = 'acct';
@@ -24,6 +34,7 @@ interface StoredImage {
 
 const createMockCfImages = () => {
   const images = new Map<string, StoredImage>();
+  const requests: Array<{ method: string, url: URL }> = [];
 
   const okEnvelope = (result: unknown) => ({
     success: true,
@@ -57,6 +68,7 @@ const createMockCfImages = () => {
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
     const method = (init?.method ?? 'GET').toUpperCase();
+    requests.push({ method, url });
     const prefix = `/client/v4/accounts/${ACCOUNT_ID}/images/v1`;
     if (!url.pathname.startsWith(prefix)) return new Response('not found', { status: 404 });
     const tail = url.pathname.slice(prefix.length);
@@ -65,6 +77,11 @@ const createMockCfImages = () => {
     if (tail === '' && method === 'POST') {
       const form = init?.body as FormData;
       const id = String(form.get('id') ?? `auto-${Date.now()}`);
+      if (images.has(id)) {
+        return json({ success: false, errors: [{ code: 5409, message: 'Resource already exists' }], messages: [] }, {
+          status: 409,
+        });
+      }
       const fileBlob = form.get('file') as Blob | null;
       const body = fileBlob ? await fileBlob.text() : '';
       const filename = (form.get('file') as File | null)?.name;
@@ -110,7 +127,7 @@ const createMockCfImages = () => {
     return new Response(`{"unhandled":"${method} ${url.pathname}"}`, { status: 501 });
   };
 
-  return { images, fetch: fetchImpl };
+  return { images, requests, fetch: fetchImpl };
 };
 
 // ---------------------------------------------------------------------------
@@ -141,6 +158,21 @@ const makeRepo = () =>
   });
 
 const tinyPng = (): Uint8Array => new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+
+runAssetsRepositoryContract({
+  name: 'CloudflareImagesAssetsRepository (in-memory Cloudflare Images)',
+  makeRepo: () =>
+    new CloudflareImagesAssetsRepository({
+      auth: { apiToken: 'cf-test' },
+      accountId: ACCOUNT_ID,
+      accountHash: ACCOUNT_HASH,
+      apiUrl: API_URL,
+      fetch: createMockCfImages().fetch,
+    }),
+  // updateAsset fails with NotImplementedError (tested below). Folders are id
+  // prefixes, so a folder with no images in it doesn't exist to getFolder.
+  skip: ['updateAsset', 'createFolder'],
+});
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -187,20 +219,46 @@ describe('CloudflareImagesAssetsRepository CRUD', () => {
     ).rejects.toThrow(/Disallowed MIME type/);
   });
 
-  it('deleteAssets is idempotent — missing keys count as removed (CF Images delete is idempotent on 404)', async () => {
+  it('deleteAssets skips a missing key with NotFoundError instead of counting it as removed', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createAsset({ key: 'a', content: tinyPng(), mimeType: 'image/png' }));
     await ContentiaTask.runPromise(repo.createAsset({ key: 'b', content: tinyPng(), mimeType: 'image/png' }));
 
-    // Cloudflare Images' DELETE /{id} returns 404 for missing ids; the
-    // data source treats that as success (idempotent semantics). So
-    // `deleteAssets(['a', 'b', 'never-existed'])` reports 3 removed —
-    // unlike Cloudinary, which has a per-key bulk-delete
-    // response shape that distinguishes deleted-vs-not-found.
     const collected = await ContentiaStream.runPromiseCollect(repo.deleteAssets(['a', 'b', 'never-existed']));
-    expect([...collected.data].sort()).toEqual(['a', 'b', 'never-existed']);
-    expect(collected.done.removed).toBe(3);
-    expect(collected.done.skipped).toBe(0);
+    expect([...collected.data].sort()).toEqual(['a', 'b']);
+    expect(collected.done).toEqual({ removed: 2, skipped: 1 });
+    expect(collected.recoverableErrors).toHaveLength(1);
+    expect(collected.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
+  });
+
+  it('deleteAsset treats a missing image as deleted', async () => {
+    await ContentiaTask.runPromise(makeRepo().deleteAsset('never-existed'));
+  });
+
+  it('createAsset on a taken id fails with EntryAlreadyExistsError and keeps the existing image', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createAsset({ key: 'photo', content: tinyPng(), mimeType: 'image/png' }));
+    const before = mock.images.get('photo');
+
+    await expect(
+      ContentiaTask.runPromise(repo.createAsset({ key: 'photo', content: new Uint8Array([1]), mimeType: 'image/png' })),
+    ).rejects.toBeInstanceOf(EntryAlreadyExistsError);
+    expect(mock.images.get('photo')).toBe(before);
+  });
+
+  it('getResource propagates a failed lookup instead of falling back to folders', async () => {
+    const repo = new CloudflareImagesAssetsRepository({
+      auth: { apiToken: 'cf-test' },
+      accountId: ACCOUNT_ID,
+      accountHash: ACCOUNT_HASH,
+      apiUrl: API_URL,
+      fetch: async (input, init) =>
+        (init?.method ?? 'GET') === 'GET' && String(input).endsWith('/images/v1/photo')
+          ? new Response('upstream down', { status: 503 })
+          : mock.fetch(input, init),
+    });
+
+    await expect(ContentiaTask.runPromise(repo.getResource('photo'))).rejects.toBeInstanceOf(ServiceUnavailableError);
   });
 });
 
@@ -229,6 +287,11 @@ describe('CloudflareImagesAssetsRepository URLs and variations', () => {
     expect(variations.thumbnail.url).toBe(`https://imagedelivery.net/${ACCOUNT_HASH}/photo/thumbnail`);
     expect(variations.thumbnail.width).toBe(150);
     expect(variations.medium.url).toBe(`https://imagedelivery.net/${ACCOUNT_HASH}/photo/medium`);
+  });
+
+  it('percent-encodes each id segment in the default delivery URL, `%` as `%25`', () => {
+    expect(defaultDeliveryUrl({ accountHash: ACCOUNT_HASH, imageId: 'photos/100% real #1.png', variant: 'public' }))
+      .toBe(`https://imagedelivery.net/${ACCOUNT_HASH}/photos/100%25%20real%20%231.png/public`);
   });
 
   it('honours `deliveryUrl` override (custom Worker-fronted domain)', async () => {
@@ -276,13 +339,31 @@ describe('CloudflareImagesAssetsRepository virtual folders', () => {
 });
 
 describe('CloudflareImagesAssetsRepository updateAsset', () => {
-  it('returns NotImplementedError — Cloudflare Images has no metadata-update endpoint', async () => {
+  it('fails with NotImplementedError, sends nothing, and points at delete-then-create', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(
       repo.createAsset({ key: 'photos/hero', content: tinyPng(), mimeType: 'image/png' }),
     );
-    await expect(
-      ContentiaTask.runPromise(repo.updateAsset({ key: 'photos/hero', customMetadata: { author: 'test' } })),
-    ).rejects.toThrow(NotImplementedError);
+    const before = mock.requests.length;
+
+    const failure = await ContentiaTask.runPromise(
+      repo.updateAsset({ key: 'photos/hero', customMetadata: { author: 'test' } }),
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(NotImplementedError);
+    expect((failure as Error).message).toMatch(/Delete the asset, then create it again/);
+    expect((failure as Error).message).not.toMatch(/same key/);
+    expect(mock.requests.length).toBe(before);
+
+    // Following the advice works; creating over the existing id would not.
+    await ContentiaTask.runPromise(repo.deleteAsset('photos/hero'));
+    await ContentiaTask.runPromise(
+      repo.createAsset({
+        key: 'photos/hero',
+        content: tinyPng(),
+        mimeType: 'image/png',
+        customMetadata: { author: 'test' },
+      }),
+    );
+    expect(mock.images.get('photos/hero')?.metadata).toEqual({ author: 'test' });
   });
 });
