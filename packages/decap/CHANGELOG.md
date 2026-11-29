@@ -1,5 +1,14 @@
 # @contentia/decap
 
+## 0.1.0-alpha.3
+
+### Patch Changes
+
+- Updated dependencies [7981eb2]
+- Updated dependencies [7981eb2]
+- Updated dependencies [7981eb2]
+  - contentia@0.1.0-alpha.3
+
 ## 0.1.0-alpha.2
 
 ### Minor Changes
