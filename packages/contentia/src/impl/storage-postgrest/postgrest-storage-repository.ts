@@ -3,7 +3,8 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  ContentiaError,
+  ConflictError,
+  type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
@@ -22,7 +23,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -33,8 +33,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -70,6 +72,22 @@ const TYPE_FOLDER = 'folder';
 /** How often a blind `updateObject` retries when another writer changes the row between its read and its write. */
 const MAX_UPDATE_ATTEMPTS = 3;
 
+/**
+ * How often `createObject` and `createFolder` retry when a folder above the
+ * key is removed between the moment their `INSERT` skipped it as present and
+ * the moment it checked the foreign key.
+ */
+const MAX_INSERT_ATTEMPTS = 3;
+
+/** The unique constraint `createObject` and `createFolder` skip existing rows on. */
+const ROW_IDENTITY = ['Type', 'Path'] as const;
+
+/** A row as `createObject` and `createFolder` insert it: every row has the same keys. */
+type NewRow = Pick<StorageRow, 'Parent' | 'Name' | 'Path' | 'Type'> & {
+  Extension: string | null,
+  Content: string | null,
+};
+
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
 
@@ -102,16 +120,29 @@ const nextUpdatedAt = (current: string | undefined): string => {
  * Column names are PascalCase (quoted in SQL) because PostgREST filter
  * parameters are case-sensitive — `?Parent=eq.foo` maps to `"Parent"`.
  *
- *     "Parent"    text not null
- *     "Name"      text not null
- *     "Path"      text not null unique
- *     "Type"      text not null check ("Type" in ('file','folder'))
- *     "Extension" text
- *     "Content"   text
- *     created_at  timestamptz not null default now()
- *     updated_at  timestamptz not null default now()
+ * ```sql
+ * create table contentia_storage (
+ *   id           uuid primary key default gen_random_uuid(),
+ *   "Parent"     text not null,
+ *   "Name"       text not null,
+ *   "Path"       text not null,
+ *   "Type"       text not null check ("Type" in ('file', 'folder')),
+ *   "Extension"  text,
+ *   "Content"    text,
+ *   created_at   timestamptz not null default now(),
+ *   updated_at   timestamptz not null default now(),
+ *   "ParentType" text generated always as (case when "Parent" <> '' then 'folder' end) stored,
+ *   unique ("Type", "Path"),
+ *   foreign key ("ParentType", "Parent") references contentia_storage ("Type", "Path")
+ * );
+ * create index contentia_storage_parent_idx on contentia_storage ("Parent");
+ * ```
  *
- * The repository assumes the table is provisioned and never runs DDL.
+ * `unique ("Type", "Path")` allows one object and one folder per key. The
+ * foreign key ties every row below the root to its folder's row, so Postgres
+ * refuses to delete a folder that still has something in it and to insert
+ * into a folder that is gone. The repository assumes the table is
+ * provisioned and never runs DDL.
  *
  * `metadata.revisionId` is the row's `updated_at`. Every write sets a
  * new, strictly later `updated_at` and filters on the one it read
@@ -152,46 +183,14 @@ export class PostgrestStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private serializerFor(extension: string) {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      return Effect.fail(
-        new BadRequestError(
-          `No serializer found for file extension: .${ext}. `
-            + `Available formats: ${this.availableExtensions.join(', ')}`,
-        ),
-      );
-    }
-    return Effect.succeed(serializer);
-  }
-
-  private serialize(extension: string, content: StorageObjectContent): Effect.Effect<string, ContentiaError> {
-    return Effect.flatMap(this.serializerFor(extension), serializer =>
-      Effect.tryPromise({
-        try: () => serializer.serializeDocumentFileContents(content, {}),
-        catch: cause =>
-          cause instanceof ContentiaError
-            ? cause
-            : new InvalidData(`Failed to serialize content as .${extension}`, { cause }),
-      }));
-  }
-
-  private deserialize(extension: string, raw: string): Effect.Effect<StorageObjectContent, ContentiaError> {
-    return Effect.flatMap(this.serializerFor(extension), serializer =>
-      Effect.tryPromise({
-        try: () => serializer.deserializeDocumentFileContents(raw, {}),
-        catch: cause =>
-          cause instanceof ContentiaError
-            ? cause
-            : new InvalidData(`Failed to parse stored .${extension} content`, { cause }),
-      }));
-  }
-
   private toStorageObject(key: string, row: StorageRow): Effect.Effect<StorageObject, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const extension = row.Extension ?? '';
-      const content = yield* this.deserialize(extension, row.Content ?? '');
+      const content = yield* deserializeStorageContent(this.serializerRegistry, {
+        key,
+        extension,
+        raw: row.Content ?? '',
+      });
       return {
         type: 'object',
         key: trimSlashes(key),
@@ -227,41 +226,40 @@ export class PostgrestStorageRepository extends StorageRepository {
     return Result.succeed(rows.success[0] ?? null);
   }
 
-  /** Insert one row; fails with `ForbiddenError` when the server reports no inserted row. */
-  private async insertOne(row: Omit<StorageRow, 'created_at' | 'updated_at'>): Promise<ContentiaResult<StorageRow>> {
-    const inserted = await this.dataSource.insert<StorageRow>([row as StorageRow]);
-    if (Result.isFailure(inserted)) return Result.fail(inserted.failure);
-    const first = inserted.success[0];
-    if (!first) {
-      return Result.fail(new ForbiddenError(`PostgREST inserted no row for "${row.Path}"; check row-level security`));
-    }
-    return Result.succeed(first);
+  /** Rows for `folderKey` and every folder above it, root first. */
+  private folderChainRows(folderKey: string): NewRow[] {
+    const trimmed = trimSlashes(folderKey);
+    if (trimmed === '') return [];
+    const segments = trimmed.split('/');
+    return segments.map((name, i) => ({
+      Parent: segments.slice(0, i).join('/'),
+      Name: name,
+      Path: segments.slice(0, i + 1).join('/'),
+      Type: TYPE_FOLDER,
+      Extension: null,
+      Content: null,
+    }));
   }
 
-  private async ensureFolderChain(folderKey: string): Promise<ContentiaResult<void>> {
-    const trimmed = trimSlashes(folderKey);
-    if (trimmed === '') return Result.succeed(undefined);
-    const segments = trimmed.split('/');
-    for (let i = 0; i < segments.length; i++) {
-      const ancestorPath = segments.slice(0, i + 1).join('/');
-      const existing = await this.findFolder(ancestorPath);
-      if (Result.isFailure(existing)) return Result.fail(existing.failure);
-      if (existing.success) continue;
-      const inserted = await this.insertOne({
-        Parent: segments.slice(0, i).join('/'),
-        Name: segments[i]!,
-        Path: ancestorPath,
-        Type: TYPE_FOLDER,
-      });
-      if (Result.isSuccess(inserted)) continue;
-      // A concurrent writer may have created the same folder; anything else
-      // holding the path (an object) is a real conflict.
-      if (!(inserted.failure instanceof EntryAlreadyExistsError)) return Result.fail(inserted.failure);
-      const raced = await this.findFolder(ancestorPath);
-      if (Result.isFailure(raced)) return Result.fail(raced.failure);
-      if (!raced.success) return Result.fail(inserted.failure);
-    }
-    return Result.succeed(undefined);
+  /**
+   * Insert `rows` in one statement, skipping the ones whose (Type, Path)
+   * already exists; returns the rows that were inserted. A folder above the
+   * rows that was removed while the statement ran fails it on the foreign
+   * key, and it is retried: the retry inserts that folder again.
+   */
+  private insertSkippingExisting(rows: readonly NewRow[]): Effect.Effect<StorageRow[], ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      for (let attempt = 1;; attempt++) {
+        const inserted = yield* Effect.result(liftResult(this.dataSource.insert<StorageRow>(
+          rows as StorageRow[],
+          { ignoreDuplicatesOn: ROW_IDENTITY },
+        )));
+        if (Result.isSuccess(inserted)) return inserted.success;
+        if (!(inserted.failure instanceof ConflictError) || attempt >= MAX_INSERT_ATTEMPTS) {
+          return yield* Effect.fail(inserted.failure);
+        }
+      }
+    });
   }
 
   // -----------------------------------------------------------------------
@@ -339,19 +337,28 @@ export class PostgrestStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* this.serialize(extension, create.content);
-        if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
 
-        // A concurrent create of the same key loses on the unique `Path`
-        // (409 / 23505), which the data source maps to EntryAlreadyExistsError.
-        const row = yield* liftResult(this.insertOne({
+        // The missing folders and the object in one INSERT … ON CONFLICT
+        // ("Type", "Path") DO NOTHING. An object that already exists, or that a
+        // concurrent create inserted first, is skipped and so not returned.
+        const path = trimSlashes(create.key);
+        const inserted = yield* this.insertSkippingExisting([...this.folderChainRows(parent), {
           Parent: parent,
           Name: `${name}.${extension}`,
-          Path: trimSlashes(create.key),
+          Path: path,
           Type: TYPE_FILE,
           Extension: extension,
           Content: serialized,
-        }));
+        }]);
+        const row = inserted.find(r => r.Type === TYPE_FILE && r.Path === path);
+        if (!row) {
+          return yield* Effect.fail(new EntryAlreadyExistsError(`An object with key "${create.key}" already exists`));
+        }
         return yield* this.toStorageObject(create.key, row);
       })
     );
@@ -372,10 +379,14 @@ export class PostgrestStorageRepository extends StorageRepository {
         if (expected !== undefined && current.updated_at !== expected) return yield* Effect.fail(stale(current));
         if (!update.content) return yield* this.toStorageObject(update.key, current);
 
-        const serialized = yield* this.serialize(current.Extension ?? this.defaultFileExtension, update.content);
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: update.key,
+          extension: current.Extension ?? this.defaultFileExtension,
+          content: update.content,
+        });
         for (let attempt = 0; attempt < MAX_UPDATE_ATTEMPTS; attempt++) {
           const seen = current.updated_at;
-          const filters = [eq('Path', current.Path)];
+          const filters = [eq('Type', TYPE_FILE), eq('Path', current.Path)];
           if (seen !== undefined) filters.push(eq('updated_at', seen));
           const patched = yield* liftResult(this.dataSource.update<StorageRow>(
             filters,
@@ -432,21 +443,28 @@ export class PostgrestStorageRepository extends StorageRepository {
   createFolder(folderCreate: FolderCreate): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(emit =>
       Effect.gen({ self: this }, function*() {
-        yield* liftResult(this.ensureFolderChain(folderCreate.key));
+        const chain = this.folderChainRows(folderCreate.key);
+        if (chain.length > 0) yield* this.insertSkippingExisting(chain);
         return yield* ContentiaTask.runValueForwarding(this.getFolder(folderCreate.key), emit);
       })
     );
   }
 
+  /**
+   * Resolves every key to its row, then deletes the objects with one
+   * `Type=eq.file&Path=in.(…)` DELETE and each empty folder with a DELETE of
+   * its own. A folder that has something in it is skipped with a recoverable
+   * `ForbiddenError`: found by the lookup, or, when something was put in it
+   * after the lookup, by the foreign key refusing the DELETE.
+   */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
         let removed = 0;
         let skipped = 0;
 
-        // Resolve every key to a row (file or folder), then delete them all
-        // with one `Path=in.(…)` DELETE.
-        const targets = new Map<string, { key: string, type: 'file' | 'folder' }>();
+        const files = new Map<string, string>();
+        const folders = new Map<string, string>();
         for (const key of keys) {
           const trimmed = trimSlashes(key);
           if (trimmed === '') {
@@ -475,7 +493,7 @@ export class PostgrestStorageRepository extends StorageRepository {
               skipped += 1;
               continue;
             }
-            targets.set(folder.success.Path, { key: trimmed, type: TYPE_FOLDER });
+            folders.set(folder.success.Path, trimmed);
             continue;
           }
           const file = yield* Effect.result(liftResult(this.findExistingFile(key)));
@@ -489,40 +507,68 @@ export class PostgrestStorageRepository extends StorageRepository {
             skipped += 1;
             continue;
           }
-          targets.set(file.success.Path, { key: trimmed, type: TYPE_FILE });
+          files.set(file.success.Path, trimmed);
         }
 
-        if (targets.size === 0) return { removed, skipped };
-
-        const deleted = yield* Effect.result(liftResult(this.dataSource.delete<StorageRow>([
-          { column: 'Path', operator: 'in', values: [...targets.keys()] },
-        ])));
-        if (Result.isFailure(deleted)) {
-          for (const _ of targets) {
-            yield* emit.recoverableError(deleted.failure);
+        /** Report a target the DELETE did not return: gone first, or kept by row-level security. */
+        const notDeleted = (type: 'file' | 'folder', key: string) =>
+          Effect.gen({ self: this }, function*() {
             skipped += 1;
+            const still = yield* Effect.result(liftResult(
+              type === TYPE_FOLDER ? this.findFolder(key) : this.findExistingFile(key),
+            ));
+            if (Result.isFailure(still)) yield* emit.recoverableError(still.failure);
+            else if (still.success) {
+              yield* emit.recoverableError(
+                new ForbiddenError(`PostgREST deleted no row for "${key}"; check row-level security`),
+              );
+            } else yield* emit.recoverableError(new NotFoundError(`No atom found at key "${key}"`));
+          });
+
+        if (files.size > 0) {
+          const deleted = yield* Effect.result(liftResult(this.dataSource.delete<StorageRow>([
+            eq('Type', TYPE_FILE),
+            { column: 'Path', operator: 'in', values: [...files.keys()] },
+          ])));
+          if (Result.isFailure(deleted)) {
+            for (const _ of [...files, ...folders]) {
+              yield* emit.recoverableError(deleted.failure);
+              skipped += 1;
+            }
+            return { removed, skipped };
           }
-          return { removed, skipped };
+          const deletedPaths = new Set(deleted.success.map(row => row.Path));
+          for (const [path, key] of files) {
+            if (!deletedPaths.has(path)) {
+              yield* notDeleted(TYPE_FILE, key);
+              continue;
+            }
+            yield* emit.data(key);
+            removed += 1;
+          }
         }
 
-        const deletedPaths = new Set(deleted.success.map(row => row.Path));
-        for (const [path, target] of targets) {
-          if (deletedPaths.has(path)) {
-            yield* emit.data(target.key);
-            removed += 1;
+        for (const [path, key] of folders) {
+          const deleted = yield* Effect.result(liftResult(this.dataSource.delete<StorageRow>([
+            eq('Type', TYPE_FOLDER),
+            eq('Path', path),
+          ])));
+          if (Result.isFailure(deleted)) {
+            // A 409 on a DELETE is the foreign key: something was put in the folder after the lookup.
+            yield* emit.recoverableError(
+              deleted.failure instanceof ConflictError
+                ? new ForbiddenError(`Refusing to delete non-empty folder "${key}"`, { cause: deleted.failure })
+                : deleted.failure,
+            );
+            skipped += 1;
             continue;
           }
-          // Not deleted: either it went away first, or row-level security hid it from the DELETE.
-          skipped += 1;
-          const still = yield* Effect.result(liftResult(
-            target.type === TYPE_FOLDER ? this.findFolder(target.key) : this.findExistingFile(target.key),
-          ));
-          if (Result.isFailure(still)) yield* emit.recoverableError(still.failure);
-          else if (still.success) {
-            yield* emit.recoverableError(
-              new ForbiddenError(`PostgREST deleted no row for "${target.key}"; check row-level security`),
-            );
-          } else yield* emit.recoverableError(new NotFoundError(`No atom found at key "${target.key}"`));
+          if (deleted.success.length === 0) {
+            yield* notDeleted(TYPE_FOLDER, key);
+            continue;
+          }
+          yield* emit.data(key);
+          removed += 1;
         }
         return { removed, skipped };
       })
@@ -590,14 +636,18 @@ export class PostgrestStorageRepository extends StorageRepository {
     });
   }
 
-  /** Every row directly inside `trimmed`, read page by page so a server row cap can't truncate it. */
+  /**
+   * Every row directly inside `trimmed`, read page by page so a server row
+   * cap can't truncate it. Pages are ordered by (Path, Type), which is
+   * unique, so they can't overlap.
+   */
   private listFolderLevel(
     trimmed: string,
   ): Effect.Effect<AtomSummary[], ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const rows = yield* liftResult(this.dataSource.listAll<StorageRow>(
         [eq('Parent', trimmed)],
-        { select: ['Name', 'Path', 'Type', 'Extension'], order: 'Path.asc' },
+        { select: ['Name', 'Path', 'Type', 'Extension'], order: 'Path.asc,Type.asc' },
       ));
       return rows.map((row): AtomSummary => {
         if (row.Type === TYPE_FOLDER) return { type: 'folder-summary', key: row.Path };
@@ -626,6 +676,16 @@ export class PostgrestStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'ifAbsent: the object is inserted with ON CONFLICT ("Type", "Path") DO NOTHING, and one that '
+          + 'is skipped fails with EntryAlreadyExistsError. ifVersion: the PATCH filters on the `updated_at` it '
+          + 'read, so a stale revision matches no row. ifEmpty: the foreign key from ("ParentType", "Parent") to '
+          + 'the folder row makes Postgres refuse to delete a folder with something in it. All three need the '
+          + 'documented table schema.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

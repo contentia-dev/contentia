@@ -2,6 +2,7 @@ import {
   BadRequestError,
   ContentiaStream,
   ContentiaTask,
+  EntryAlreadyExistsError,
   ForbiddenError,
   NotFoundError,
   VersionMismatchError,
@@ -31,14 +32,33 @@ beforeEach(() => {
   cma = createMockContentful();
 });
 
-const makeRepo = () =>
+const makeRepo = (fetchImpl: typeof fetch = cma.fetch) =>
   new ContentfulStorageRepository({
     spaceId: SPACE_ID,
     environmentId: ENV_ID,
     auth: { accessToken: ACCESS_TOKEN },
     apiUrl: API_URL,
-    fetch: cma.fetch,
+    fetch: fetchImpl,
   });
+
+/** A `fetch` that runs `before` ahead of the first request `matches` accepts, as another client would. */
+const racingFetch = (
+  matches: (method: string, url: URL) => boolean,
+  before: () => void,
+): typeof fetch => {
+  let raced = false;
+  return async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : input.toString());
+    if (!raced && matches((init?.method ?? 'GET').toUpperCase(), url)) {
+      raced = true;
+      before();
+    }
+    return cma.fetch(input, init);
+  };
+};
+
+const isEntryPut = (id: string) => (method: string, url: URL) =>
+  method === 'PUT' && url.pathname.endsWith(`/entries/${id}`);
 
 const seedContentType = (id: string) => cma.seedContentType(id);
 const seedEntry = (id: string, contentTypeId: string, fields: Record<string, unknown>) =>
@@ -156,6 +176,84 @@ describe('ContentfulStorageRepository CRUD', () => {
         repo.createObject({ type: 'object', key: 'blog/x', content: { title: 'B' } }),
       ),
     ).rejects.toThrow(/already exists/i);
+  });
+});
+
+describe('ContentfulStorageRepository concurrent writes', () => {
+  it('declares every write precondition enforced', async () => {
+    const { writePreconditions } = await ContentiaTask.runPromise(makeRepo().getCapabilities());
+    expect(writePreconditions).toMatchObject({ ifAbsent: 'enforced', ifVersion: 'enforced', ifEmpty: 'enforced' });
+  });
+
+  it('fails createObject with EntryAlreadyExistsError when the entry appears between its check and its PUT', async () => {
+    seedContentType('blog');
+    const repo = makeRepo(racingFetch(isEntryPut('hello'), () => seedEntry('hello', 'blog', { title: 'theirs' })));
+    await expect(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'blog/hello', content: { title: 'ours' } })),
+    ).rejects.toBeInstanceOf(EntryAlreadyExistsError);
+    expect(cma.entries.get('hello')?.fields).toEqual({ title: { 'en-US': 'theirs' } });
+  });
+
+  it('fails a revision-checked updateObject when another client writes between its read and its PUT', async () => {
+    seedContentType('blog');
+    seedEntry('hello', 'blog', { title: 'v1' });
+    const base = await ContentiaTask.runPromise(makeRepo().getObject('blog/hello'));
+    const theirs = () => {
+      const entry = cma.entries.get('hello')!;
+      cma.entries.set('hello', { ...entry, version: entry.version + 1, fields: { title: { 'en-US': 'theirs' } } });
+    };
+    await expect(
+      ContentiaTask.runPromise(
+        makeRepo(racingFetch(isEntryPut('hello'), theirs)).updateObject({
+          key: 'blog/hello',
+          content: { title: 'ours' },
+          metadata: { revisionId: base.metadata?.revisionId },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(cma.entries.get('hello')?.fields).toEqual({ title: { 'en-US': 'theirs' } });
+  });
+
+  it('fails a stale updateObject without content, which writes nothing', async () => {
+    seedContentType('blog');
+    seedEntry('hello', 'blog', { title: 'v1' });
+    const base = await ContentiaTask.runPromise(makeRepo().getObject('blog/hello'));
+    await ContentiaTask.runPromise(makeRepo().updateObject({ key: 'blog/hello', content: { title: 'v2' } }));
+    await expect(
+      ContentiaTask.runPromise(
+        makeRepo().updateObject({ key: 'blog/hello', metadata: { revisionId: base.metadata?.revisionId } }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+  });
+
+  it('refuses a content type whose first entry is created right after the emptiness check', async () => {
+    seedContentType('blog');
+    let listed = false;
+    const racing: typeof fetch = async (input, init) => {
+      const response = await cma.fetch(input, init);
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (!listed && url.pathname.endsWith('/entries') && url.searchParams.get('content_type') === 'blog') {
+        listed = true;
+        seedEntry('late', 'blog', { title: 'theirs' });
+      }
+      return response;
+    };
+    const result = await ContentiaStream.runPromiseCollect(makeRepo(racing).removeAtoms(['blog']));
+    expect(listed).toBe(true);
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(cma.contentTypes.has('blog')).toBe(true);
+    expect(cma.entries.has('late')).toBe(true);
+    expect(cma.requests.filter(r => r.method === 'DELETE')).toEqual([]);
+  });
+
+  it('refuses a content type that has entries', async () => {
+    seedContentType('blog');
+    seedEntry('kept', 'blog', { title: 'kept' });
+    const result = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['blog']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(cma.entries.has('kept')).toBe(true);
   });
 });
 

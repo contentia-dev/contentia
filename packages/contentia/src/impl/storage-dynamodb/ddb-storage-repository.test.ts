@@ -1,14 +1,19 @@
 import {
+  ConflictError,
   ContentiaStream,
   ContentiaTask,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   TooManyRequestsError,
+  VersionMismatchError,
 } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { describe, expect, it } from 'vitest';
 
+import { jsonSerializer } from '../../serializers/storage-serializers-json/index.js';
 import { DdbStorageRepository } from './ddb-storage-repository.js';
 import { ddbContractCase, inMemoryDynamoDBCommands, InMemoryDynamoDBDocumentClient } from './testing/index.js';
 
@@ -24,7 +29,9 @@ const serializerRegistry = {
   },
 };
 
-const setup = (options: { partitionPrefix?: string, maxPageItems?: number } = {}) => {
+const setup = (
+  options: { partitionPrefix?: string, maxPageItems?: number, registry?: typeof serializerRegistry } = {},
+) => {
   const client = new InMemoryDynamoDBDocumentClient({
     tables: { [TABLE]: { partitionKey: 'PK', sortKey: 'SK' } },
     maxPageItems: options.maxPageItems,
@@ -35,7 +42,7 @@ const setup = (options: { partitionPrefix?: string, maxPageItems?: number } = {}
       commands: inMemoryDynamoDBCommands,
       tableName: TABLE,
       partitionPrefix,
-      serializerRegistry,
+      serializerRegistry: options.registry ?? serializerRegistry,
       defaultFileExtension: 'md',
     });
   const rows = client.table(TABLE);
@@ -257,7 +264,7 @@ describe('DdbStorageRepository CRUD round-trip', () => {
     const throttled = new DdbStorageRepository({
       client: {
         send: async command => {
-          if (command instanceof inMemoryDynamoDBCommands.GetCommand) {
+          if (command instanceof inMemoryDynamoDBCommands.QueryCommand) {
             throw Object.assign(new Error('Rate exceeded'), {
               name: 'ThrottlingException',
               $metadata: { httpStatusCode: 400 },
@@ -332,5 +339,151 @@ describe('DdbStorageRepository multi-tenant', () => {
     expect(b.content).toEqual({ body: 'b' });
     expect(rows.has('TENANT_A#')).toBe(true);
     expect(rows.has('TENANT_B#')).toBe(true);
+  });
+});
+
+describe('DdbStorageRepository under concurrent writers', () => {
+  const markdownAndJson = {
+    ...serializerRegistry,
+    json: {
+      format: { mediaType: 'application/json' } as never,
+      serializeDocumentFileContents: async (content: unknown) => JSON.stringify(content),
+      deserializeDocumentFileContents: async (raw: string) => JSON.parse(raw) as { body: string },
+    },
+  } as unknown as typeof serializerRegistry;
+
+  it('declares ifAbsent and ifVersion enforced, ifEmpty best-effort', async () => {
+    const { writePreconditions } = await ContentiaTask.runPromise(setup().repo.getCapabilities());
+    expect(writePreconditions).toMatchObject({ ifAbsent: 'enforced', ifVersion: 'enforced', ifEmpty: 'best-effort' });
+  });
+
+  it('ifAbsent: a create that lands after the existence probe makes this create fail', async () => {
+    const { client, repo, makeRepo, rows } = setup();
+    client.beforeNextWrite(async () => {
+      await ContentiaTask.runPromise(
+        makeRepo().createObject({ type: 'object', key: 'race', content: { body: 'rival' } }),
+      );
+    });
+
+    const error = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'race', content: { body: 'mine' } }),
+    ).catch(e => e);
+
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+    expect(rows.get('STORAGE#')?.get('race.md')?.Content).toBe('rival');
+  });
+
+  it('ifAbsent: a racing create of the same key under another extension makes this create fail', async () => {
+    const { client, repo, makeRepo, rows } = setup({ registry: markdownAndJson });
+    client.beforeNextWrite(async () => {
+      await ContentiaTask.runPromise(
+        makeRepo().createObject({
+          type: 'object',
+          key: 'race',
+          content: { body: 'rival' },
+          metadata: { extension: 'json' },
+        }),
+      );
+    });
+
+    const error = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'race', content: { body: 'mine' } }),
+    ).catch(e => e);
+
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+    expect(rows.get('STORAGE#')?.get('race.md')).toBeUndefined();
+    expect(rows.get('STORAGE#')?.get('race.json')?.Content).toBe(JSON.stringify({ body: 'rival' }));
+    expect(client.sent.some(c => c instanceof inMemoryDynamoDBCommands.TransactWriteCommand)).toBe(true);
+  });
+
+  it('ifVersion: an update that lands after this update read the row makes this update fail', async () => {
+    const { client, repo, makeRepo, rows } = setup();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'race', content: { body: 'v1' } }),
+    );
+    const base = created.metadata?.revisionId;
+    client.beforeNextWrite(async () => {
+      await ContentiaTask.runPromise(
+        makeRepo().updateObject({ key: 'race', content: { body: 'rival' }, metadata: { revisionId: base } }),
+      );
+    });
+
+    const error = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'race', content: { body: 'mine' }, metadata: { revisionId: base } }),
+    ).catch(e => e);
+
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(rows.get('STORAGE#')?.get('race.md')?.Content).toBe('rival');
+  });
+
+  it('an update without a revisionId does not write back a row removed after the read', async () => {
+    const { client, repo, makeRepo, rows } = setup();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'gone', content: { body: 'v1' } }));
+    client.beforeNextWrite(async () => {
+      await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['gone']));
+    });
+
+    const error = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'gone', content: { body: 'mine' } }),
+    ).catch(e => e);
+
+    expect(error).toBeInstanceOf(NotFoundError);
+    expect(rows.get('STORAGE#')?.get('gone.md')).toBeUndefined();
+  });
+
+  it('reports a transaction cancelled by a concurrent transaction as a ConflictError', async () => {
+    const { client } = setup({ registry: markdownAndJson });
+    const repo = new DdbStorageRepository({
+      client: {
+        send: async command => {
+          if (command instanceof inMemoryDynamoDBCommands.TransactWriteCommand) {
+            throw Object.assign(new Error('Transaction cancelled [TransactionConflict, None]'), {
+              name: 'TransactionCanceledException',
+              $metadata: { httpStatusCode: 400 },
+              CancellationReasons: [{ Code: 'TransactionConflict' }, { Code: 'None' }],
+            });
+          }
+          return client.send(command);
+        },
+      },
+      commands: inMemoryDynamoDBCommands,
+      tableName: TABLE,
+      serializerRegistry: markdownAndJson,
+      defaultFileExtension: 'md',
+    });
+
+    const error = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'busy', content: { body: 'x' } }),
+    ).catch(e => e);
+    expect(error).toBeInstanceOf(ConflictError);
+  });
+});
+
+describe('DdbStorageRepository stored content', () => {
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const { client, rows } = setup();
+    rows.set(
+      'STORAGE#',
+      new Map([['broken.json', {
+        PK: 'STORAGE#',
+        SK: 'broken.json',
+        Type: 'file',
+        Content: '{not json',
+        Extension: 'json',
+        CreatedAt: new Date('2026-05-01').toISOString(),
+        UpdatedAt: new Date('2026-05-01').toISOString(),
+        ETag: 'etag-broken',
+      }]]),
+    );
+    const repo = new DdbStorageRepository({
+      client,
+      commands: inMemoryDynamoDBCommands,
+      tableName: TABLE,
+      serializerRegistry: { json: jsonSerializer },
+      defaultFileExtension: 'json',
+    });
+
+    const error = await ContentiaTask.runPromise(repo.getObject('broken')).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidData);
   });
 });

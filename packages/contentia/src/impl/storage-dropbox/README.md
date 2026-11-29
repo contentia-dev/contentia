@@ -50,16 +50,25 @@ The repository takes an access token; the OAuth2 flow is yours.
 3. Request the `files.content.read` and `files.content.write` scopes.
 4. Store the refresh token, mint access tokens from it, and return them from `tokenProvider`.
 
-### Optimistic concurrency
+## Concurrent writes
 
-`getObject` returns the file's Dropbox `rev` as `metadata.revisionId`. Pass it back on
-`updateObject` and the upload only succeeds if the file is still at that revision; otherwise it
-fails with `VersionMismatchError`. Without a `revisionId`, `updateObject` overwrites.
+`getCapabilities().writePreconditions` reports:
+
+- **`ifAbsent`: `enforced` with one registered extension, `best-effort` with several.**
+  `createObject` uploads with mode `add`, so Dropbox refuses the upload when the file exists and the
+  call fails with `EntryAlreadyExistsError`. A file is stored as `<key>.<extension>`, though, so two
+  racing creates of one key under different extensions write different paths and Dropbox sees no
+  conflict.
+- **`ifVersion`: `enforced`.** `getObject` returns the file's `rev` as `metadata.revisionId`.
+  `updateObject` with it uploads with mode `update` at that `rev`, so Dropbox writes only if the
+  file is still at it; otherwise the call fails with `VersionMismatchError`.
+- **`ifEmpty`: `best-effort`.** `delete_v2` deletes a folder with everything in it and has no
+  empty-only option. `removeAtoms` asks for one child first; a file written between that check and
+  the delete is deleted with the folder.
 
 Revision-checked updates and `createObject` uploads send `strict_conflict: true`. Without it,
 Dropbox reports no conflict when the file already holds the same content, and recreates a file
-deleted since the given `rev`. A `createObject` that loses a race with another writer fails with
-`EntryAlreadyExistsError`.
+deleted since the given `rev`. Without a `revisionId`, `updateObject` overwrites.
 
 ```ts
 const obj = await repo.getObject('hello');
@@ -84,7 +93,10 @@ await repo.updateObject({
 - **Deletes.** `removeAtoms` calls `/files/delete_v2`, which moves the file to Dropbox's deleted
   files, where it can be restored for as long as the account's plan keeps them. Non-empty folders
   are refused with a recoverable `ForbiddenError`, missing keys are skipped with a recoverable
-  `NotFoundError`.
+  `NotFoundError`. The emptiness check asks `list_folder` for one entry (`limit: 1`) instead of
+  reading the whole folder, and counts every child, including files no serializer reads.
+- **Content is required.** `createObject` and `createOrUpdateObject` without content fail with
+  `InvalidData`.
 - **Missing folders.** Listing a folder that doesn't exist returns `total: 0` with a recoverable
   `NotFoundError`.
 - **Two hostnames.** Metadata calls go to `api.dropboxapi.com`; uploads and downloads go to

@@ -3,6 +3,7 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
@@ -86,7 +87,7 @@ describe('AtprotoStorageRepository', () => {
     // CID surfaces as revisionId.
     expect(created.metadata?.revisionId).toMatch(/^bafyrei/);
 
-    const stored = mock.records.get('dev.contentia.file/notes:hello.md');
+    const stored = mock.records.get('dev.contentia.file/notes:hello');
     expect(stored?.value).toMatchObject({
       $type: 'dev.contentia.file',
       path: 'notes/hello',
@@ -95,7 +96,7 @@ describe('AtprotoStorageRepository', () => {
       extension: 'md',
       content: 'hi',
     });
-    expect(stored?.uri).toBe(`at://${REPO}/dev.contentia.file/notes:hello.md`);
+    expect(stored?.uri).toBe(`at://${REPO}/dev.contentia.file/notes:hello`);
 
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
     expect(fetched.content).toEqual({ body: 'hi' });
@@ -119,22 +120,36 @@ describe('AtprotoStorageRepository', () => {
     expect(error).toBeInstanceOf(EntryAlreadyExistsError);
   });
 
+  /** Another writer's file record at `notes/x`, as it would land between our probe and our write. */
+  const theirFile = (extension: string): void => {
+    mock.records.set('dev.contentia.file/notes:x', {
+      uri: `at://${REPO}/dev.contentia.file/notes:x`,
+      cid: 'bafyreitheirs',
+      collection: 'dev.contentia.file',
+      rkey: 'notes:x',
+      value: { $type: 'dev.contentia.file', path: 'notes/x', parent: 'notes', name: 'x', extension, content: 'theirs' },
+    });
+  };
+
   it('createObject that loses the race for the rkey fails with EntryAlreadyExistsError', async () => {
-    // Another writer takes the rkey between our probe and our write.
-    const repo = makeRepo(interceptOnce('putRecord', () => {
-      mock.records.set('dev.contentia.file/notes:x.md', {
-        uri: `at://${REPO}/dev.contentia.file/notes:x.md`,
-        cid: 'bafyreitheirs',
-        collection: 'dev.contentia.file',
-        rkey: 'notes:x.md',
-        value: { $type: 'dev.contentia.file', path: 'notes/x', parent: 'notes', name: 'x', content: 'theirs' },
-      });
-    }));
+    const repo = makeRepo(interceptOnce('putRecord', () => theirFile('md')));
     const error = await failureOf(
       ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'ours' } })),
     );
     expect(error).toBeInstanceOf(EntryAlreadyExistsError);
-    expect(mock.records.get('dev.contentia.file/notes:x.md')?.value['content']).toBe('theirs');
+    expect(mock.records.get('dev.contentia.file/notes:x')?.value['content']).toBe('theirs');
+  });
+
+  it('createObject loses the race to a create under another extension too: the rkey has none', async () => {
+    const repo = makeRepo(interceptOnce('putRecord', () => theirFile('json')));
+    const error = await failureOf(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'ours' } })),
+    );
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+    expect([...mock.records.keys()].filter(k => k.startsWith('dev.contentia.file/'))).toEqual([
+      'dev.contentia.file/notes:x',
+    ]);
+    expect(mock.records.get('dev.contentia.file/notes:x')?.value['extension']).toBe('json');
   });
 
   it('updateObject sends the CID it read as swapRecord', async () => {
@@ -147,19 +162,80 @@ describe('AtprotoStorageRepository', () => {
     expect(put?.body?.['swapRecord']).toBe(created.metadata?.revisionId);
   });
 
-  it('updateObject that loses the swapRecord race fails with VersionMismatchError', async () => {
-    await ContentiaTask.runPromise(
+  it('updateObject that loses the swapRecord race fails with VersionMismatchError and keeps theirs', async () => {
+    const created = await ContentiaTask.runPromise(
       makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
     // A concurrent writer changes the record after our read, before our put.
-    const repo = makeRepo(interceptOnce('putRecord', () => {
-      const record = mock.records.get('dev.contentia.file/notes:x.md')!;
-      mock.records.set('dev.contentia.file/notes:x.md', { ...record, cid: 'bafyreiconcurrentwrite' });
-    }));
+    const repo = makeRepo(interceptOnce('putRecord', () => theirFile('md')));
     const error = await failureOf(
-      ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } })),
+      ContentiaTask.runPromise(
+        repo.updateObject({ key: 'notes/x', content: { body: 'b' }, metadata: created.metadata }),
+      ),
     );
     expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(mock.records.get('dev.contentia.file/notes:x')?.value['content']).toBe('theirs');
+  });
+
+  it('removeAtoms that loses the race to a new child keeps the folder and reports it non-empty', async () => {
+    const repo0 = makeRepo();
+    await ContentiaTask.runPromise(repo0.createFolder({ type: 'folder', key: 'drafts' }));
+    // Another writer adds a file under the folder after the emptiness check.
+    const repo = makeRepo(interceptOnce('applyWrites', () => {
+      mock.records.set('dev.contentia.file/drafts:late', {
+        uri: `at://${REPO}/dev.contentia.file/drafts:late`,
+        cid: 'bafyreilate',
+        collection: 'dev.contentia.file',
+        rkey: 'drafts:late',
+        value: { $type: 'dev.contentia.file', path: 'drafts/late', parent: 'drafts', name: 'late', extension: 'md' },
+      });
+    }));
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['drafts']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors.map(e => e.constructor)).toEqual([ForbiddenError]);
+    expect(mock.records.has('dev.contentia.folder/drafts')).toBe(true);
+    expect(mock.records.has('dev.contentia.file/drafts:late')).toBe(true);
+    // The first batch carried swapCommit and was refused; the retry saw the child.
+    expect(mock.count('applyWrites')).toBe(1);
+  });
+
+  it('removeAtoms gives up with VersionMismatchError when the repo changes before every attempt', async () => {
+    await ContentiaTask.runPromise(makeRepo().createFolder({ type: 'folder', key: 'drafts' }));
+    const busy: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : (input as URL).toString();
+      if (url.includes('/xrpc/com.atproto.repo.applyWrites')) {
+        mock.records.set('dev.contentia.folder/elsewhere', {
+          uri: `at://${REPO}/dev.contentia.folder/elsewhere`,
+          cid: `bafyrei${mock.records.rev}`,
+          collection: 'dev.contentia.folder',
+          rkey: 'elsewhere',
+          value: { $type: 'dev.contentia.folder', path: 'elsewhere', parent: '', name: 'elsewhere' },
+        });
+      }
+      return mock.fetch(input, init);
+    };
+    const error = await failureOf(ContentiaStream.runPromiseCollect(makeRepo(busy).removeAtoms(['drafts'])));
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(mock.count('applyWrites')).toBe(3);
+    expect(mock.records.has('dev.contentia.folder/drafts')).toBe(true);
+  });
+
+  it('removeAtoms of files only sends no swapCommit', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'a' } }));
+    await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a']));
+    const batch = mock.requests.find(r => r.xrpc === 'com.atproto.repo.applyWrites')!;
+    expect(batch.body).not.toHaveProperty('swapCommit');
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { a: 1 }, metadata: { extension: 'json' } }),
+    );
+    const record = mock.records.get('dev.contentia.file/notes:x')!;
+    mock.records.set('dev.contentia.file/notes:x', { ...record, value: { ...record.value, content: '{not json' } });
+    expect(await failureOf(ContentiaTask.runPromise(repo.getObject('notes/x')))).toBeInstanceOf(InvalidData);
   });
 
   it('updateObject with a stale metadata.revisionId fails with VersionMismatchError', async () => {
@@ -178,7 +254,7 @@ describe('AtprotoStorageRepository', () => {
       ),
     );
     expect(error).toBeInstanceOf(VersionMismatchError);
-    expect(mock.records.get('dev.contentia.file/notes:x.md')?.value['content']).toBe('b');
+    expect(mock.records.get('dev.contentia.file/notes:x')?.value['content']).toBe('b');
   });
 
   it('a failing getRecord probe propagates instead of reading as "not found"', async () => {
@@ -303,11 +379,11 @@ describe('AtprotoStorageRepository', () => {
   it('listings follow the listRecords cursor past the 100-record page', async () => {
     for (let i = 0; i < 130; i += 1) {
       const key = `bulk/${String(i).padStart(3, '0')}`;
-      mock.records.set(`dev.contentia.file/${pathToRkey(key)}.md`, {
-        uri: `at://${REPO}/dev.contentia.file/${pathToRkey(key)}.md`,
+      mock.records.set(`dev.contentia.file/${pathToRkey(key)}`, {
+        uri: `at://${REPO}/dev.contentia.file/${pathToRkey(key)}`,
         cid: `bafyreibulk${i}`,
         collection: 'dev.contentia.file',
-        rkey: `${pathToRkey(key)}.md`,
+        rkey: pathToRkey(key),
         value: {
           $type: 'dev.contentia.file',
           path: key,

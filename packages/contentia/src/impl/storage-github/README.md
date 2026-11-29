@@ -110,8 +110,9 @@ const storage = new GithubStorageRepository({
   set to `new Date(0)`. This differs from `contentia/storage-gitlab` and
   `contentia/storage-bitbucket`, which surface missing-folder 404s as `recoverableError`
   (`NotFoundError`).
-- **Upsert.** `createOrUpdateObject` maps to GitHub's `createOrUpdateFileContents` endpoint. Pass
-  `update.metadata.revisionId` (the file's blob `sha`) for optimistic-concurrency updates.
+- **Upsert.** `createOrUpdateObject` maps to GitHub's `createOrUpdateFileContents` endpoint and
+  replaces whatever is at the path. For a guarded update, pass `metadata.revisionId` (the file's
+  blob `sha`, as returned by every read and write) to `updateObject`.
 - **Rate limits.** Deep listings (Trees API) and write operations count against your installation's
   primary and secondary rate limits. On 429 or a 403 with `x-ratelimit-remaining: 0`, the backend
   raises `TooManyRequestsError`.
@@ -192,3 +193,13 @@ pass `new Octokit({ auth: yourToken })` to get non-App auth today.
   documented there for self-hosted gateways managing their own users).
 - Token storage. Where the token lives between requests (cookie, KV, session, CLI keychain) is a
   consumer concern.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value                                                        | Why                                                                                                                                                                                                                                                             |
+| ------------ | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` with one registered extension, else `best-effort` | `createObject` writes without a `sha`, and GitHub refuses that with a 422 when a file is already at the path. That guards one path, `<key>.<extension>`, so two racing creates that pick different extensions are not caught.                                   |
+| `ifVersion`  | `enforced`                                                   | `updateObject` sends `metadata.revisionId` as the `sha`, and GitHub refuses the write with a 409 when the file's blob sha no longer matches. GitHub can also answer 409 to unrelated writes racing on the branch; that fails safe, as a `VersionMismatchError`. |
+| `ifEmpty`    | `best-effort`                                                | `removeAtoms` lists the folder, then deletes its `.keep` marker in a separate request. The delete is guarded by the marker's sha only, so a file added in between is not seen: it is kept, and the marker goes.                                                 |

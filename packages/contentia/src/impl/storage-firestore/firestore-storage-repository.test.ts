@@ -1,12 +1,16 @@
 import {
   BadRequestError,
+  ConflictError,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  ForbiddenError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
 } from 'contentia/core';
+import type { StorageFormat, StorageSerializer, StorageSerializerRegistry } from 'contentia/storage';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -38,7 +42,19 @@ type Intercept = (url: URL, method: string) => Response | Promise<Response> | un
 /** Requests the repository sent, as `METHOD path?query`. */
 let requests: string[];
 
-const makeRepo = (intercept?: Intercept) =>
+const markdownish: StorageSerializer<StorageFormat> = {
+  format: { mediaType: 'text/markdown' } as never,
+  serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
+  deserializeDocumentFileContents: async raw => ({ body: raw }),
+};
+
+const jsonSerializer: StorageSerializer<StorageFormat> = {
+  format: { mediaType: 'application/json' } as never,
+  serializeDocumentFileContents: async content => JSON.stringify(content),
+  deserializeDocumentFileContents: async raw => JSON.parse(raw) as Record<string, unknown>,
+};
+
+const makeRepo = (intercept?: Intercept, serializerRegistry: StorageSerializerRegistry = { md: markdownish }) =>
   new FirestoreStorageRepository({
     auth: { accessToken: 'ya29.fake' },
     projectId: PROJECT,
@@ -51,14 +67,8 @@ const makeRepo = (intercept?: Intercept) =>
     },
     rootCollection: 'contentia',
     itemsCollection: 'items',
-    serializerRegistry: {
-      md: {
-        format: { mediaType: 'text/markdown' } as never,
-        serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
-        deserializeDocumentFileContents: async raw => ({ body: raw }),
-      },
-    },
-    defaultFileExtension: 'md',
+    serializerRegistry,
+    defaultFileExtension: Object.keys(serializerRegistry)[0]!,
   });
 
 const seed = (path: string, fields: Record<string, unknown>) => {
@@ -292,17 +302,141 @@ describe('FirestoreStorageRepository revisions', () => {
     expect(mock.docs.has('contentia/hello.md')).toBe(false);
   });
 
-  it('createObject that loses the race to another create fails with EntryAlreadyExistsError', async () => {
-    const repo = makeRepo((url, method) => {
-      if (method === 'PATCH' && url.pathname.endsWith('/hello.md')) {
-        seed('contentia/hello.md', { _type: 'file', _extension: 'md', _content: 'theirs' });
+  /** A repository after whose write (`PATCH` or `:commit`) another writer changes `hello` at once. */
+  const repoOvertakenAfter = (write: 'PATCH' | 'commit') =>
+    new FirestoreStorageRepository({
+      auth: { accessToken: 'ya29.fake' },
+      projectId: PROJECT,
+      apiUrl: API_URL,
+      fetch: async (input, init) => {
+        const response = await mock.fetch(input, init);
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (write === 'PATCH' ? method === 'PATCH' : url.pathname.endsWith('/documents:commit')) {
+          seed('contentia/hello.md', { _type: 'file', _extension: 'md', _content: 'theirs' });
+          mock.docs.get('contentia/hello.md')!.updateTime = '2099-01-01T00:00:00.000001Z';
+        }
+        return response;
+      },
+      serializerRegistry: { md: markdownish },
+      defaultFileExtension: 'md',
+    });
+
+  /** An update from `revisionId` must not overwrite the other writer's change. */
+  const expectStale = async (revisionId: string | undefined) => {
+    await expect(
+      ContentiaTask.runPromise(
+        makeRepo().updateObject({ key: 'hello', content: { body: 'mine' }, metadata: { revisionId } }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(mock.docs.get('contentia/hello.md')?.fields['_content']).toEqual({ stringValue: 'theirs' });
+  };
+
+  it('the revisionId createObject returns is its own write, not a later one', async () => {
+    const created = await ContentiaTask.runPromise(
+      repoOvertakenAfter('commit').createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    expect(created.content).toEqual({ body: 'one' });
+    await expectStale(created.metadata?.revisionId);
+  });
+
+  it('the revisionId updateObject returns is its own write, not a later one', async () => {
+    const created = await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    const updated = await ContentiaTask.runPromise(
+      repoOvertakenAfter('PATCH').updateObject({ key: 'hello', content: { body: 'two' }, metadata: created.metadata }),
+    );
+    expect(updated.content).toEqual({ body: 'two' });
+    await expectStale(updated.metadata?.revisionId);
+  });
+});
+
+describe('FirestoreStorageRepository concurrent writes', () => {
+  const isCommit = (url: URL, method: string) => method === 'POST' && url.pathname.endsWith('/documents:commit');
+
+  /** An intercept that runs `write`, as another writer, just before the repository's first commit. */
+  const beforeFirstCommit = (write: () => void): Intercept => {
+    let done = false;
+    return (url, method) => {
+      if (!done && isCommit(url, method)) {
+        done = true;
+        write();
       }
       return undefined;
-    });
+    };
+  };
+
+  it('createObject that loses the race to another create fails with EntryAlreadyExistsError', async () => {
+    const repo = makeRepo(beforeFirstCommit(() => {
+      seed('contentia/hello.md', { _type: 'file', _extension: 'md', _content: 'theirs' });
+    }));
     await expect(
       ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'hello', content: { body: 'mine' } })),
     ).rejects.toBeInstanceOf(EntryAlreadyExistsError);
     expect(mock.docs.get('contentia/hello.md')?.fields['_content']).toEqual({ stringValue: 'theirs' });
+    expect(mock.openTransactions.size).toBe(0);
+  });
+
+  it('createObject that loses the race to a create of the key under another extension fails', async () => {
+    const repo = makeRepo(
+      beforeFirstCommit(() => seed('contentia/hello.json', { _type: 'file', _extension: 'json', _content: '{}' })),
+      { md: markdownish, json: jsonSerializer },
+    );
+    await expect(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'hello', content: { body: 'mine' } })),
+    ).rejects.toBeInstanceOf(EntryAlreadyExistsError);
+    expect(mock.docs.has('contentia/hello.md')).toBe(false);
+    expect(mock.docs.has('contentia/hello.json')).toBe(true);
+  });
+
+  it('createObject writes the folder again when another writer removes it in between', async () => {
+    seed('contentia/notes', { _type: 'folder' });
+    const repo = makeRepo(beforeFirstCommit(() => mock.docs.delete('contentia/notes')));
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'x' } }));
+    // The object is never left in a folder without a marker.
+    expect(mock.docs.has('contentia/notes/items/a.md')).toBe(true);
+    expect(mock.docs.get('contentia/notes')?.fields['_type']).toEqual({ stringValue: 'folder' });
+  });
+
+  it('removeAtoms keeps a folder that another writer puts an item in between its check and its delete', async () => {
+    seed('contentia/notes', { _type: 'folder' });
+    const repo = makeRepo(beforeFirstCommit(() => {
+      seed('contentia/notes/items/late.md', { _type: 'file', _extension: 'md', _content: 'late' });
+    }));
+    const attempt = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(attempt.done).toEqual({ removed: 0, skipped: 1 });
+    expect(attempt.recoverableErrors.map(e => e.code)).toEqual([ForbiddenError.CODE]);
+    expect(mock.docs.has('contentia/notes')).toBe(true);
+    expect(mock.docs.has('contentia/notes/items/late.md')).toBe(true);
+    // The refusal rolls its transaction back, releasing its locks.
+    expect(mock.openTransactions.size).toBe(0);
+  });
+
+  it('gives up with ConflictError when Firestore aborts the transaction five times', async () => {
+    seed('contentia/notes', { _type: 'folder' });
+    let commits = 0;
+    const repo = makeRepo((url, method) => {
+      if (!isCommit(url, method)) return undefined;
+      commits += 1;
+      return new Response(JSON.stringify({ error: { code: 409, status: 'ABORTED', message: 'contention' } }), {
+        status: 409,
+      });
+    });
+    const attempt = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(attempt.done).toEqual({ removed: 0, skipped: 1 });
+    expect(attempt.recoverableErrors[0]).toBeInstanceOf(ConflictError);
+    expect(commits).toBe(5);
+    expect(mock.docs.has('contentia/notes')).toBe(true);
+  });
+});
+
+describe('FirestoreStorageRepository serialization', () => {
+  it('fails getObject with InvalidData when the stored content does not parse', async () => {
+    seed('contentia/broken.json', { _type: 'file', _extension: 'json', _content: '{ not json' });
+    await expect(
+      ContentiaTask.runPromise(makeRepo(undefined, { json: jsonSerializer }).getObject('broken')),
+    ).rejects.toBeInstanceOf(InvalidData);
   });
 });
 

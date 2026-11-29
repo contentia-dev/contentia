@@ -21,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +31,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -78,17 +79,25 @@ const folderChain = (folder: string): string[] => {
   return segments.map((_, i) => segments.slice(0, i + 1).join('/'));
 };
 
-const revisionIdOf = (doc: StorageDoc): string | undefined =>
-  doc.revision === undefined ? undefined : String(doc.revision);
+const revisionIdOf = (doc: StorageDoc): string | undefined => doc.revision;
+
+/** A fresh opaque revision for every write. */
+const newRevision = (): string => {
+  if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+};
+
+/** `_id` of a folder document: its key with a trailing `/`, which no object `_id` has. */
+const folderId = (key: string): string => `${stripSlashes(key)}/`;
 
 /**
  * A {@link StorageRepository} backed by a single MongoDB collection.
  *
- * Document model: one row per Contentia atom. `_id` encodes the key
- * (`<key>.<ext>` for files, `<key>` for folders); `parent` / `name` /
- * `type` carry the hierarchy fields. The collection is expected to have
- * a compound index on `(type, parent, name)` and a single index on
- * `parent` — neither is created by the repository.
+ * Document model: one row per Contentia atom. `_id` is the key without its
+ * extension for files (`notes/hello`) and the key with a trailing slash for
+ * folders (`notes/`); `parent` / `name` / `type` carry the hierarchy fields.
+ * The collection is expected to have a compound index on `(type, parent, name)`
+ * and a single index on `parent` — neither is created by the repository.
  *
  * Implementation notes:
  *
@@ -106,9 +115,12 @@ const revisionIdOf = (doc: StorageDoc): string | undefined =>
  *    inserts a folder document for each missing ancestor (a duplicate key
  *    means it is already there), so listings show the whole tree.
  *
- *  - **Revision counter.** File documents carry a `revision` that every
- *    content write bumps with a `replaceOne` filtered on the revision it
- *    read; `metadata.revisionId` is that counter.
+ *  - **Write preconditions.** `createObject` is an `insertOne` on the
+ *    extension-free `_id`, so a second create of a key fails with a duplicate
+ *    key error whatever its extension. File documents carry a `revision`
+ *    token, fresh on every content write, and every content write is a
+ *    `replaceOne` filtered on the token it read; `metadata.revisionId` is that
+ *    token. Folder removal checks for children first, in its own request.
  *
  *  - **Two round-trips for multi-key removal.** `removeAtoms(N)` issues N
  *    parallel `findOne` calls (one per key) to
@@ -162,33 +174,10 @@ export class MongoStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
-  private fileId(key: string, extension: string): string {
+  /** `_id` of an object: its key without the extension, so a key holds one object whatever its extension. */
+  private fileId(key: string): string {
     const { parent, name } = splitPath(this.stripExtension(key));
-    return parent === '' ? `${name}.${extension}` : `${parent}/${name}.${extension}`;
+    return parent === '' ? name : `${parent}/${name}`;
   }
 
   /**
@@ -201,7 +190,7 @@ export class MongoStorageRepository extends StorageRepository {
         const { parent, name } = splitPath(key);
         const now = new Date().toISOString();
         const inserted = yield* Effect.result(liftResult(this.dataSource.insertOne({
-          _id: key,
+          _id: folderId(key),
           type: TYPE_FOLDER,
           parent,
           name,
@@ -226,7 +215,11 @@ export class MongoStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`MongoDB document not found: ${key}`));
         }
         const extension = doc.extension ?? this.defaultFileExtension;
-        const content = yield* Effect.promise(() => this.deserialize(extension, doc.content ?? ''));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension,
+          raw: doc.content ?? '',
+        });
         const callerKey = doc.parent === '' ? doc.name : `${doc.parent}/${doc.name}`;
         return {
           type: 'object',
@@ -252,7 +245,7 @@ export class MongoStorageRepository extends StorageRepository {
           const now = new Date().toISOString();
           return { type: 'folder', key: '', createdAt: now, updatedAt: now } satisfies Folder;
         }
-        const explicit = yield* liftResult(this.dataSource.findById(k));
+        const explicit = yield* liftResult(this.dataSource.findById(folderId(k)));
         if (explicit && explicit.type === TYPE_FOLDER) {
           return {
             type: 'folder',
@@ -304,18 +297,24 @@ export class MongoStorageRepository extends StorageRepository {
         }
 
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const now = new Date().toISOString();
 
         yield* this.ensureFolders(folderChain(parent));
+        // The `_id` carries no extension: a concurrent create of the same key, in
+        // any extension, fails here with a duplicate key.
         yield* liftResult(this.dataSource.insertOne({
-          _id: this.fileId(create.key, extension),
+          _id: this.fileId(create.key),
           type: TYPE_FILE,
           parent,
           name,
           extension,
           content: serialized,
-          revision: 1,
+          revision: newRevision(),
           createdAt: now,
           updatedAt: now,
         }));
@@ -341,12 +340,17 @@ export class MongoStorageRepository extends StorageRepository {
           );
         }
         if (update.content) {
-          const extension = existing.extension ?? this.defaultFileExtension;
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension ?? this.defaultFileExtension,
+            content: update.content,
+          });
+          // Filtered on the revision read above, which is the caller's when it
+          // passed one: a write that landed in between makes this match nothing.
           const replaced = yield* liftResult(this.dataSource.replaceAtRevision({
             ...existing,
             content: serialized,
-            revision: (existing.revision ?? 0) + 1,
+            revision: newRevision(),
             updatedAt: new Date().toISOString(),
           }, existing.revision));
           if (!replaced) {
@@ -412,10 +416,11 @@ export class MongoStorageRepository extends StorageRepository {
 
         // ── Round-trip 1b: for keys with no matching file, probe for a folder
         //    document and for children. A folder with children is non-empty
-        //    whether or not it has a document of its own.
+        //    whether or not it has a document of its own. The delete below is a
+        //    separate request, so a child added in between goes unnoticed.
         const folderProbes = yield* Effect.forEach(fileMissing, key =>
           Effect.gen({ self: this }, function*() {
-            const doc = yield* liftResult(this.dataSource.findById(key));
+            const doc = yield* liftResult(this.dataSource.findById(folderId(key)));
             const hasChildren = yield* liftResult(this.dataSource.hasDescendants(key));
             return { key, folder: doc?.type === TYPE_FOLDER ? doc : null, hasChildren };
           }), { concurrency: 'unbounded' });
@@ -535,8 +540,8 @@ export class MongoStorageRepository extends StorageRepository {
       compatibilityDate: CompatibilityDate.make('2026-05-20'),
       fileExtensions: {
         supported: true,
-        description:
-          'Each object is one MongoDB document with the extension stored in `extension` and encoded in `_id`.',
+        description: 'Each object is one MongoDB document with its extension in `extension`; its `_id` is the key '
+          + 'without the extension, so a key holds one object.',
         supportedExtensions: this.serializerRegistry,
       },
       pagination: {
@@ -546,6 +551,16 @@ export class MongoStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject is an insertOne on `_id`, the key without its extension, so a second create of '
+          + 'the key fails with a duplicate key error (on a sharded collection, only when `_id` is the shard key). '
+          + "A content write is a replaceOne filtered on the revision token it read. removeAtoms counts a folder's "
+          + 'children and deletes it in separate requests, because a MongoDB delete can only test the document it '
+          + 'deletes.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

@@ -57,11 +57,21 @@ a 404 at the delivery gateway, not when you write the asset. This differs from
   folder exists while at least one image id starts with its prefix.
 - **Uploads don't overwrite.** An upload with an id that is already taken is refused, and
   `createAsset` fails with `EntryAlreadyExistsError`.
-- **`updateAsset` is not supported.** It fails with `NotImplementedError` and sends nothing.
-  Cloudflare Images can't set an image's MIME type or `Cache-Control`, and its
-  `PATCH /images/v1/{id}` endpoint doesn't document whether new `metadata` replaces or merges the
-  old, so an update can't be applied without guessing. To change an asset, delete it and create it
-  again.
+- **Updates set the image's metadata.** `updateAsset` sends `customMetadata` as the image's
+  `metadata` with `PATCH /images/v1/{id}`, then reads the image back. The result is the image's
+  metadata after the update, exactly `customMetadata`. An update without `customMetadata` changes
+  nothing. Cloudflare Images keeps no MIME type or `Cache-Control` per image, so an update that sets
+  `mimeType` or `cacheControl` fails with `BadRequestError` and sends nothing. A missing image fails
+  with `NotFoundError`.
+- **Removing metadata keys.** Cloudflare's
+  [update image](https://developers.cloudflare.com/api/resources/images/subresources/v1/methods/edit/)
+  schema doesn't say whether a PATCHed `metadata` replaces the stored one or merges into it. An
+  update that keeps or changes every stored key works either way. When an update leaves a stored key
+  out and Cloudflare keeps it, the read-back differs from `customMetadata` and `updateAsset` fails
+  with `InternalError` naming the kept keys, instead of reporting an update it didn't make. Delete
+  the image and create it again to drop keys in that case.
+- **Metadata size.** Cloudflare limits an image's metadata to 1024 bytes and refuses a larger upload
+  or update.
 - **Deletes.** `deleteAsset` treats a missing image as deleted. `deleteAssets` skips a missing image
   with a recoverable `NotFoundError`, so `removed` and `skipped` are accurate.
 - **Lookups.** `getResource` reports a failed image lookup as that error. Only a missing image falls

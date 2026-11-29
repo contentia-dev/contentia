@@ -11,6 +11,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -21,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -78,6 +80,16 @@ const splitKey = (key: string): { parent: string, name: string } => {
 };
 
 /**
+ * A file record's revision: a digest of its `Content` field, so it changes
+ * exactly when the stored content does.
+ */
+const revisionOf = async (record: AirtableRecord<StorageFields>): Promise<string> => {
+  const bytes = new TextEncoder().encode(String(record.fields.Content ?? ''));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return [...digest.slice(0, 16)].map(b => b.toString(16).padStart(2, '0')).join('');
+};
+
+/**
  * A {@link StorageRepository} backed by an Airtable table.
  *
  * Each storage entry is one Airtable record. The table must carry the
@@ -100,9 +112,10 @@ const splitKey = (key: string): { parent: string, name: string } => {
  *   the minimum 5 + N HTTP calls instead of one big batch the server would
  *   reject.
  *
- * No `metadata.revisionId` is reported: an Airtable record carries no
- * version or modified time (only `createdTime`), so updates are
- * last-writer-wins.
+ * Airtable has no unique fields and takes no precondition on a write, so
+ * every write precondition is a lookup followed by the write, in separate
+ * requests. `metadata.revisionId` is a digest of the record's `Content`: an
+ * Airtable record carries no version or modified time (only `createdTime`).
  */
 export class AirtableStorageRepository extends StorageRepository {
   private readonly dataSource: AirtableDataSource;
@@ -133,30 +146,6 @@ export class AirtableStorageRepository extends StorageRepository {
     });
     if (requested && this.serializerRegistry[requested]) return requested;
     return this.defaultFileExtension;
-  }
-
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
   }
 
   /**
@@ -223,14 +212,19 @@ export class AirtableStorageRepository extends StorageRepository {
         const found = yield* liftResult(this.findExistingFile(key));
         if (!found) return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         const extension = String(found.fields.Extension ?? '');
-        const content = yield* Effect.promise(() => this.deserialize(extension, String(found.fields.Content ?? '')));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension,
+          raw: String(found.fields.Content ?? ''),
+        });
+        const revisionId = yield* Effect.promise(() => revisionOf(found));
         return {
           type: 'object',
           key: trimSlashes(key),
           createdAt: found.createdTime,
           updatedAt: found.createdTime,
           content,
-          metadata: { extension },
+          metadata: { extension, revisionId },
         } satisfies StorageObject;
       })
     );
@@ -284,6 +278,8 @@ export class AirtableStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
         }
+        // Airtable has no unique fields, so this lookup and the create are two
+        // requests; a create landing between them goes unseen.
         const existing = yield* liftResult(this.findExistingFile(create.key));
         if (existing) {
           return yield* Effect.fail(
@@ -297,7 +293,11 @@ export class AirtableStorageRepository extends StorageRepository {
           return yield* Effect.fail(new BadRequestError('Cannot create the storage root as an object'));
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
 
         yield* liftResult(this.dataSource.create<StorageFields>([{
@@ -322,9 +322,24 @@ export class AirtableStorageRepository extends StorageRepository {
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
+        // Airtable takes no precondition on a record update, so this check and
+        // the write are two requests; a change landing between them goes unseen.
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined) {
+          const current = yield* Effect.promise(() => revisionOf(existing));
+          if (current !== expected) {
+            return yield* Effect.fail(
+              new VersionMismatchError(`Object "${update.key}" is at revision ${current}, not ${expected}`),
+            );
+          }
+        }
         if (update.content) {
           const extension = String(existing.fields.Extension ?? this.defaultFileExtension);
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension,
+            content: update.content,
+          });
           yield* liftResult(this.dataSource.update<StorageFields>([{
             id: existing.id,
             fields: { Content: serialized },
@@ -383,6 +398,9 @@ export class AirtableStorageRepository extends StorageRepository {
             continue;
           }
           if (folder.success) {
+            // Nothing ties a child's `Parent` to the folder record, so this probe
+            // and the delete are separate requests; a child created between them
+            // is left without its folder.
             const children = yield* Effect.result(liftResult(this.dataSource.list<StorageFields>(
               `{Parent} = ${escapeAirtableString(trimmed)}`,
               { maxRecords: 1 },
@@ -538,6 +556,14 @@ export class AirtableStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Airtable has no unique fields and no conditional writes, so each precondition is a '
+          + 'filterByFormula lookup sent before the write, in a separate request. revisionId is a digest of '
+          + "the record's Content.",
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

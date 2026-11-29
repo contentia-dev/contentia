@@ -79,11 +79,7 @@ needed.
   sure every folder above the key exists: a GET of the parent, and on a 404 the same for its parent,
   then `POST :/children` with `{name, folder: {}}` for each missing one. A folder another writer
   created first counts as created. With `basePath`, the base folder is created the same way.
-- **Conflict behaviour.** `createObject` sends `conflictBehavior=fail`, so a race with another
-  writer surfaces as `EntryAlreadyExistsError`. Updates use `replace`.
-- **`revisionId`** is the item's `eTag`. `updateObject` compares a `metadata.revisionId` you pass
-  with the current `eTag` and fails with `VersionMismatchError` when they differ. The check and the
-  upload are separate requests, so a write that lands between them is not detected.
+- **`revisionId`** is the item's `eTag`.
 - **Extensions.** Keys are extension-free; a file is `<key>.<ext>`. `createObject` fails with
   `EntryAlreadyExistsError` if the key exists under any registered extension. Resolving a key probes
   at most the first 20 registered extensions, one `$batch`.
@@ -98,6 +94,21 @@ needed.
   this suits content files rather than large binaries.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full `/children` listings.
   Cursor pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value                                                        | How                                                                                                                                                                                                                                                                                |
+| ------------ | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` with one registered extension, else `best-effort` | `createObject` uploads with `conflictBehavior=fail`, and Graph refuses the `PUT` with a 409 when a file of that name exists. The name carries the extension, so with several registered, a racing create under another extension is only caught by the probe before the upload.    |
+| `ifVersion`  | `best-effort`                                                | `updateObject` compares a `metadata.revisionId` you pass with the `eTag` it reads, then uploads. Graph documents no precondition on the simple upload; its `if-match` is documented on `createUploadSession`, where it is checked when the session opens, not when the bytes land. |
+| `ifEmpty`    | `best-effort`                                                | `removeAtoms` reads a folder's `childCount`, then deletes it. `DELETE` takes `if-match`, but a folder's `eTag` doesn't change when children are added, and OneDrive for Business and SharePoint don't return a folder `cTag`.                                                      |
+
+A lost `ifAbsent` race fails with `EntryAlreadyExistsError`. On the `best-effort` axes, a write that
+lands between the check and the write goes undetected: an update overwrites it, and a folder delete
+takes the new child with it (Graph deletes a folder with its contents, into the recycle bin).
+`createOrUpdateObject` is last write wins.
 
 ## Errors
 
@@ -117,3 +128,5 @@ needed.
 `$batch` sub-responses are mapped the same way. Key resolution treats only a 404 as "not found": any
 other failure, of the batch or of one probe, fails `getObject`, `createObject`, `removeAtoms` and
 the rest with the error above.
+
+Stored content that doesn't parse fails `getObject` with `InvalidData`.

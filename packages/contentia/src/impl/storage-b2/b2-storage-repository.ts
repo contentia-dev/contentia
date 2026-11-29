@@ -10,6 +10,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -20,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -31,9 +31,11 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
   pathCombine,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -162,30 +164,6 @@ export class B2StorageRepository extends StorageRepository {
     });
     if (requested && this.serializerRegistry[requested]) return requested;
     return this.defaultFileExtension;
-  }
-
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
   }
 
   /**
@@ -320,7 +298,11 @@ export class B2StorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`Backblaze B2 file not found: ${key}`));
         }
         const text = yield* liftResult(this.dataSource.downloadFile(resolved.file.fileName));
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, text));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw: text,
+        });
         const isoTime = new Date(resolved.file.uploadTimestamp).toISOString();
         return {
           type: 'object',
@@ -380,7 +362,11 @@ export class B2StorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const fullKey = `${this.stripExtension(create.key)}.${extension}`;
         const fileName = this.absolutePath(fullKey);
         yield* liftResult(this.dataSource.uploadFile(
@@ -393,6 +379,13 @@ export class B2StorageRepository extends StorageRepository {
     );
   }
 
+  /**
+   * Uploads a new version of the file. Given a `metadata.revisionId`, the
+   * update first checks it against the `fileId` of the latest version and
+   * fails with `VersionMismatchError` when they differ. B2 has no conditional
+   * upload, so a version uploaded between that check and this upload is
+   * replaced as the latest.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
@@ -400,8 +393,20 @@ export class B2StorageRepository extends StorageRepository {
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`Backblaze B2 file not found: ${update.key}`));
         }
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && expected !== existing.file.fileId) {
+          return yield* Effect.fail(
+            new VersionMismatchError(
+              `Backblaze B2 file "${update.key}" changed since revision ${expected}; it is now at ${existing.file.fileId}`,
+            ),
+          );
+        }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension,
+            content: update.content,
+          });
           // Versioning semantics: new upload creates a new version; older
           // versions remain until explicitly deleted. Listing returns the
           // latest version per fileName, so reads see the new content.
@@ -422,7 +427,11 @@ export class B2StorageRepository extends StorageRepository {
         const existing = yield* this.resolveFile(create.key);
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
         const fullKey = `${this.stripExtension(create.key)}.${extension}`;
         const fileName = existing?.file.fileName ?? this.absolutePath(fullKey);
@@ -596,6 +605,16 @@ export class B2StorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'The native b2_upload_file call has no conditional upload, so every precondition is checked '
+          + 'with a b2_list_file_names call before the upload or delete: createObject looks for the key under '
+          + 'every registered extension, updateObject compares the revisionId with the fileId of the latest '
+          + 'version, and removeAtoms lists a folder before deleting its `.keep`. A write that lands in between '
+          + 'goes undetected.',
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

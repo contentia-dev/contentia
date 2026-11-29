@@ -65,6 +65,16 @@ export interface PostgrestListOptions {
   readonly offset?: number;
 }
 
+/** Options for {@link PostgrestDataSource.insert}. */
+export interface PostgrestInsertOptions {
+  /**
+   * Skip rows that collide with an existing row on the unique constraint over
+   * these columns (`on_conflict` with `Prefer: resolution=ignore-duplicates`,
+   * Postgres' `ON CONFLICT (…) DO NOTHING`). Skipped rows are not returned.
+   */
+  readonly ignoreDuplicatesOn?: readonly string[];
+}
+
 /** Rows requested per page by {@link PostgrestDataSource.listAll}. Supabase's default "Max rows" is 1000. */
 const PAGE_SIZE = 1000;
 
@@ -123,9 +133,13 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
         new InternalError(`PostgREST table or endpoint not found for ${context}; check url and tableName${detail}`),
       );
     case 409:
-      // 23505 is Postgres' unique_violation; other 409s are e.g. foreign keys.
+      // PostgREST answers 409 for exactly two Postgres errors: 23505
+      // unique_violation and 23503 foreign_key_violation.
       if (pgCode === '23505') {
         return Result.fail(new EntryAlreadyExistsError(`PostgREST unique constraint failed for ${context}${detail}`));
+      }
+      if (pgCode === '23503') {
+        return Result.fail(new ConflictError(`PostgREST foreign key violation for ${context}${detail}`));
       }
       return Result.fail(new ConflictError(`PostgREST conflict for ${context}${detail}`));
     case 429:
@@ -200,7 +214,10 @@ export class PostgrestDataSource {
     this.schema = options.schema ?? 'public';
   }
 
-  private tableUrl(filters: readonly PostgrestFilter[], options: PostgrestListOptions = {}): URL {
+  private tableUrl(
+    filters: readonly PostgrestFilter[],
+    options: PostgrestListOptions & { onConflict?: readonly string[] } = {},
+  ): URL {
     const url = new URL(`${this.url}/${encodeURIComponent(this.tableName)}`);
     for (const f of filters) url.searchParams.append(f.column, topLevelFilterValue(f));
     if (options.or && options.or.length > 0) {
@@ -210,6 +227,7 @@ export class PostgrestDataSource {
     if (options.order) url.searchParams.append('order', options.order);
     if (options.limit !== undefined) url.searchParams.append('limit', String(options.limit));
     if (options.offset !== undefined) url.searchParams.append('offset', String(options.offset));
+    if (options.onConflict) url.searchParams.append('on_conflict', options.onConflict.join(','));
     return url;
   }
 
@@ -294,11 +312,20 @@ export class PostgrestDataSource {
     }
   }
 
-  /** Insert rows with `Prefer: return=representation`; returns the inserted rows. */
-  async insert<F extends PostgrestRow>(rows: ReadonlyArray<F>): Promise<ContentiaResult<F[]>> {
-    const response = await this.request('POST', this.tableUrl([]), 'insert', {
+  /**
+   * Insert rows in one `POST`, which PostgREST runs as one `INSERT`
+   * statement: every row is inserted or none is. Sent with
+   * `Prefer: return=representation`; returns the inserted rows. Every row
+   * must have the same keys.
+   */
+  async insert<F extends PostgrestRow>(
+    rows: ReadonlyArray<F>,
+    options: PostgrestInsertOptions = {},
+  ): Promise<ContentiaResult<F[]>> {
+    const ignore = options.ignoreDuplicatesOn;
+    const response = await this.request('POST', this.tableUrl([], { onConflict: ignore }), 'insert', {
       body: rows,
-      headers: { Prefer: 'return=representation' },
+      headers: { Prefer: ignore ? 'return=representation, resolution=ignore-duplicates' : 'return=representation' },
     });
     if (Result.isFailure(response)) return Result.fail(response.failure);
     return readRows<F>(response.success, 'insert');

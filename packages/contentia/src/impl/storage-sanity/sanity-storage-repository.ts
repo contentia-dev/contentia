@@ -11,6 +11,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -21,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -124,30 +126,6 @@ export class SanityStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   private fullPath(parent: string, name: string): string {
     return parent === '' ? name : `${parent}/${name}`;
   }
@@ -210,7 +188,11 @@ export class SanityStorageRepository extends StorageRepository {
         if (!found) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         }
-        const content = yield* Effect.promise(() => this.deserialize(found.extension, String(found.doc.content ?? '')));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: found.extension,
+          raw: String(found.doc.content ?? ''),
+        });
         return {
           type: 'object',
           key: trimSlashes(key),
@@ -296,11 +278,18 @@ export class SanityStorageRepository extends StorageRepository {
           return yield* Effect.fail(new BadRequestError('Cannot create the storage root as an object'));
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const filePath = create.key;
+        // The id derives from the extension-free path, so a key is one document whatever its extension.
         const fileId = yield* Effect.promise(() => this.dataSource.idFor(trimSlashes(filePath)));
 
-        // Ancestor folders + file in one atomic transaction.
+        // Ancestor folders + file in one atomic transaction. `create` fails the
+        // whole transaction with 409 when a document with `fileId` exists, so a
+        // writer that took the key since the probe makes this one fail.
         const mutations: SanityMutation[] = [
           ...(yield* Effect.promise(() => this.ancestorFolderMutations(parent))),
           {
@@ -315,7 +304,14 @@ export class SanityStorageRepository extends StorageRepository {
             },
           },
         ];
-        yield* liftResult(this.dataSource.mutate(mutations));
+        yield* liftResult(this.dataSource.mutate(mutations)).pipe(
+          Effect.mapError(error =>
+            // `create` is the only mutation in the batch that can conflict.
+            error instanceof VersionMismatchError
+              ? new EntryAlreadyExistsError(`An object with key "${create.key}" already exists`, { cause: error })
+              : error
+          ),
+        );
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -329,9 +325,14 @@ export class SanityStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension,
+            content: update.content,
+          });
           // Pass back `_rev` via `ifRevisionID` when the caller supplied one —
-          // Sanity rejects with 409 if anything else has touched the doc.
+          // Sanity checks it inside the transaction and rejects with 409 if
+          // anything else has touched the doc.
           const ifRevisionID = update.metadata?.revisionId;
           const patch: {
             id: string,
@@ -558,6 +559,15 @@ export class SanityStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject uses a create mutation on an id derived from the extension-free key, which '
+          + 'Sanity refuses when that document exists; updateObject sends metadata.revisionId as ifRevisionID. '
+          + 'Sanity checks both inside the transaction. removeAtoms queries a folder for children, then deletes '
+          + 'it in a second request: a mutation cannot be made conditional on a query.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

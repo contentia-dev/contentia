@@ -19,14 +19,15 @@ import {
   validateListFilters,
 } from 'contentia/assets';
 import {
+  BadRequestError,
   type ContentiaDone,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   InternalError,
+  InvalidData,
   NotFoundError,
-  NotImplementedError,
 } from 'contentia/core';
 import { applyPagination, type Folder, type FolderCreate, naturalCompare } from 'contentia/storage';
 
@@ -75,6 +76,41 @@ const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, C
 
 const trimSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
+/** The most contextual metadata pairs Cloudinary keeps on one asset. */
+const MAX_CONTEXT_PAIRS = 1000;
+/** The longest value Cloudinary accepts for a contextual metadata key. */
+const MAX_CONTEXT_VALUE_LENGTH = 1024;
+
+/**
+ * Why Cloudinary would refuse `context` as contextual metadata, or
+ * `undefined` when it wouldn't. Cloudinary documents that keys and values
+ * can't be empty, values hold at most 1024 characters and no control
+ * characters besides newline, and an asset holds at most 1000 pairs. It
+ * documents escaping `=` and `|` in values only, so a key holding either is
+ * refused here.
+ */
+const contextProblem = (context: Readonly<Record<string, string>>): string | undefined => {
+  const entries = Object.entries(context);
+  if (entries.length > MAX_CONTEXT_PAIRS) return `it has ${entries.length} keys, more than ${MAX_CONTEXT_PAIRS}`;
+  for (const [key, value] of entries) {
+    if (key === '' || value === '') return `key "${key}" or its value is empty`;
+    if (/[=|]/.test(key)) return `key "${key}" holds "=" or "|"`;
+    if (value.length > MAX_CONTEXT_VALUE_LENGTH) {
+      return `the value of "${key}" is longer than ${MAX_CONTEXT_VALUE_LENGTH} characters`;
+    }
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u0009\u000b-\u001f\u007f]/.test(key + value)) {
+      return `key "${key}" or its value holds a control character`;
+    }
+  }
+  return undefined;
+};
+
+const sameRecord = (a: Readonly<Record<string, string>>, b: Readonly<Record<string, string>>): boolean => {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(k => Object.hasOwn(b, k) && a[k] === b[k]);
+};
+
 /** Pull a single content field out of an `Asset.content` defensively. */
 const fieldOf = <T>(asset: Asset, key: string): T | undefined => {
   const value = (asset.content as Record<string, unknown>)[key];
@@ -91,8 +127,9 @@ const fieldOf = <T>(asset: Asset, key: string): T | undefined => {
  *
  * - Asset key → Cloudinary `public_id` (`/` segments are real folders).
  * - `content` carries
- *   `{ publicId, version, format, resourceType, bytes, width?, height? }`
+ *   `{ publicId, version, format, resourceType, bytes, width?, height?, customMetadata }`
  *   so downstream code has everything it needs without another round-trip.
+ *   `customMetadata` is the asset's contextual metadata (`context.custom`).
  * - `getUrls` and `getVariations` compute deterministic delivery URLs —
  *   no API call per call, every result is cache-friendly. The variation
  *   set is configurable; see {@link DEFAULT_VARIATIONS}.
@@ -167,6 +204,7 @@ export class CloudinaryAssetsRepository extends AssetsRepository {
         width: resource.width,
         height: resource.height,
         etag: resource.etag,
+        customMetadata: { ...resource.context?.custom },
       },
     };
   }
@@ -213,13 +251,21 @@ export class CloudinaryAssetsRepository extends AssetsRepository {
     );
   }
 
+  /** Uploads with `overwrite=false`; `customMetadata` becomes the asset's contextual metadata. */
   createAsset(create: AssetCreate): ContentiaTask.ContentiaTask<Asset> {
     return ContentiaTask.make<Asset>(() =>
       Effect.gen({ self: this }, function*() {
+        const problem = create.customMetadata && contextProblem(create.customMetadata);
+        if (problem) {
+          return yield* Effect.fail(
+            new InvalidData(`Cloudinary can't store the custom metadata of "${create.key}": ${problem}`),
+          );
+        }
         const uploaded = yield* liftResult(
           this.dataSource.upload(create.key, create.content, create.mimeType, {
             overwrite: false,
             resourceType: this.resourceType,
+            context: create.customMetadata,
           }),
         );
         return this.toAsset(uploaded);
@@ -228,16 +274,63 @@ export class CloudinaryAssetsRepository extends AssetsRepository {
   }
 
   /**
-   * Not supported. Cloudinary has no setting for an asset's MIME type or
-   * `Cache-Control`, and the Admin API doesn't document whether updating
-   * `context` replaces or merges, so nothing here maps onto an
-   * {@link AssetUpdate} without guessing. Delete the asset and create it again.
+   * Replaces the asset's contextual metadata with `customMetadata`. Cloudinary
+   * keeps no MIME type or `Cache-Control` of an asset, so an update asking for
+   * either fails with `BadRequestError` and sends nothing.
+   *
+   * Cloudinary doesn't document whether its `context` `add` command keeps
+   * keys it isn't given, so the update clears the context (`remove_all`),
+   * then adds `customMetadata`, and reads the asset back: the result is
+   * `customMetadata` either way, and a read-back that differs fails with
+   * `InternalError`. The two commands are separate requests: if the second
+   * fails, the asset is left without contextual metadata, and running the
+   * update again completes it.
    */
   updateAsset(update: AssetUpdate): ContentiaTask.ContentiaTask<Asset> {
-    return ContentiaTask.fail(
-      new NotImplementedError(
-        `Cloudinary assets can't be updated in place ("${update.key}"); delete the asset and create it again`,
-      ),
+    return ContentiaTask.make<Asset>(() =>
+      Effect.gen({ self: this }, function*() {
+        const unsupported = [
+          ...(update.mimeType === undefined ? [] : ['mimeType']),
+          ...(update.cacheControl === undefined ? [] : ['cacheControl']),
+        ];
+        if (unsupported.length > 0) {
+          return yield* Effect.fail(
+            new BadRequestError(
+              `Cloudinary keeps no ${unsupported.join(' or ')} for an asset ("${update.key}"); `
+                + 'only customMetadata can be updated',
+            ),
+          );
+        }
+        const wanted = update.customMetadata;
+        const problem = wanted && contextProblem(wanted);
+        if (problem) {
+          return yield* Effect.fail(
+            new InvalidData(`Cloudinary can't store the custom metadata of "${update.key}": ${problem}`),
+          );
+        }
+        const current = yield* liftResult(this.dataSource.getResource(update.key, this.resourceType));
+        if (!current) return yield* Effect.fail(new NotFoundError(`No asset found at key "${update.key}"`));
+        if (wanted === undefined) return this.toAsset(current);
+
+        const missing = new NotFoundError(`No asset found at key "${update.key}"`);
+        const cleared = yield* liftResult(this.dataSource.removeAllContext(update.key, this.resourceType));
+        if (!cleared.includes(update.key)) return yield* Effect.fail(missing);
+        if (Object.keys(wanted).length > 0) {
+          const added = yield* liftResult(this.dataSource.addContext(update.key, wanted, this.resourceType));
+          if (!added.includes(update.key)) return yield* Effect.fail(missing);
+        }
+
+        const after = yield* liftResult(this.dataSource.getResource(update.key, this.resourceType));
+        if (!after) return yield* Effect.fail(missing);
+        if (!sameRecord(after.context?.custom ?? {}, wanted)) {
+          return yield* Effect.fail(
+            new InternalError(
+              `Cloudinary stored contextual metadata for "${update.key}" that differs from the update`,
+            ),
+          );
+        }
+        return this.toAsset(after);
+      })
     );
   }
 

@@ -2,7 +2,6 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -11,6 +10,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -21,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +31,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -131,33 +132,6 @@ export class AlgoliaStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: unknown): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    // `raw` is stored as a string in `_content`. When the upstream serializer
-    // is the `json` serializer this is a stringified object; for `md` it's
-    // the raw markdown body.
-    return serializer.deserializeDocumentFileContents(String(raw ?? ''), {});
-  }
-
   private objectIdFor(key: string, extension: string | undefined, type: 'file' | 'folder'): string {
     const k = trimSlashes(key);
     if (type === 'folder' || !extension) return k;
@@ -203,7 +177,11 @@ export class AlgoliaStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         }
         const extension = String(record[EXTENSION_ATTR] ?? '');
-        const content = yield* Effect.promise(() => this.deserialize(extension, record[CONTENT_ATTR]));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension,
+          raw: String(record[CONTENT_ATTR] ?? ''),
+        });
         const { key: bareKey } = this.keyAndExtension(record);
         return {
           type: 'object',
@@ -320,7 +298,11 @@ export class AlgoliaStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const { parent } = splitKey(create.key);
         if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
         const now = new Date().toISOString();
@@ -348,8 +330,19 @@ export class AlgoliaStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
         if (update.content) {
+          // Checked here, then written: see the README on why `IncrementFrom` isn't used.
+          const revisionId = update.metadata?.revisionId;
+          if (revisionId !== undefined && revisionId !== existing[REVISION_ATTR]) {
+            return yield* Effect.fail(
+              new VersionMismatchError(`Object "${update.key}" changed since revision ${revisionId}`),
+            );
+          }
           const extension = String(existing[EXTENSION_ATTR] ?? this.defaultFileExtension);
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension,
+            content: update.content,
+          });
           yield* liftResult(this.putAndWait({
             ...existing,
             [CONTENT_ATTR]: serialized,
@@ -370,7 +363,11 @@ export class AlgoliaStorageRepository extends StorageRepository {
           ? String(existing[EXTENSION_ATTR] ?? this.defaultFileExtension)
           : this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
         const { parent } = splitKey(create.key);
         if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
@@ -558,6 +555,13 @@ export class AlgoliaStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Each precondition is a read, then a queued write: the record PUT and DELETE requests carry '
+          + 'no condition, so a write that lands in between goes undetected.',
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

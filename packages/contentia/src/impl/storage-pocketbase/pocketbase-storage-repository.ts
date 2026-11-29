@@ -22,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -33,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -123,10 +124,15 @@ const revisionOf = (record: PocketBaseRecord): string => {
  *
  *     parent     TEXT
  *     name       TEXT  (indexed, not unique on its own; pair with parent)
- *     path       TEXT  (indexed, unique)
+ *     path       TEXT  (unique index, required: createObject relies on it)
  *     type       SELECT  values: file, folder
  *     extension  TEXT
  *     content    TEXT
+ *
+ * The unique index on `path` is what makes `createObject` safe against a
+ * concurrent create of the same key: PocketBase answers the second `POST`
+ * with a 400 whose `data.path.code` is `validation_not_unique`, which the
+ * data source reports as `EntryAlreadyExistsError`.
  *
  * `metadata.revisionId` is the record's `updated` autodate plus a
  * fingerprint of its content. `updateObject` with a `revisionId` compares it
@@ -168,30 +174,6 @@ export class PocketBaseStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   /**
    * Resolve an extension-free key to its on-PB record in one round-trip:
    * `filter=parent="..." && (name="k.json" || name="k.md" || ...)`.
@@ -211,26 +193,37 @@ export class PocketBaseStorageRepository extends StorageRepository {
     return Result.succeed(hit.success);
   }
 
+  /**
+   * Write a folder record for every missing ancestor of `folderKey`. A folder another writer
+   * created first counts as created; a file at an ancestor's path fails the chain.
+   */
   private async ensureFolderChain(folderKey: string): Promise<ContentiaResult<void>> {
     const trimmed = trimSlashes(folderKey);
     if (trimmed === '') return Result.succeed(undefined);
     const segments = trimmed.split('/');
     for (let i = 0; i < segments.length; i++) {
-      const ancestorParent = segments.slice(0, i).join('/');
-      const ancestorName = segments[i];
       const ancestorPath = segments.slice(0, i + 1).join('/');
-      const existing = await this.dataSource.findOne(
-        `path = ${escapePbFilterValue(ancestorPath)}`,
-      );
+      const atPath = () => this.dataSource.findOne(`path = ${escapePbFilterValue(ancestorPath)}`);
+      const existing = await atPath();
       if (Result.isFailure(existing)) return Result.fail(existing.failure);
-      if (existing.success?.type === TYPE_FOLDER) continue;
-      const created = await this.dataSource.create({
-        parent: ancestorParent,
-        name: ancestorName,
-        path: ancestorPath,
-        type: TYPE_FOLDER,
-      });
-      if (Result.isFailure(created)) return Result.fail(created.failure);
+      if (existing.success === null) {
+        const created = await this.dataSource.create({
+          parent: segments.slice(0, i).join('/'),
+          name: segments[i],
+          path: ancestorPath,
+          type: TYPE_FOLDER,
+        });
+        if (Result.isSuccess(created)) continue;
+        if (!(created.failure instanceof EntryAlreadyExistsError)) return Result.fail(created.failure);
+        // The unique index on `path` refused it: another writer got there first. Fine if a folder.
+        const raced = await atPath();
+        if (Result.isFailure(raced)) return Result.fail(raced.failure);
+        if (raced.success?.type !== TYPE_FOLDER) return Result.fail(created.failure);
+      } else if (existing.success.type !== TYPE_FOLDER) {
+        return Result.fail(
+          new EntryAlreadyExistsError(`Cannot create folder "${ancestorPath}": a file is stored there`),
+        );
+      }
     }
     return Result.succeed(undefined);
   }
@@ -245,7 +238,11 @@ export class PocketBaseStorageRepository extends StorageRepository {
         const found = yield* liftResult(this.findExistingFile(key));
         if (!found) return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         const extension = String(found.extension ?? '');
-        const content = yield* Effect.promise(() => this.deserialize(extension, String(found.content ?? '')));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension,
+          raw: String(found.content ?? ''),
+        });
         return {
           type: 'object',
           key: trimSlashes(key),
@@ -323,8 +320,14 @@ export class PocketBaseStorageRepository extends StorageRepository {
           return yield* Effect.fail(new BadRequestError('Cannot create the storage root as an object'));
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
+        // The unique index on `path` refuses this when another writer created the key since the
+        // lookup above, and the data source reports that as `EntryAlreadyExistsError`.
         const record = (yield* liftResult(this.dataSource.create({
           parent,
           name: `${name}.${extension}`,
@@ -353,6 +356,7 @@ export class PocketBaseStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
         const expected = update.metadata?.revisionId;
+        // PocketBase's PATCH takes no precondition: a write between this check and the PATCH wins.
         if (expected !== undefined && revisionOf(existing) !== expected) {
           return yield* Effect.fail(
             new VersionMismatchError(`Object "${update.key}" changed since revision ${expected}`),
@@ -360,7 +364,11 @@ export class PocketBaseStorageRepository extends StorageRepository {
         }
         if (update.content) {
           const extension = String(existing.extension ?? this.defaultFileExtension);
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension,
+            content: update.content,
+          });
           yield* liftResult(this.dataSource.patch(existing.id, { content: serialized }));
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
@@ -417,6 +425,8 @@ export class PocketBaseStorageRepository extends StorageRepository {
           if (direct.success?.type === TYPE_FOLDER) {
             // One child is enough to refuse: `findOne` asks for one record
             // and skips the count, instead of paging through every child.
+            // PocketBase's DELETE takes no precondition, so a child created
+            // between this check and the DELETE goes undetected.
             const child = yield* Effect.result(liftResult(this.dataSource.findOne(
               `parent = ${escapePbFilterValue(trimmed)}`,
             )));
@@ -568,6 +578,15 @@ export class PocketBaseStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: "createObject relies on the collection's unique index on `path`: PocketBase refuses a "
+          + 'second record with the same path, reported as EntryAlreadyExistsError. PocketBase has no '
+          + 'conditional update or delete, so updateObject compares the revisionId with a fresh read before '
+          + 'its PATCH, and removeAtoms looks for a child before its DELETE.',
+        ifAbsent: 'enforced',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

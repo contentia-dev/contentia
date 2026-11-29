@@ -22,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -33,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -96,9 +97,15 @@ interface ChildrenPage {
 const FILE_FIELDS = `id parent name path extension content createdAt updatedAt`;
 const FOLDER_FIELDS = `id parent name path createdAt updatedAt`;
 
+/**
+ * Looks an object up by its unique `path`. `path` is only a field of
+ * `ContentiaObjectWhereUniqueInput` when the schema sets it as unique, so a
+ * schema without that validation fails this query instead of quietly
+ * allowing two entries for one key.
+ */
 const FIND_FILE_QUERY = `
-  query FindContentiaObject($parent: String!, $names: [String!]!, $stage: Stage!) {
-    contentiaObjects(where: { parent: $parent, name_in: $names }, first: 1, stage: $stage) {
+  query FindContentiaObject($path: String!, $stage: Stage!) {
+    contentiaObject(where: { path: $path }, stage: $stage) {
       ${FILE_FIELDS}
     }
   }
@@ -204,7 +211,7 @@ const FIND_FOLDER_BY_PARENT_NAME_QUERY = `
  *     model ContentiaObject {
  *       parent     String
  *       name       String
- *       path       String
+ *       path       String   // set as unique
  *       extension  String
  *       content    String   // long-text / multi-line
  *     }
@@ -214,6 +221,10 @@ const FIND_FOLDER_BY_PARENT_NAME_QUERY = `
  *       name    String
  *       path    String
  *     }
+ *
+ * `path` is the object's extension-free key, and it must be unique: Hygraph
+ * then refuses a create for a key another entry holds, whatever its
+ * extension, which is what makes `createObject` safe against a racing create.
  *
  * Reads use the configured stage (`DRAFT` by default). Hygraph mutations
  * only ever change `DRAFT`, so with `stage: 'PUBLISHED'` the repository
@@ -232,7 +243,6 @@ export class HygraphStorageRepository extends StorageRepository {
   private readonly dataSource: HygraphDataSource;
   private readonly serializerRegistry: StorageSerializerRegistry;
   private readonly defaultFileExtension: string;
-  private readonly availableExtensions: readonly string[];
   private readonly determineExtension: DetermineExtension;
 
   constructor(options: HygraphStorageRepositoryOptions) {
@@ -242,7 +252,6 @@ export class HygraphStorageRepository extends StorageRepository {
     this.defaultFileExtension = options.defaultFileExtension.startsWith('.')
       ? options.defaultFileExtension.slice(1)
       : options.defaultFileExtension;
-    this.availableExtensions = Object.keys(options.serializerRegistry);
     this.determineExtension = options.determineExtension ?? defaultDetermineExtension;
   }
 
@@ -263,30 +272,6 @@ export class HygraphStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   /**
    * A file's revision: a digest of `updatedAt` and the stored content. Hygraph
    * has no version counter, and two writes can share an `updatedAt`; the
@@ -299,26 +284,22 @@ export class HygraphStorageRepository extends StorageRepository {
   }
 
   /**
-   * Find an extension-free file with one GraphQL query (`name_in: [...]`), in
-   * `stage` (the configured one unless the caller needs every entry).
+   * Find the object at an extension-free key with one lookup by its unique
+   * `path`, in `stage` (the configured one unless the caller needs every entry).
    */
   private async findExistingFile(
     key: string,
     stage: HygraphStage = this.stage,
   ): Promise<ContentiaResult<FileNode | null>> {
-    const { parent, name } = splitKey(key);
-    if (name === '') return Result.succeed(null);
-    const names = this.availableExtensions.map(ext => `${name}.${ext}`);
-    const result = await this.dataSource.graphql<{ contentiaObjects: FileNode[] }>(
+    const path = trimSlashes(key);
+    if (path === '') return Result.succeed(null);
+    const result = await this.dataSource.graphql<{ contentiaObject: FileNode | null }>(
       FIND_FILE_QUERY,
-      { parent, names, stage },
+      { path, stage },
       'FindContentiaObject',
     );
     if (Result.isFailure(result)) return Result.fail(result.failure);
-    const hit = result.success.contentiaObjects[0];
-    if (!hit) return Result.succeed(null);
-    if (!this.availableExtensions.includes(hit.extension)) return Result.succeed(null);
-    return Result.succeed(hit);
+    return Result.succeed(result.success.contentiaObject ?? null);
   }
 
   private findFolder(path: string): Effect.Effect<FolderNode | undefined, ContentiaError> {
@@ -400,7 +381,11 @@ export class HygraphStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const found = yield* liftResult(this.findExistingFile(key));
         if (!found) return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
-        const content = yield* Effect.promise(() => this.deserialize(found.extension, found.content));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: found.extension,
+          raw: found.content,
+        });
         const revisionId = yield* Effect.promise(() => this.revisionOf(found));
         return {
           type: 'object',
@@ -470,10 +455,14 @@ export class HygraphStorageRepository extends StorageRepository {
           return yield* Effect.fail(new BadRequestError('Cannot create the storage root as an object'));
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
 
-        const created = yield* liftResult(this.dataSource.graphql<{ createContentiaObject: FileNode }>(
+        const created = yield* Effect.result(liftResult(this.dataSource.graphql<{ createContentiaObject: FileNode }>(
           CREATE_FILE_MUTATION,
           {
             data: {
@@ -485,8 +474,22 @@ export class HygraphStorageRepository extends StorageRepository {
             },
           },
           'CreateContentiaObject',
-        ));
-        yield* liftResult(this.publishIfNeeded('object', created.createContentiaObject.id));
+        )));
+        if (Result.isFailure(created)) {
+          // `path` is unique, so Hygraph refuses the create when another writer
+          // took the key since the probe. Its error carries no code to match on,
+          // so the key is looked up again: an entry there means we lost the race.
+          const winner = yield* liftResult(this.findExistingFile(create.key, 'DRAFT'));
+          if (winner) {
+            return yield* Effect.fail(
+              new EntryAlreadyExistsError(`An object with key "${create.key}" already exists`, {
+                cause: created.failure,
+              }),
+            );
+          }
+          return yield* Effect.fail(created.failure);
+        }
+        yield* liftResult(this.publishIfNeeded('object', created.success.createContentiaObject.id));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -511,7 +514,11 @@ export class HygraphStorageRepository extends StorageRepository {
           }
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension,
+            content: update.content,
+          });
           yield* liftResult(this.dataSource.graphql(
             UPDATE_FILE_MUTATION,
             { id: existing.id, data: { content: serialized } },
@@ -765,6 +772,15 @@ export class HygraphStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: "createObject relies on ContentiaObject's path being unique: Hygraph refuses to save an entry "
+          + 'whose path another entry holds. Hygraph mutations take no other precondition, so updateObject '
+          + 'compares metadata.revisionId with a digest of updatedAt and content, then updates, and removeAtoms '
+          + 'queries a folder for children, then deletes it.',
+        ifAbsent: 'enforced',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

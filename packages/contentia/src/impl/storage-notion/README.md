@@ -80,14 +80,25 @@ The constructor throws if neither `auth.accessToken` nor `auth.tokenProvider` is
   only child pages, so listing a folder fetches each child page's blocks to tell folders from
   objects. Listing a folder that doesn't exist completes with `total: 0` and a recoverable
   `NotFoundError`.
-- **No revisions.** Notion pages have no version, and `last_edited_time` is rounded down to the
-  minute, so it can't tell two edits apart. `metadata.revisionId` is not reported and updates are
-  last-writer-wins.
+- **Revisions.** Notion pages have no version, and `last_edited_time` is rounded down to the minute,
+  so it can't tell two edits apart. `metadata.revisionId` is a digest of the body instead. It
+  changes when the body does.
 - **Deletes.** `removeAtoms` archives pages. It refuses the root page and non-empty folders with a
   recoverable `ForbiddenError` and reports missing keys as skipped with a recoverable
   `NotFoundError`.
 - **Capabilities.** Notion's `next_cursor` pages are drained internally; pagination is in-memory
   offset/page slicing. Cursor pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+The Notion API has no conditional page or block writes and no unique titles. Each check is a read
+sent before the write, so a write by someone else that lands between the two goes unseen.
+
+| Precondition | Value         | Why                                                                                                                                                                                         |
+| ------------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `best-effort` | `createObject` looks for a child page with the title, then creates one. Two racing creates can both succeed; reads then use the first page with that title.                                 |
+| `ifVersion`  | `best-effort` | `updateObject` reads the body and compares its digest with the given `revisionId`, then replaces the body. Notion cannot make the block writes conditional.                                 |
+| `ifEmpty`    | `best-effort` | `removeAtoms` checks the page for child pages, then archives it. Notion does not refuse to archive a page with children, so a child page created in between ends up under an archived page. |
 
 ## Errors
 

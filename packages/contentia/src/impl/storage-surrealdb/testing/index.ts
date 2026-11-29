@@ -18,15 +18,19 @@ import { SurrealDbStorageRepository } from '../surrealdb-storage-repository.js';
 //
 //   BEGIN TRANSACTION / COMMIT TRANSACTION   (a failed statement inside
 //                                             rolls the whole lot back)
-//   CREATE  type::record($table, $path) CONTENT $value
-//   UPDATE  type::record($table, $path) MERGE $merge WHERE revision = $revision
-//   UPDATE  type::record($table, $path) MERGE $merge WHERE revision = NONE
-//   DELETE  type::record($table, $path)
+//   CREATE  type::record($table, $id) CONTENT $value
+//   UPDATE  type::record($table, $id) MERGE $merge WHERE revision = $revision
+//   UPDATE  type::record($table, $id) MERGE $merge WHERE revision = NONE
+//   DELETE  type::record($table, $id)
 //   SELECT  * FROM <table> WHERE type = "file" AND parent = $parent AND name = $name LIMIT 1
 //   SELECT  * FROM <table> WHERE parent = $parent
 //   SELECT  id FROM <table> [WHERE path = $path | WHERE parent = $parent] LIMIT 1
 //
 // Anything else (including the pre-3.0 `type::thing`) is a parse error.
+//
+// `onceBeforeStatement` runs a hook just before a statement is evaluated, so
+// a test can land a concurrent write between the repository's check and its
+// write.
 // ---------------------------------------------------------------------------
 
 export const SURREAL_API = 'http://surreal.test:8000';
@@ -42,7 +46,7 @@ export interface SurrealRecord {
   extension?: string;
   content?: string;
   type: 'file' | 'folder';
-  revision?: number;
+  revision?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -62,6 +66,11 @@ export interface InMemorySurrealDb {
   readonly requests: SurrealRequest[];
   /** CREATE / UPDATE / DELETE statements that ran inside a transaction. */
   readonly stats: { transactionWrites: number };
+  /**
+   * Run `run` once, just before the first statement that `when` accepts is evaluated. `statement`
+   * has its whitespace collapsed; `vars` are the request's variables, renamed ones included.
+   */
+  onceBeforeStatement(when: (statement: string, vars: Record<string, unknown>) => boolean, run: () => void): void;
 }
 
 const makeId = (table: string, path: string): string => `${table}:${path}`;
@@ -80,6 +89,18 @@ export const createInMemorySurrealDb = (): InMemorySurrealDb => {
   let store = new Map<string, SurrealRecord>();
   const requests: SurrealRequest[] = [];
   const stats = { transactionWrites: 0 };
+  const statementHooks: Array<{
+    when: (statement: string, vars: Record<string, unknown>) => boolean,
+    run: () => void,
+  }> = [];
+
+  const beforeStatement = (statement: string, vars: Record<string, unknown>): void => {
+    const normalized = statement.replace(/\s+/g, ' ').trim();
+    const index = statementHooks.findIndex(hook => hook.when(normalized, vars));
+    if (index === -1) return;
+    const [hook] = statementHooks.splice(index, 1);
+    hook!.run();
+  };
 
   const evalStatement = (stmt: string, vars: Record<string, unknown>, inTransaction: boolean): SurqlStatementResult => {
     const trimmed = stmt.replace(/\s+/g, ' ').trim();
@@ -176,6 +197,7 @@ export const createInMemorySurrealDb = (): InMemorySurrealDb => {
         transaction = null;
         continue;
       }
+      beforeStatement(stmt, vars);
       results.push(evalStatement(stmt, vars, transaction !== null));
     }
     return results;
@@ -220,6 +242,9 @@ export const createInMemorySurrealDb = (): InMemorySurrealDb => {
     },
     requests,
     stats,
+    onceBeforeStatement: (when, run) => {
+      statementHooks.push({ when, run });
+    },
   };
 };
 

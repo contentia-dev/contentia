@@ -3,11 +3,15 @@ import * as Result from 'effect/Result';
 import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
+  ConflictError,
   type ContentiaError,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
+  VersionMismatchError,
 } from 'contentia/core';
 
 import type {
@@ -15,6 +19,7 @@ import type {
   DynamoDBDocumentClientLike,
   DynamoDBGetOutput,
   DynamoDBItem,
+  DynamoDBPutInput,
   DynamoDBQueryOutput,
 } from './ddb-client.js';
 
@@ -51,6 +56,36 @@ export interface DdbStorageDataSourceOptions {
   readonly skAttribute?: string;
   /** Available serializer extensions — used for the "find an existing object" probe. */
   readonly availableExtensions: readonly string[];
+}
+
+/**
+ * What a file write requires of the table. DynamoDB checks it as part of the
+ * write, so of two racing writes that conflict, one fails.
+ *
+ * - `absent`: no row exists at the file's name, nor at any of `siblings`
+ *   (the same key under the other registered extensions). Fails with
+ *   `EntryAlreadyExistsError`.
+ * - `revision`: the row exists and its `ETag` is `etag`. Fails with
+ *   `VersionMismatchError`.
+ * - `exists`: the row exists. Fails with `NotFoundError`.
+ * - `none`: no condition; the write creates or replaces the row.
+ */
+export type FileWriteCondition =
+  | { readonly kind: 'absent', readonly siblings: readonly string[] }
+  | { readonly kind: 'revision', readonly etag: string }
+  | { readonly kind: 'exists' }
+  | { readonly kind: 'none' };
+
+/** A file row for {@link DdbStorageDataSource.putFile} to write. */
+export interface PutFileInput {
+  readonly parentKey: string;
+  /** Row name: the basename with its extension. */
+  readonly name: string;
+  readonly content: string;
+  readonly extension: string;
+  /** Creation time to store; an update passes the row's current one. */
+  readonly createdAt: string;
+  readonly condition: FileWriteCondition;
 }
 
 const trimSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
@@ -112,6 +147,24 @@ const mapError = (error: unknown, context: string, tableName: string): Contentia
     });
   }
   return new InternalError(`DynamoDB operation failed: ${context}`, { cause: error });
+};
+
+/** The `Code` of each cancellation reason of a `TransactionCanceledException`, `[]` for any other error. */
+const cancellationCodes = (error: unknown): string[] => {
+  const reasons = typeof error === 'object' && error !== null
+    ? (error as { CancellationReasons?: unknown }).CancellationReasons
+    : undefined;
+  if (!Array.isArray(reasons)) return [];
+  return reasons.map(reason => String((reason as { Code?: unknown } | null)?.Code ?? 'None'));
+};
+
+const errorName = (error: unknown): string =>
+  typeof error === 'object' && error !== null ? String((error as { name?: unknown }).name ?? '') : '';
+
+/** `parent/name`, or `name` at the root, for error messages. */
+const rowPath = (parentKey: string, name: string): string => {
+  const parent = trimSlashes(parentKey);
+  return parent === '' ? name : `${parent}/${name}`;
 };
 
 const DEFAULT_PARTITION_PREFIX = 'STORAGE#';
@@ -278,51 +331,109 @@ export class DdbStorageDataSource {
     }
   }
 
-  /** Write (or overwrite) a file row, ensuring every ancestor folder marker exists first. */
-  async putFile(
-    parentKey: string,
-    name: string,
-    content: string,
-    extension: string,
-  ): Promise<ContentiaResult<StorageItem>> {
-    const ensured = await this.ensureFolderChain(parentKey);
+  /**
+   * Write a file row under `input.condition`, ensuring every ancestor folder
+   * marker exists first. One `PutItem` with a `ConditionExpression`; an
+   * `absent` condition with siblings is a `TransactWriteItems` instead, the
+   * put plus a `ConditionCheck` per sibling row, so the key is free under
+   * every extension when the row lands.
+   */
+  async putFile(input: PutFileInput): Promise<ContentiaResult<StorageItem>> {
+    const ensured = await this.ensureFolderChain(input.parentKey);
     if (Result.isFailure(ensured)) return Result.fail(ensured.failure);
-
-    // Preserve an existing `createdAt` if we are overwriting.
-    const existing = await this.getItem(parentKey, name);
-    if (Result.isFailure(existing)) return Result.fail(existing.failure);
-    const createdAt = existing.success?.type === 'file' ? existing.success.createdAt : new Date().toISOString();
 
     const item: StorageItem = {
       type: 'file',
-      name,
-      parentKey: trimSlashes(parentKey),
-      content,
-      extension,
-      createdAt,
+      name: input.name,
+      parentKey: trimSlashes(input.parentKey),
+      content: input.content,
+      extension: input.extension,
+      createdAt: input.createdAt,
       updatedAt: new Date().toISOString(),
       etag: newEtag(),
     };
+    const put: DynamoDBPutInput = {
+      TableName: this.tableName,
+      Item: {
+        [this.pkAttr]: this.pk(input.parentKey),
+        [this.skAttr]: input.name,
+        [TYPE_ATTR]: 'file',
+        [CONTENT_ATTR]: input.content,
+        [EXTENSION_ATTR]: input.extension,
+        [CREATED_AT_ATTR]: item.createdAt,
+        [UPDATED_AT_ATTR]: item.updatedAt,
+        [ETAG_ATTR]: item.etag,
+      },
+      ...this.conditionExpression(input.condition),
+    };
+    const siblings = input.condition.kind === 'absent' ? input.condition.siblings : [];
     try {
-      await this.client.send(
-        new this.commands.PutCommand({
-          TableName: this.tableName,
-          Item: {
-            [this.pkAttr]: this.pk(parentKey),
-            [this.skAttr]: name,
-            [TYPE_ATTR]: 'file',
-            [CONTENT_ATTR]: content,
-            [EXTENSION_ATTR]: extension,
-            [CREATED_AT_ATTR]: item.createdAt,
-            [UPDATED_AT_ATTR]: item.updatedAt,
-            [ETAG_ATTR]: item.etag,
-          },
-        }),
-      );
+      if (siblings.length === 0) {
+        await this.client.send(new this.commands.PutCommand(put));
+      } else {
+        await this.client.send(
+          new this.commands.TransactWriteCommand({
+            TransactItems: [
+              { Put: put },
+              ...siblings.map(sibling => ({
+                ConditionCheck: {
+                  TableName: this.tableName,
+                  Key: { [this.pkAttr]: this.pk(input.parentKey), [this.skAttr]: sibling },
+                  ConditionExpression: 'attribute_not_exists(#sk)',
+                  ExpressionAttributeNames: { '#sk': this.skAttr },
+                },
+              })),
+            ],
+          }),
+        );
+      }
       return Result.succeed(item);
     } catch (error) {
-      return Result.fail(mapError(error, `${parentKey}/${name}`, this.tableName));
+      return Result.fail(this.mapWriteError(error, input.condition, rowPath(input.parentKey, input.name)));
     }
+  }
+
+  private conditionExpression(condition: FileWriteCondition): Partial<DynamoDBPutInput> {
+    switch (condition.kind) {
+      case 'absent':
+        return { ConditionExpression: 'attribute_not_exists(#sk)', ExpressionAttributeNames: { '#sk': this.skAttr } };
+      case 'exists':
+        return { ConditionExpression: 'attribute_exists(#sk)', ExpressionAttributeNames: { '#sk': this.skAttr } };
+      case 'revision':
+        return {
+          ConditionExpression: '#etag = :etag',
+          ExpressionAttributeNames: { '#etag': ETAG_ATTR },
+          ExpressionAttributeValues: { ':etag': condition.etag },
+        };
+      case 'none':
+        return {};
+    }
+  }
+
+  /** A failed condition becomes the error its {@link FileWriteCondition} names; anything else goes through `mapError`. */
+  private mapWriteError(error: unknown, condition: FileWriteCondition, path: string): ContentiaError {
+    const name = errorName(error);
+    const codes = cancellationCodes(error);
+    if (name === 'ConditionalCheckFailedException' || codes.includes('ConditionalCheckFailed')) {
+      switch (condition.kind) {
+        case 'absent':
+          return new EntryAlreadyExistsError(`An object already exists at "${path}"`, { cause: error });
+        case 'revision':
+          return new VersionMismatchError(`"${path}" changed since revision ${condition.etag}`, { cause: error });
+        case 'exists':
+        case 'none':
+          return new NotFoundError(`"${path}" was removed before the write`, { cause: error });
+      }
+    }
+    // Another transaction on the same rows was in flight: DynamoDB cancels one
+    // of the two instead of ordering them.
+    if (name === 'TransactionConflictException' || codes.includes('TransactionConflict')) {
+      return new ConflictError(`A concurrent write to "${path}" is in progress; retry`, { cause: error });
+    }
+    if (codes.includes('ThrottlingError') || codes.includes('ProvisionedThroughputExceeded')) {
+      return new TooManyRequestsError(`DynamoDB throttled: ${path}`, { cause: error });
+    }
+    return mapError(error, path, this.tableName);
   }
 
   /** Idempotently write a folder marker for every ancestor of `folderKey`. */

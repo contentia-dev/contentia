@@ -2,7 +2,6 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -11,6 +10,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -21,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,9 +31,11 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
   pathCombine,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -97,8 +98,9 @@ interface ResolvedKey {
  * `x-add-random-suffix: 0` is sent on every upload — Contentia owns the key,
  * and a random suffix would break overwrite. Creates send
  * `x-allow-overwrite: 0`, so a concurrent create can't replace a blob;
- * updates send `1`. Empty folders use `.keep` placeholders, same as the
- * S3/R2 implementations.
+ * updates send `1`, or `x-if-match` with the ETag of the revision they were
+ * given. Empty folders use `.keep` placeholders, same as the S3/R2
+ * implementations.
  */
 export class VercelBlobStorageRepository extends StorageRepository {
   private readonly dataSource: VercelBlobDataSource;
@@ -160,30 +162,6 @@ export class VercelBlobStorageRepository extends StorageRepository {
     });
     if (requested && this.serializerRegistry[requested]) return requested;
     return this.defaultFileExtension;
-  }
-
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
   }
 
   // ─────────────── extension-free key resolution ───────────────
@@ -265,7 +243,11 @@ export class VercelBlobStorageRepository extends StorageRepository {
         if (!body) {
           return yield* Effect.fail(new NotFoundError(`Vercel Blob URL gone: ${key}`));
         }
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, body.body));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw: body.body,
+        });
         const callerKey = this.stripExtension(this.relativePath(resolved.pathname));
         return {
           type: 'object',
@@ -324,7 +306,11 @@ export class VercelBlobStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const path = `${this.fullPath(this.stripExtension(create.key))}.${extension}`;
         yield* liftResult(
           this.dataSource.put(path, serialized, { contentType: contentTypeFor(extension), allowOverwrite: false }),
@@ -334,6 +320,13 @@ export class VercelBlobStorageRepository extends StorageRepository {
     );
   }
 
+  /**
+   * Overwrites the object's blob. Given a `metadata.revisionId` (the blob's
+   * ETag), the upload sends it as `x-if-match`, so the Blob API replaces the
+   * blob only if it is still that version and the update fails with
+   * `VersionMismatchError` otherwise. Without one the overwrite is
+   * unconditional.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
@@ -341,12 +334,24 @@ export class VercelBlobStorageRepository extends StorageRepository {
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`Vercel Blob object not found: ${update.key}`));
         }
+        const expected = update.metadata?.revisionId;
+        // Spares the upload when the listing already shows a newer version; the
+        // `x-if-match` below is what holds against a write after this check.
+        if (expected !== undefined && resolved.etag !== undefined && expected !== resolved.etag) {
+          return yield* Effect.fail(
+            new VersionMismatchError(`Vercel Blob "${update.key}" changed since revision ${expected}`),
+          );
+        }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(resolved.extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: resolved.extension,
+            content: update.content,
+          });
           yield* liftResult(
             this.dataSource.put(resolved.pathname, serialized, {
               contentType: contentTypeFor(resolved.extension),
-              allowOverwrite: true,
+              ...(expected === undefined ? { allowOverwrite: true } : { ifMatch: expected }),
             }),
           );
         }
@@ -361,7 +366,11 @@ export class VercelBlobStorageRepository extends StorageRepository {
         const existing = yield* this.resolveKey(create.key);
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
         const path = existing
           ? existing.pathname
@@ -540,6 +549,15 @@ export class VercelBlobStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject uploads with `x-allow-overwrite: 0`, so the Blob API refuses a pathname that '
+          + 'exists. With more than one registered extension a racing create can still write the same key under '
+          + 'another extension, a different pathname. updateObject with a revisionId uploads with `x-if-match` '
+          + 'set to that ETag. removeAtoms lists a folder, then deletes its `.keep`.',
+        ifAbsent: this.availableExtensions.length === 1 ? 'enforced' : 'best-effort',
+        ifVersion: 'enforced',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

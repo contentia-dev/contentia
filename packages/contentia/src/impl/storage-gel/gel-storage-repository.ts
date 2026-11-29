@@ -3,13 +3,13 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  ContentiaError,
+  ConflictError,
+  type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
-  InternalError,
   NotFoundError,
   VersionMismatchError,
 } from 'contentia/core';
@@ -22,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -33,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -69,13 +70,6 @@ const DEFAULT_IGNORE_LIST = [
 
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
-
-/** Run a serializer call. A `ContentiaError` it throws is kept; anything else becomes `InternalError`. */
-const attempt = <A>(thunk: () => Promise<A>, message: string): Effect.Effect<A, ContentiaError> =>
-  Effect.tryPromise({
-    try: thunk,
-    catch: cause => (cause instanceof ContentiaError ? cause : new InternalError(message, { cause })),
-  });
 
 const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
@@ -128,7 +122,8 @@ interface StoredRow {
  *   `updateObject` with a `revisionId` adds `.revision = <int64>$revision` to its filter.
  * - Writing an object, or a folder, also writes a `ContentiaFolder` for every folder above it with
  *   `UNLESS CONFLICT ON .path`, so an existing folder is left as it is.
- * - `removeAtoms` is one `FOR p IN array_unpack(<array<str>>$paths) UNION ( DELETE … )` statement.
+ * - `removeAtoms` deletes objects with one `FOR p IN array_unpack(<array<str>>$paths) UNION ( DELETE … )`
+ *   statement, and each empty folder with a `DELETE` that filters on the folder having no children.
  */
 export class GelStorageRepository extends StorageRepository {
   private readonly dataSource: GelDataSource;
@@ -192,30 +187,6 @@ export class GelStorageRepository extends StorageRepository {
     });
     if (requested && this.serializerRegistry[requested]) return requested;
     return this.defaultFileExtension;
-  }
-
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
   }
 
   private filePath(key: string, extension: string): string {
@@ -293,10 +264,11 @@ export class GelStorageRepository extends StorageRepository {
   private toObject(key: string, row: StoredRow): Effect.Effect<StorageObject, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const extension = row.extension ?? this.defaultFileExtension;
-      const content = yield* attempt(
-        () => this.deserialize(extension, row.content ?? ''),
-        `Could not deserialize Gel object ${key}`,
-      );
+      const content = yield* deserializeStorageContent(this.serializerRegistry, {
+        key,
+        extension,
+        raw: row.content ?? '',
+      });
       return {
         type: 'object',
         key: stripSlashes(key),
@@ -388,16 +360,18 @@ export class GelStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* attempt(
-          () => this.serialize(extension, create.content),
-          `Could not serialize Gel object ${create.key}`,
-        );
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const fullPath = this.filePath(create.key, extension);
         const now = new Date().toISOString();
         yield* this.ensureFolders(parent);
         // `:=` is the EdgeQL assignment operator (not `=`, which is comparison).
-        // A concurrent create of the same path loses on `constraint exclusive` → EntryAlreadyExistsError.
+        // A concurrent create of the same key loses on the `(.parent, .name)` exclusive constraint,
+        // whatever its extension, and fails with EntryAlreadyExistsError.
         yield* liftResult(this.dataSource.query(
           `INSERT ${this.qualifyType(this.fileType)} {
              path := <str>$path,
@@ -433,14 +407,15 @@ export class GelStorageRepository extends StorageRepository {
         if (update.content) {
           const content = update.content;
           const extension = existing.extension ?? this.defaultFileExtension;
-          const serialized = yield* attempt(
-            () => this.serialize(extension, content),
-            `Could not serialize Gel object ${update.key}`,
-          );
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension,
+            content,
+          });
           const variables = { path: existing.path, content: serialized, now: new Date().toISOString() };
           // With a revision, the filter itself carries it, so a write that lands
           // between the read above and this statement matches no row.
-          const updated = yield* liftResult(
+          const attempted = yield* Effect.result(liftResult(
             expected === undefined
               ? this.dataSource.query<{ id: string }>(
                 `UPDATE ${this.qualifyType(this.fileType)}
@@ -454,8 +429,21 @@ export class GelStorageRepository extends StorageRepository {
                  SET { content := <str>$content, updatedAt := <str>$now, revision := .revision + 1 }`,
                 { ...variables, revision: Number(expected) },
               ),
-          );
-          if (updated.length === 0) {
+          ));
+          if (Result.isFailure(attempted)) {
+            // Gel runs each statement serializably, so of two concurrent updates of one object the
+            // loser can fail with a transaction conflict instead of matching no row.
+            if (expected !== undefined && attempted.failure.code === ConflictError.CODE) {
+              const now = yield* this.findFileRow(update.key);
+              if (now && String(now.revision) !== expected) {
+                return yield* Effect.fail(
+                  new VersionMismatchError(`Gel object ${update.key} changed since revision ${expected}`),
+                );
+              }
+            }
+            return yield* Effect.fail(attempted.failure);
+          }
+          if (attempted.success.length === 0) {
             const stillThere = yield* this.findFileRow(update.key);
             return yield* Effect.fail(
               stillThere && expected !== undefined
@@ -476,7 +464,7 @@ export class GelStorageRepository extends StorageRepository {
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const content = create.content;
         const serialized = content
-          ? yield* attempt(() => this.serialize(extension, content), `Could not serialize Gel object ${create.key}`)
+          ? yield* serializeStorageContent(this.serializerRegistry, { key: create.key, extension, content })
           : '';
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const fullPath = this.filePath(create.key, extension);
@@ -519,8 +507,9 @@ export class GelStorageRepository extends StorageRepository {
    * fails the whole call. The objects are then deleted by one
    * `FOR … UNION ( DELETE … )` statement. A key that is not an object is
    * treated as a folder: one with something in it is skipped with a
-   * recoverable `ForbiddenError`, an empty `ContentiaFolder` is deleted, and
-   * anything else is skipped with a recoverable `NotFoundError`.
+   * recoverable `ForbiddenError`, an empty `ContentiaFolder` is deleted by a
+   * `DELETE` whose filter requires it to still be empty, and anything else is
+   * skipped with a recoverable `NotFoundError`.
    */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
@@ -573,15 +562,21 @@ export class GelStorageRepository extends StorageRepository {
           }
         }
 
-        // ── Empty folder rows, one statement each.
+        // ── Empty folder rows, one statement each. The emptiness check is part of the DELETE, so
+        // something written into the folder after the lookup above keeps it.
         for (const ef of emptyFolders) {
           const deleted = yield* liftResult(this.dataSource.query<{ id: string }>(
-            `DELETE ${this.qualifyType(this.folderType)} FILTER .path = <str>$path`,
+            `DELETE ${this.qualifyType(this.folderType)}
+             FILTER .path = <str>$path
+               AND NOT EXISTS (SELECT ${this.qualifyType(this.fileType)} FILTER .parent = <str>$path)
+               AND NOT EXISTS (SELECT DETACHED ${this.qualifyType(this.folderType)} FILTER .parent = <str>$path)`,
             { path: ef.path },
           ));
           if (deleted.length > 0) {
             removed += 1;
             yield* emit.data(ef.key);
+          } else if (yield* this.hasChildren(ef.key)) {
+            nonEmptyFolders.push(ef.key);
           } else {
             missing.push(ef.key);
           }
@@ -689,6 +684,14 @@ export class GelStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Gel runs each EdgeQL statement as one serializable transaction. createObject relies on the '
+          + 'exclusive constraints on `path` and `(.parent, .name)`, updateObject filters on `.revision`, and an empty '
+          + 'folder is deleted by a DELETE whose filter requires it to have no children.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

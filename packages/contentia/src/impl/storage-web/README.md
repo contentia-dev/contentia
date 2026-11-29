@@ -111,6 +111,12 @@ in this repository.
   every other `StorageRepository` implementation.
 - **Pagination.** Cursor pagination is not supported — offset and page styles are emulated in memory
   over a natural-order sort of the full listing.
+- **Revisions.** `metadata.revisionId` is a hash of the stored entry, which changes on every write.
+  Pass it back to `updateObject` to make the update fail with `VersionMismatchError` when the object
+  changed since that read.
+- **Deletes.** `removeAtoms` removes objects and folders that hold nothing but their `.keep` marker.
+  A folder with anything else in it is refused with a recoverable `ForbiddenError` and counts as
+  skipped.
 
 ## What this does not do
 
@@ -118,3 +124,18 @@ in this repository.
   origin's Web Storage.
 - No large-object support — Web Storage is typically capped at ~5–10MB per origin across browsers.
 - No streaming reads/writes — content is read and written as whole strings.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value         | Why                                                                                                                                                                        |
+| ------------ | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `best-effort` | `createObject` checks every registered extension and writes in one synchronous step, so creates on the same page cannot interleave. Other tabs and windows can, see below. |
+| `ifVersion`  | `best-effort` | `updateObject` compares `revisionId` with the stored entry's hash and writes in one synchronous step. Other tabs and windows can write in between.                         |
+| `ifEmpty`    | `best-effort` | `removeAtoms` checks that only the `.keep` marker is left and removes it in one synchronous step. Other tabs and windows can add a child in between.                       |
+
+Web Storage has no conditional write. Every tab and window of an origin shares the same
+`localStorage`, and the HTML Standard tells authors to assume there is no locking between them, so
+none of the three can be enforced. `sessionStorage` is per tab, but the repository cannot tell which
+`Storage` it was given.

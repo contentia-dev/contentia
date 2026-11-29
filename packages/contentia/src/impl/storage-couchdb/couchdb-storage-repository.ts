@@ -2,7 +2,6 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -11,6 +10,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -21,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +31,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -95,7 +96,9 @@ const folderChain = (folder: string): string[] => {
  *    pass the current `_rev`; CouchDB returns **409 Conflict** when stale.
  *    The repository surfaces 409 as `EntryAlreadyExistsError` on create, as
  *    `VersionMismatchError` on update, and as a recoverable
- *    `VersionMismatchError` in `removeAtoms`.
+ *    `VersionMismatchError` in `removeAtoms`. CouchDB only guarantees the
+ *    409 on a single node: across shard copies or replicas, two racing
+ *    writes can both be accepted, and the loser stays as a conflict revision.
  *
  *  - **Folder documents for every ancestor.** Creating an object or folder
  *    writes the missing folder documents above it in one `_bulk_docs`; a
@@ -155,30 +158,6 @@ export class CouchDbStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   /**
    * Find the live file doc for an extension-free key. Single Mango query —
    * CouchDB returns the full doc (with `_rev` and `content`) inline, so a
@@ -236,7 +215,11 @@ export class CouchDbStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`CouchDB document not found: ${key}`));
         }
         const extension = doc.extension ?? this.defaultFileExtension;
-        const content = yield* Effect.promise(() => this.deserialize(extension, doc.content ?? ''));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension,
+          raw: doc.content ?? '',
+        });
         const callerKey = doc.parent === '' ? doc.name : `${doc.parent}/${doc.name}`;
         const now = new Date().toISOString();
         return {
@@ -293,7 +276,11 @@ export class CouchDbStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const id = parent === '' ? `${name}.${extension}` : `${parent}/${name}.${extension}`;
         yield* this.ensureFolders(folderChain(parent));
@@ -318,17 +305,21 @@ export class CouchDbStorageRepository extends StorageRepository {
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`CouchDB document not found: ${update.key}`));
         }
-        if (update.content) {
-          const serialized = yield* Effect.promise(() =>
-            this.serialize(existing.extension ?? this.defaultFileExtension, update.content!)
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && expected !== existing._rev) {
+          return yield* Effect.fail(
+            new VersionMismatchError(`CouchDB document ${update.key} is at revision ${existing._rev}, not ${expected}`),
           );
-          // The caller's revision when it passed one, else the one just read:
+        }
+        if (update.content) {
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension ?? this.defaultFileExtension,
+            content: update.content,
+          });
+          // The revision just read, which is the caller's when it passed one:
           // CouchDB answers 409 (VersionMismatchError) if the doc moved on.
-          yield* liftResult(this.dataSource.put({
-            ...existing,
-            _rev: update.metadata?.revisionId ?? existing._rev,
-            content: serialized,
-          }));
+          yield* liftResult(this.dataSource.put({ ...existing, content: serialized }));
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -384,6 +375,7 @@ export class CouchDbStorageRepository extends StorageRepository {
         }
 
         // ── Round-trips 1b: for keys not found as files, probe as folder docs ──
+        // The delete is a later request, so a child added in between goes unnoticed.
         const missingFromFile = k.filter(key => !fileDocsByKey.has(stripSlashes(this.stripExtension(key))));
         const folderDocsByKey = new Map<string, StorageDoc>();
         const hasChildrenSet = new Set<string>();
@@ -535,6 +527,17 @@ export class CouchDbStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'CouchDB answers 409 to a PUT with a stale `_rev`, or without one for an `_id` that exists, but '
+          + 'only on a single node: across shard copies (Cloudant, or a cluster with n > 1) or replicas, two racing '
+          + 'writes can both be accepted, and the loser is kept as a conflict revision. The `_id` also carries the '
+          + 'extension, so a create of the key in another extension is caught only by the lookup before the PUT. '
+          + 'removeAtoms checks a folder for children and deletes it in separate requests; CouchDB has no '
+          + 'multi-document transactions.',
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

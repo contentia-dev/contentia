@@ -60,6 +60,7 @@ const seed = (parentKey: string, name: string, fields: Partial<D1FakeRow> = {}) 
   fake.rows.set(d1RowKey(parentKey, name), {
     parent_key: parentKey,
     name,
+    stem: isFile ? name.slice(0, name.lastIndexOf('.')) : null,
     type: 'file',
     extension: isFile ? name.slice(name.lastIndexOf('.') + 1) : null,
     content: isFile ? 'seeded' : null,
@@ -72,6 +73,28 @@ const seed = (parentKey: string, name: string, fields: Partial<D1FakeRow> = {}) 
 
 const create = (key: string, body = key) =>
   ContentiaTask.runPromise(repo.createObject({ type: 'object', key, content: { body } }));
+
+type Query = { sql: string, params: unknown[] };
+
+/**
+ * Another writer commits `write` once, just before the first request that
+ * carries a matching statement runs: after the repository's lookup, before
+ * its write. D1 runs one write at a time, so a concurrent write lands before
+ * or after the repository's request, never inside it.
+ */
+const raceBefore = (match: string | ((query: Query) => boolean), write: () => void): void => {
+  const matches = typeof match === 'string' ? (query: Query) => query.sql.startsWith(match) : match;
+  let done = false;
+  fake.respond = query => {
+    if (!done && matches(query)) {
+      done = true;
+      write();
+    }
+    return undefined;
+  };
+};
+
+const isObjectInsert = (query: Query): boolean => query.sql.startsWith('INSERT') && query.sql.includes('stem');
 
 /** The fatal error a task fails with (a defect rejects instead, failing the test). */
 const failureOf = async <A>(task: ContentiaTask.ContentiaTask<A>) => {
@@ -139,6 +162,14 @@ describe('D1StorageRepository CRUD', () => {
     expect((await ContentiaTask.runPromise(repo.getObject('hello'))).content).toEqual({ body: 'found' });
   });
 
+  it('createObject writes the folder rows and the object in one batch request', async () => {
+    await create('a/b/c', 'deep');
+    const writes = fake.requests.filter(r => r.statements.some(q => q.sql.startsWith('INSERT')));
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.batch).toBe(true);
+    expect(writes[0]!.statements).toHaveLength(2);
+  });
+
   it('auto-creates ancestor folder rows for deep keys, keeping existing ones', async () => {
     seed('', 'a', { type: 'folder', created_at: '2020-01-01T00:00:00.000Z' });
     await create('a/b/c', 'deep');
@@ -160,14 +191,11 @@ describe('D1StorageRepository CRUD', () => {
       .toBeInstanceOf(EntryAlreadyExistsError);
   });
 
-  it('a create that loses a race fails with EntryAlreadyExistsError and keeps the other write', async () => {
-    fake.respond = query => {
-      if (query.sql.startsWith('INSERT') && query.params[1] === 'race.md') seed('', 'race.md', { content: 'theirs' });
-      return undefined;
-    };
-    expect(await failureOf(repo.createObject({ type: 'object', key: 'race', content: { body: 'mine' } })))
+  it('rejects a createObject when the key exists with another extension', async () => {
+    seed('', 'hello.json', { content: '{}' });
+    expect(await failureOf(repo.createObject({ type: 'object', key: 'hello', content: { body: 'two' } })))
       .toBeInstanceOf(EntryAlreadyExistsError);
-    expect(row('', 'race.md')?.content).toBe('theirs');
+    expect(row('', 'hello.md')).toBeUndefined();
   });
 });
 
@@ -195,24 +223,6 @@ describe('D1StorageRepository revisions', () => {
     expect(updated.content).toEqual({ body: 'b' });
   });
 
-  it('the UPDATE is conditional on the etag, so a write between read and update is caught', async () => {
-    const created = await create('notes/x', 'a');
-    fake.respond = query => {
-      if (query.sql.startsWith('UPDATE')) {
-        fake.rows.set(d1RowKey('notes', 'x.md'), { ...row('notes', 'x.md')!, etag: 'other' });
-      }
-      return undefined;
-    };
-    expect(
-      await failureOf(repo.updateObject({
-        key: 'notes/x',
-        content: { body: 'mine' },
-        metadata: { revisionId: created.metadata!.revisionId! },
-      })),
-    ).toBeInstanceOf(VersionMismatchError);
-    expect(row('notes', 'x.md')?.content).toBe('a');
-  });
-
   it('a blind update that races another write is applied on top of it', async () => {
     await create('notes/x', 'a');
     let raced = false;
@@ -226,6 +236,52 @@ describe('D1StorageRepository revisions', () => {
     const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'mine' } }));
     expect(updated.content).toEqual({ body: 'mine' });
     expect(updated.metadata?.revisionId).not.toBe('other');
+  });
+});
+
+describe('D1StorageRepository concurrent writers', () => {
+  it('ifAbsent: a create of the key with another extension, between lookup and insert, wins', async () => {
+    raceBefore(isObjectInsert, () => seed('notes', 'race.json', { content: 'theirs' }));
+    expect(await failureOf(repo.createObject({ type: 'object', key: 'notes/race', content: { body: 'mine' } })))
+      .toBeInstanceOf(EntryAlreadyExistsError);
+    expect(row('notes', 'race.json')?.content).toBe('theirs');
+    expect(row('notes', 'race.md')).toBeUndefined();
+    // The folder row was in the same batch, so it was rolled back with the object.
+    expect(row('', 'notes')).toBeUndefined();
+  });
+
+  it('ifVersion: an update between the read and the UPDATE makes the stale update fail', async () => {
+    const created = await create('notes/x', 'a');
+    raceBefore('UPDATE', () => {
+      fake.rows.set(d1RowKey('notes', 'x.md'), { ...row('notes', 'x.md')!, content: 'theirs', etag: 'other' });
+    });
+    expect(
+      await failureOf(repo.updateObject({
+        key: 'notes/x',
+        content: { body: 'mine' },
+        metadata: { revisionId: created.metadata!.revisionId! },
+      })),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(row('notes', 'x.md')?.content).toBe('theirs');
+  });
+
+  it('ifEmpty: an object created in a folder between the lookup and the DELETE keeps the folder', async () => {
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'box' }));
+    raceBefore('DELETE', () => seed('box', 'late.md'));
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['box']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(row('', 'box')?.type).toBe('folder');
+    expect(row('box', 'late.md')).toBeDefined();
+  });
+
+  it("ifEmpty: a folder removed between createObject's lookup and its write is created again", async () => {
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'box' }));
+    // Lands right before the object INSERT, after the folder rows were written.
+    raceBefore(isObjectInsert, () => fake.rows.delete(d1RowKey('', 'box')));
+    await create('box/a', 'x');
+    expect(row('', 'box')?.type).toBe('folder');
+    expect(row('box', 'a.md')?.content).toBe('x');
   });
 });
 

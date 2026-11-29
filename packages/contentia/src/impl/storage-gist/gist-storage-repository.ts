@@ -25,7 +25,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -36,9 +35,11 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
   pathCombine,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -95,9 +96,10 @@ const KEEP_FILE_CONTENT = 'Contentia folder placeholder\n';
  *   per gist, so this is the right unit of separation.
  * - **No real folders.** Folders are simulated via `.keep` placeholders
  *   under encoded prefixes, matching the storage-s3 / storage-r2 pattern.
- * - **Revision check before write.** Gist's PATCH endpoint accepts no
- *   `If-Match` or version parameter, so `updateObject` compares the caller's
- *   `revisionId` with the gist's latest revision just before the PATCH.
+ * - **Checks before writes.** GitHub supports conditional requests only on
+ *   reads, and the PATCH endpoint takes no version, so every precondition
+ *   (key free, revision current, folder empty) is checked on the `GET` just
+ *   before the PATCH.
  *
  * Runtime-agnostic — only depends on `fetch`.
  */
@@ -145,30 +147,6 @@ export class GistStorageRepository extends StorageRepository {
     });
     if (requested && this.serializerRegistry[requested]) return requested;
     return this.defaultFileExtension;
-  }
-
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
   }
 
   private stripExtension(name: string): string {
@@ -250,7 +228,11 @@ export class GistStorageRepository extends StorageRepository {
         const hit = this.findFileFor(validated, gist.files);
         if (!hit) return yield* Effect.fail(this.missFor(gist, key, `No object found at key "${key}"`));
         const raw = yield* liftResult(this.resolveContent(hit.file));
-        const content = yield* Effect.promise(() => this.deserialize(hit.extension, raw));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key: validated,
+          extension: hit.extension,
+          raw,
+        });
         return {
           type: 'object',
           key: validated,
@@ -333,7 +315,14 @@ export class GistStorageRepository extends StorageRepository {
         if (gist.truncated) return yield* Effect.fail(this.incompleteFileList(create.key));
         const extension = this.resolveExtension(create.key, create.metadata);
         const serialized = yield* Effect.fromResult(
-          this.rejectBlank(create.key, yield* Effect.promise(() => this.serialize(extension, create.content))),
+          this.rejectBlank(
+            create.key,
+            yield* serializeStorageContent(this.serializerRegistry, {
+              key: create.key,
+              extension,
+              content: create.content,
+            }),
+          ),
         );
         const filename = `${encodeGistFilename(validated)}.${extension}`;
         yield* liftResult(this.dataSource.commit({ [filename]: { content: serialized } }));
@@ -369,7 +358,11 @@ export class GistStorageRepository extends StorageRepository {
           const serialized = yield* Effect.fromResult(
             this.rejectBlank(
               update.key,
-              yield* Effect.promise(() => this.serialize(existing.extension, update.content!)),
+              yield* serializeStorageContent(this.serializerRegistry, {
+                key: update.key,
+                extension: existing.extension,
+                content: update.content,
+              }),
             ),
           );
           const filename = `${encodeGistFilename(validated)}.${existing.extension}`;
@@ -616,6 +609,16 @@ export class GistStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'GitHub supports conditional requests only on reads, and PATCH /gists/{id} takes no version, '
+          + 'so every precondition is checked on a GET just before the PATCH. A PATCH creates or overwrites a '
+          + 'file whether or not it exists. revisionId is the gist-wide revision, so a change to any file '
+          + 'makes it stale. Removing an empty folder deletes only its .keep, so a file added to it in the '
+          + 'meantime is kept.',
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

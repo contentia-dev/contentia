@@ -12,8 +12,14 @@ import { GelStorageRepository } from '../gel-storage-repository.js';
 //     INSERT without every required property is MissingRequiredError, and a
 //     `<str>` / `<int64>` parameter of the wrong type is InvalidValueError.
 //   - Every `$name` in the query must be in `variables`, and nothing else.
-//   - `path` is `constraint exclusive`: a duplicate is ConstraintViolationError
-//     with Gel's message `path violates exclusivity constraint`.
+//   - The README's exclusive constraints hold: `path` on both types, and
+//     `(.parent, .name)` on ContentiaFile. A violation is ConstraintViolationError
+//     with Gel's message, `path violates exclusivity constraint` or
+//     `ContentiaFile violates exclusivity constraint`. `UNLESS CONFLICT ON .path`
+//     only covers a conflict on `path`.
+//   - Each request runs to completion before the next starts, as one
+//     serializable statement does. An intercept hook that changes `objects`
+//     plays a writer that committed just before the statement.
 //   - Like Gel, EdgeQL errors come back as HTTP 200 with `{ error }`; bad
 //     credentials are HTTP 401 and unknown paths HTTP 404, both as plain text.
 // ---------------------------------------------------------------------------
@@ -67,6 +73,11 @@ const SCHEMA: Record<FakeGelType, { required: readonly string[], optional: reado
   },
 };
 const INT64_PROPERTIES = new Set(['revision']);
+/** Exclusive constraints per type: a property, or a tuple of properties on the object type. */
+const EXCLUSIVE: Record<FakeGelType, ReadonlyArray<readonly string[]>> = {
+  ContentiaFile: [['path'], ['parent', 'name']],
+  ContentiaFolder: [['path']],
+};
 
 class EdgeqlFailure extends Error {
   constructor(readonly type: string, readonly code: number, message: string) {
@@ -150,8 +161,24 @@ export const createFakeGel = (options: FakeGelOptions = {}): FakeGel => {
     return out;
   };
 
+  /** Throw ConstraintViolationError when `values` collides with a stored object on an exclusive constraint. */
+  const checkExclusive = (type: FakeGelType, values: Record<string, unknown>): void => {
+    for (const properties of EXCLUSIVE[type]) {
+      const taken = [...objects[type].values()].some(o => properties.every(p => o[p] === values[p]));
+      if (taken) {
+        const subject = properties.length === 1 ? properties[0]! : type;
+        throw new EdgeqlFailure(
+          'ConstraintViolationError',
+          0x05_02_00_01,
+          `${subject} violates exclusivity constraint`,
+        );
+      }
+    }
+  };
+
   const insert = (type: FakeGelType, shape: string, variables: Record<string, unknown>): FakeGelObject => {
     const values = assignments(type, shape, variables);
+    checkExclusive(type, values);
     for (const property of SCHEMA[type].required) {
       if (values[property] === undefined) {
         throw new EdgeqlFailure(
@@ -209,10 +236,8 @@ export const createFakeGel = (options: FakeGelOptions = {}): FakeGel => {
       const type = m[1] as FakeGelType;
       const path = assignments(type, m[2]!, vars)['path'] as string;
       const existing = objects[type].get(path);
-      if (!existing) return [{ id: insert(type, m[2]!, vars).id }];
-      if (m[3] === undefined) {
-        throw new EdgeqlFailure('ConstraintViolationError', 0x05_02_00_01, 'path violates exclusivity constraint');
-      }
+      // Without `UNLESS CONFLICT`, or with no conflict on `path`, every constraint is checked.
+      if (!existing || m[3] === undefined) return [{ id: insert(type, m[2]!, vars).id }];
       if (m[4] === undefined) return [];
       return [{ id: update(m[5] as FakeGelType, existing, m[6]!, vars).id }];
     }
@@ -248,12 +273,18 @@ export const createFakeGel = (options: FakeGelOptions = {}): FakeGel => {
       return deleted;
     }
 
-    m = q.match(new RegExp(`^DELETE ${T} FILTER \\.path = <str>\\$path$`));
+    m = q.match(
+      new RegExp(
+        `^DELETE ContentiaFolder FILTER \\.path = <str>\\$path AND NOT EXISTS \\(SELECT ContentiaFile FILTER \\.parent = <str>\\$path\\) AND NOT EXISTS \\(SELECT DETACHED ContentiaFolder FILTER \\.parent = <str>\\$path\\)$`,
+      ),
+    );
     if (m) {
-      const type = m[1] as FakeGelType;
-      const existing = objects[type].get(vars['path'] as string);
-      if (!existing) return [];
-      objects[type].delete(vars['path'] as string);
+      const path = vars['path'] as string;
+      const existing = objects.ContentiaFolder.get(path);
+      const hasChild = [...objects.ContentiaFile.values(), ...objects.ContentiaFolder.values()]
+        .some(o => o['parent'] === path);
+      if (!existing || hasChild) return [];
+      objects.ContentiaFolder.delete(path);
       return [{ id: existing.id }];
     }
 

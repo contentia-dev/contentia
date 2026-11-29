@@ -53,27 +53,25 @@ fields.
 Cypher can't take labels or relationship types as parameters, so they are interpolated into the
 query text. The constructor throws `BadRequestError` for any value outside the patterns above.
 
-### Indexes and constraints
+### Constraints
 
-The repository expects these but does not create them:
+The repository needs these and does not create them:
 
 ```cypher
-CREATE INDEX contentia_file_lookup IF NOT EXISTS
-  FOR (f:ContentiaFile) ON (f.parent, f.name);
-CREATE INDEX contentia_file_path IF NOT EXISTS
-  FOR (f:ContentiaFile) ON (f.path);
-CREATE INDEX contentia_folder_path IF NOT EXISTS
-  FOR (f:ContentiaFolder) ON (f.path);
-
-// Optional: enforce path uniqueness.
-CREATE CONSTRAINT contentia_file_path_unique IF NOT EXISTS
+CREATE CONSTRAINT contentia_file_key IF NOT EXISTS
+  FOR (f:ContentiaFile) REQUIRE (f.parent, f.name) IS UNIQUE;
+CREATE CONSTRAINT contentia_file_path IF NOT EXISTS
   FOR (f:ContentiaFile) REQUIRE f.path IS UNIQUE;
-CREATE CONSTRAINT contentia_folder_path_unique IF NOT EXISTS
+CREATE CONSTRAINT contentia_folder_path IF NOT EXISTS
   FOR (f:ContentiaFolder) REQUIRE f.path IS UNIQUE;
 ```
 
-With the uniqueness constraints, a duplicate create fails with Neo4j's `ConstraintValidationFailed`,
-which surfaces as `EntryAlreadyExistsError`.
+Each uniqueness constraint comes with an index, which serves the `(parent, name)` and `path`
+lookups. The `(parent, name)` constraint makes the extension-free key unique: a create of a key that
+is taken, under any extension, fails with Neo4j's `ConstraintValidationFailed`, which surfaces as
+`EntryAlreadyExistsError`. The folder constraint keeps `MERGE` from creating a folder twice when two
+writers race. Without these constraints, `ifAbsent` in [Concurrent writes](#concurrent-writes) does
+not hold.
 
 ## Graph model
 
@@ -87,17 +85,33 @@ which surfaces as `EntryAlreadyExistsError`.
 Root-level nodes have no outgoing `[:CHILD_OF]` relationship. Every other node is linked to its
 parent folder, and every folder above it exists and is linked the same way.
 
+## Concurrent writes
+
+Every `tx/commit` body is one transaction at read committed: a read takes no lock, so a check in a
+`WHERE` can be stale by the time the same statement writes. Writing a property takes the node's
+write lock until the transaction ends, and reads after it see what other transactions committed.
+Where a check guards a write, the statement first writes a dummy property
+(`SET f._contentiaLock = true REMOVE f._contentiaLock`) to take that lock, as Neo4j's
+[concurrent data access](https://neo4j.com/docs/operations-manual/current/database-internals/concurrent-data-access/)
+docs describe.
+
+| Precondition | Value      | How                                                                                                                                                                                                                                                                                     |
+| ------------ | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` | The `CREATE` of the file node fails on the `(parent, name)` uniqueness constraint when the key is taken: `EntryAlreadyExistsError`.                                                                                                                                                     |
+| `ifVersion`  | `enforced` | `updateObject` locks the node, then checks `f.revision = $expected`, then sets the content and the new revision, in one statement. An update that landed since the read matches nothing: `VersionMismatchError`.                                                                        |
+| `ifEmpty`    | `enforced` | The delete of an empty folder locks the folder node, then checks for children, then `DETACH DELETE`s it, in one statement. Every write that links a child to a folder locks that folder too, so the two run one after the other. A non-empty folder is skipped with a `ForbiddenError`. |
+
 ## Operation mapping
 
-| Contentia operation               | Cypher                                                                                                    |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `getObject(key)`                  | `MATCH (f:ContentiaFile {parent, name}) RETURN f LIMIT 1`                                                 |
-| `createObject`                    | probe, then one `tx/commit`: `CREATE` the file, `MERGE` each folder above it with its edge, link the file |
-| `updateObject`                    | probe, then `MATCH (f) WHERE f.revision = $expected SET f.content = …, f.revision = f.revision + 1`       |
-| `createOrUpdateObject`            | probe, then `updateObject` or `createObject`                                                              |
-| `createFolder(key)`               | one `tx/commit`: `MERGE` the folder and each folder above it, each with its edge                          |
-| `listAtoms` / `listAtomSummaries` | `MATCH (p:ContentiaFolder {path: $parent})<-[:CHILD_OF]-(c) RETURN c`                                     |
-| `removeAtoms(keys)`               | one probe per key, then one `tx/commit` with a `DETACH DELETE` per file                                   |
+| Contentia operation               | Cypher                                                                                                                                                        |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getObject(key)`                  | `MATCH (f:ContentiaFile {parent, name}) RETURN f LIMIT 1`                                                                                                     |
+| `createObject`                    | probe, then one `tx/commit`: `CREATE` the file, `MERGE` each folder above it with its edge, link the file                                                     |
+| `updateObject`                    | probe, then `MATCH (f)`, lock, `WHERE f.revision = $expected SET f.content = …, f.revision = f.revision + 1`                                                  |
+| `createOrUpdateObject`            | probe, then `updateObject` or `createObject`                                                                                                                  |
+| `createFolder(key)`               | one `tx/commit`: `MERGE` the folder and each folder above it, each with its edge                                                                              |
+| `listAtoms` / `listAtomSummaries` | `MATCH (p:ContentiaFolder {path: $parent})<-[:CHILD_OF]-(c) RETURN c`                                                                                         |
+| `removeAtoms(keys)`               | one probe per key, one `tx/commit` with a `DETACH DELETE` per file, then per empty folder a statement that locks it, checks it has no children and deletes it |
 
 ## Behaviour notes
 
@@ -111,9 +125,8 @@ parent folder, and every folder above it exists and is linked the same way.
   repository's labels count as children.
 - **`revisionId`** is the file node's `revision` counter: 1 on create, raised by one on every
   update. `updateObject` fails with `VersionMismatchError` when a `metadata.revisionId` you pass is
-  not the current revision. The check is a `WHERE` on the revision in the same statement as the
-  write, so an update that lands between the repository's read and its write is caught too. A node
-  written by something else, without `revision`, has no `revisionId` until its first update.
+  not the current revision, and when the node changed between the repository's read and its write. A
+  node written by something else, without `revision`, has no `revisionId` until its first update.
 - **Lookups.** A failed request is never read as "not found": `getObject`, `createObject`,
   `removeAtoms` and the rest fail with its error.
 - **HTTP only.** Bolt, Neo4j's binary protocol, is not supported; it needs the official

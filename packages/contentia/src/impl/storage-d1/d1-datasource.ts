@@ -97,6 +97,8 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
  * - `query(sql, params)` — returns the rows.
  * - `execute(sql, params)` — returns `{rowsAffected}`. Use for `INSERT` /
  *   `UPDATE` / `DELETE` / `CREATE TABLE`.
+ * - `batch(statements)` — runs statements as one transaction, sent as the
+ *   `{ batch: [{ sql, params }] }` body.
  *
  * Errors are mapped onto the Contentia error hierarchy. Cloudflare reports
  * SQL-level problems in `errors[]` (with `success: false`): a unique
@@ -135,11 +137,14 @@ export class D1DataSource {
     }/query`;
   }
 
-  private async request(sql: string, params: ReadonlyArray<unknown>): Promise<
-    ContentiaResult<{
-      results: D1Row[],
-      rowsAffected: number,
-    }>
+  /** POST one `/query` body; returns one entry per statement. */
+  private async post(body: unknown, context: string): Promise<
+    ContentiaResult<
+      Array<{
+        results: D1Row[],
+        rowsAffected: number,
+      }>
+    >
   > {
     const token = await this.accessToken();
     let response: Response;
@@ -151,12 +156,12 @@ export class D1DataSource {
           'Content-Type': 'application/json',
           ...(this.auth.headers ?? {}),
         },
-        body: JSON.stringify({ sql, params }),
+        body: JSON.stringify(body),
       });
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Cloudflare D1 unreachable', { cause }));
     }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), sql.slice(0, 80));
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
 
     let data: {
       success: boolean,
@@ -179,11 +184,45 @@ export class D1DataSource {
       }
       return Result.fail(new InternalError(`Cloudflare D1 query failed: ${message}`));
     }
-    const first = data.result?.[0];
-    return Result.succeed({
-      results: first?.results ?? [],
-      rowsAffected: first?.meta?.changes ?? first?.meta?.rows_written ?? 0,
-    });
+    return Result.succeed((data.result ?? []).map(entry => ({
+      results: entry.results ?? [],
+      rowsAffected: entry.meta?.changes ?? entry.meta?.rows_written ?? 0,
+    })));
+  }
+
+  private async request(sql: string, params: ReadonlyArray<unknown>): Promise<
+    ContentiaResult<{
+      results: D1Row[],
+      rowsAffected: number,
+    }>
+  > {
+    const out = await this.post({ sql, params }, sql.slice(0, 80));
+    if (Result.isFailure(out)) return Result.fail(out.failure);
+    return Result.succeed(out.success[0] ?? { results: [], rowsAffected: 0 });
+  }
+
+  /**
+   * Run statements as one D1 batch: one request, one SQL transaction. When a
+   * statement fails, D1 rolls back the whole batch and this fails with that
+   * statement's error. Returns each statement's rows, in order.
+   */
+  async batch<T extends D1Row = D1Row>(
+    statements: ReadonlyArray<{ sql: string, params?: ReadonlyArray<unknown> }>,
+  ): Promise<ContentiaResult<T[][]>> {
+    if (statements.length === 0) return Result.succeed([]);
+    const out = await this.post(
+      { batch: statements.map(s => ({ sql: s.sql, params: s.params ?? [] })) },
+      `batch of ${statements.length}: ${statements[0]!.sql.slice(0, 60)}`,
+    );
+    if (Result.isFailure(out)) return Result.fail(out.failure);
+    if (out.success.length !== statements.length) {
+      return Result.fail(
+        new InternalError(
+          `Cloudflare D1 returned ${out.success.length} results for a batch of ${statements.length} statements`,
+        ),
+      );
+    }
+    return Result.succeed(out.success.map(entry => entry.results as T[]));
   }
 
   /** Run a query and return the rows. */

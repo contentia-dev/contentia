@@ -40,6 +40,7 @@ const repo = new CloudinaryAssetsRepository({
 | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | Asset key              | `public_id` (path-like, with real folders)                                                                                                     |
 | Asset content          | binary upload through the Upload API                                                                                                           |
+| `customMetadata`       | [contextual metadata](https://cloudinary.com/documentation/image_upload_api_reference_context.md) (`context.custom`)                           |
 | `getUrls(asset)`       | `<deliveryUrl>/<cloud>/<resourceType>/upload/v<version>/<publicId>.<format>`, built locally                                                    |
 | `getVariations(asset)` | the same URL with a [transformation](https://cloudinary.com/documentation/transformation_reference) (`c_fill,w_400,…`) inserted, built locally |
 | `getMetadata(asset)`   | Admin `GET /resources/<resourceType>/upload/<publicId>` → `image` metadata (or `binary` when there are no dimensions)                          |
@@ -52,9 +53,11 @@ configured in the account, a variation here is any Cloudinary transformation str
 
 ## Auth
 
-- **Upload API**: signed parameters. The repository computes
-  `signature = SHA1(sorted_kv_pairs + api_secret)` with Web Crypto and sends the signature, not the
-  secret. `signParams` is exported so you can verify or recompute signatures.
+- **Upload API**: signed parameters, used for uploads and the `context` method. The repository
+  computes `signature = SHA1(sorted_kv_pairs + api_secret)` with Web Crypto and sends the signature,
+  not the secret. As in the official SDKs' default signature version, an `&` inside a pair is signed
+  as `%26`, and an array is signed under its name without `[]`, its items joined by `,`.
+  `signParams` is exported so you can verify or recompute signatures.
 - **Admin API**: HTTP Basic with `api_key:api_secret`. Used for `getAsset`, `listResources`,
   `getMetadata`, deletes and folder operations.
 
@@ -68,10 +71,20 @@ configured in the account, a variation here is any Cloudinary transformation str
 - **No overwrites.** `createAsset` uploads with `overwrite=false`, so an existing `public_id` fails
   with `EntryAlreadyExistsError`. To replace a binary, delete the asset and create it again, or call
   `CloudinaryDataSource.upload` with `overwrite: true`.
-- **No updates.** `updateAsset` fails with `NotImplementedError` and sends nothing. Cloudinary has
-  no setting for an asset's MIME type or `Cache-Control`, and the Admin API doesn't document whether
-  updating an asset's `context` replaces or merges it, so an update can't be mapped without
-  guessing. Delete the asset and create it again.
+- **Updates replace the contextual metadata.** `updateAsset` sets the asset's contextual metadata to
+  exactly `customMetadata`. Neither the Admin API's update nor the `context` method's `add` command
+  documents whether keys it isn't given are kept, so the update sends `command=remove_all`, then
+  `command=add` (left out for an empty `customMetadata`), and reads the asset back; a read-back that
+  differs fails with `InternalError`. The commands are separate requests: if `add` fails, the asset
+  is left without contextual metadata until the update is run again. Cloudinary keeps no MIME type
+  or `Cache-Control` of an asset, so an update that asks for `mimeType` or `cacheControl` fails with
+  `BadRequestError` and sends nothing; an update without `customMetadata` changes nothing.
+- **Contextual metadata rules.** `createAsset` stores `customMetadata` as contextual metadata too.
+  Values have `=` and `|` escaped with `\`, as the SDKs do. Metadata Cloudinary documents it would
+  refuse fails with `InvalidData` before any request: an empty key or value, a value over 1024
+  characters, a control character other than newline, more than 1000 keys, and a key holding `=` or
+  `|` (escaping is documented for values only). Listings ask for `context=true`, so every asset
+  carries its `customMetadata`.
 - **Direct-children listing.** `listResources` reads the folder's subfolders from
   `GET /folders/{path}`, then lists resources with the prefix `{path}/` and keeps only direct
   children. Cloudinary's prefix is a plain string match, so the trailing `/` keeps `photos-hero` out

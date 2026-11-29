@@ -2,7 +2,6 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -11,6 +10,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -21,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +31,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -118,30 +119,6 @@ export class DropboxStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   private stripExtension(name: string): string {
     for (const ext of this.availableExtensions) {
       if (name.endsWith(`.${ext}`)) return name.slice(0, -(ext.length + 1));
@@ -184,7 +161,11 @@ export class DropboxStorageRepository extends StorageRepository {
         }
         const dropboxPath = `${trimSlashes(key)}.${resolved.extension}`;
         const download = yield* liftResult(this.dataSource.downloadFile(dropboxPath));
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, download.content));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw: download.content,
+        });
         return {
           type: 'object',
           key: trimSlashes(key),
@@ -247,10 +228,15 @@ export class DropboxStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const { parent } = splitKey(create.key);
         if (parent !== '') yield* liftResult(this.dataSource.ensureFolderChain(parent));
         const dropboxPath = `${trimSlashes(create.key)}.${extension}`;
+        // `add` with `strict_conflict`: Dropbox refuses the upload if a file appeared since the probe.
         yield* liftResult(this.dataSource.uploadFile(dropboxPath, serialized, 'add'));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
@@ -264,15 +250,25 @@ export class DropboxStorageRepository extends StorageRepository {
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
-        if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
-          const dropboxPath = `${trimSlashes(update.key)}.${existing.extension}`;
-          // If the caller passed back a `revisionId`, use it for optimistic concurrency.
-          const mode = update.metadata?.revisionId
-            ? ({ update: update.metadata.revisionId } as const)
-            : ('overwrite' as const);
-          yield* liftResult(this.dataSource.uploadFile(dropboxPath, serialized, mode));
+        const revisionId = update.metadata?.revisionId;
+        if (!update.content) {
+          // Nothing to write, so nothing for Dropbox to check: compare the rev here.
+          if (revisionId && revisionId !== existing.entry.rev) {
+            return yield* Effect.fail(
+              new VersionMismatchError(`Dropbox file for "${update.key}" is no longer at rev ${revisionId}`),
+            );
+          }
+          return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
         }
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: update.key,
+          extension: existing.extension,
+          content: update.content,
+        });
+        const dropboxPath = `${trimSlashes(update.key)}.${existing.extension}`;
+        // With a `revisionId`, Dropbox writes only if the file is still at that rev.
+        const mode = revisionId ? ({ update: revisionId } as const) : ('overwrite' as const);
+        yield* liftResult(this.dataSource.uploadFile(dropboxPath, serialized, mode));
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
@@ -281,11 +277,16 @@ export class DropboxStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
+        if (!create.content) {
+          return yield* Effect.fail(new InvalidData('Object content is required for createOrUpdateObject'));
+        }
         const existing = yield* liftResult(this.resolveFile(create.key));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
-        const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
-          : '';
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const { parent } = splitKey(create.key);
         if (parent !== '') yield* liftResult(this.dataSource.ensureFolderChain(parent));
         const dropboxPath = `${trimSlashes(create.key)}.${extension}`;
@@ -318,14 +319,15 @@ export class DropboxStorageRepository extends StorageRepository {
           }
 
           if (meta.success?.['.tag'] === DROPBOX_FOLDER_TAG) {
-            // Refuse non-empty folder deletes, matching the contract of every other StorageRepository.
-            const children = yield* Effect.result(liftResult(this.dataSource.listFolder(key)));
-            if (Result.isFailure(children)) {
-              yield* emit.recoverableError(children.failure);
+            // `delete_v2` deletes a folder with everything in it, so refuse a non-empty one here.
+            // A child written between this check and the delete goes with the folder.
+            const hasChildren = yield* Effect.result(liftResult(this.dataSource.hasChildren(key)));
+            if (Result.isFailure(hasChildren)) {
+              yield* emit.recoverableError(hasChildren.failure);
               skipped += 1;
               continue;
             }
-            if (children.success.length > 0) {
+            if (hasChildren.success) {
               yield* emit.recoverableError(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
               skipped += 1;
               continue;
@@ -468,6 +470,16 @@ export class DropboxStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject uploads with mode `add` and `strict_conflict`, so Dropbox refuses it when the '
+          + 'file exists. With more than one registered extension a racing create can still write the same key '
+          + 'under another extension, a different path. updateObject with a revisionId uploads with mode '
+          + '`update` at that rev and `strict_conflict`. removeAtoms checks a folder for a child, then calls '
+          + '`delete_v2`, which deletes a folder with everything in it.',
+        ifAbsent: this.availableExtensions.length === 1 ? 'enforced' : 'best-effort',
+        ifVersion: 'enforced',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

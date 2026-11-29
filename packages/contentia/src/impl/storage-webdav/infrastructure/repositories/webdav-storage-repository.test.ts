@@ -1,129 +1,28 @@
-import { BadRequestError, ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError } from 'contentia/core';
+import {
+  BadRequestError,
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InvalidData,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
 import * as Effect from 'effect/Effect';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { jsonSerializer } from '../../../../serializers/storage-serializers-json/index.js';
+import { createMockWebDavServer } from '../../testing.js';
 import type { WebDavConfig } from '../datasources/webdav-datasource.js';
 import { WebDavStorageRepository } from './webdav-storage-repository.js';
-
-// ---------------------------------------------------------------------------
-// In-memory WebDAV server, just enough of RFC 4918 to exercise the repository.
-// Keyed by server-absolute pathname; the root collection is created up-front
-// so `MKCOL` always has a parent.
-// ---------------------------------------------------------------------------
-
-interface MockResource {
-  isCollection: boolean;
-  content: string;
-  ctime: Date;
-  mtime: Date;
-}
 
 const ROOT_PATH = '/dav';
 
 const segmentsOf = (path: string): string[] => path.split('/').filter(s => s.length > 0);
 
-const encodeHref = (path: string): string => '/' + segmentsOf(path).map(encodeURIComponent).join('/');
-
-const buildPropfindXml = (resources: Array<{ path: string, resource: MockResource }>): string => {
-  const inner = resources
-    .map(({ path, resource }) => `
-      <d:response>
-        <d:href>${encodeHref(path)}${resource.isCollection ? '/' : ''}</d:href>
-        <d:propstat>
-          <d:prop>
-            <d:resourcetype>${resource.isCollection ? '<d:collection/>' : ''}</d:resourcetype>
-            ${resource.isCollection ? '' : `<d:getcontentlength>${resource.content.length}</d:getcontentlength>`}
-            <d:getlastmodified>${resource.mtime.toUTCString()}</d:getlastmodified>
-            <d:creationdate>${resource.ctime.toISOString()}</d:creationdate>
-          </d:prop>
-          <d:status>HTTP/1.1 200 OK</d:status>
-        </d:propstat>
-      </d:response>`)
-    .join('');
-  return `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">${inner}</d:multistatus>`;
-};
-
-/**
- * Per-path PROPFIND response overrides — maps a decoded server path to the
- * HTTP status code the mock should return instead of the normal 207.
- * Used by tests that exercise non-404 error propagation.
- */
-type PropfindOverrides = Map<string, number>;
-
-const createMockServer = (propfindOverrides: PropfindOverrides = new Map()) => {
-  const store = new Map<string, MockResource>();
-  store.set(ROOT_PATH, { isCollection: true, content: '', ctime: new Date(0), mtime: new Date(0) });
-
-  const directChildrenOf = (path: string): Array<{ path: string, resource: MockResource }> => {
-    const parentSegs = segmentsOf(path);
-    const out: Array<{ path: string, resource: MockResource }> = [];
-    for (const [otherPath, resource] of store) {
-      if (otherPath === path) continue;
-      const segs = segmentsOf(otherPath);
-      if (segs.length !== parentSegs.length + 1) continue;
-      if (parentSegs.every((seg, i) => seg === segs[i])) {
-        out.push({ path: otherPath, resource });
-      }
-    }
-    return out;
-  };
-
-  const fetchImpl: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input.toString());
-    const path = decodeURIComponent(url.pathname);
-    const method = (init?.method ?? 'GET').toUpperCase();
-    const resource = store.get(path);
-
-    if (method === 'PROPFIND' && propfindOverrides.has(path)) {
-      return new Response('', { status: propfindOverrides.get(path)! });
-    }
-
-    if (method === 'PROPFIND') {
-      if (!resource) return new Response('', { status: 404 });
-      const depth = (init?.headers as Record<string, string> | undefined)?.['Depth'] ?? '0';
-      const entries: Array<{ path: string, resource: MockResource }> = [{ path, resource }];
-      if (depth === '1' && resource.isCollection) entries.push(...directChildrenOf(path));
-      return new Response(buildPropfindXml(entries), {
-        status: 207,
-        headers: { 'Content-Type': 'application/xml; charset=utf-8' },
-      });
-    }
-    if (method === 'GET') {
-      if (!resource || resource.isCollection) return new Response('', { status: 404 });
-      return new Response(resource.content, { status: 200 });
-    }
-    if (method === 'PUT') {
-      const parent = '/' + segmentsOf(path).slice(0, -1).join('/');
-      if (!store.has(parent)) return new Response('', { status: 409 });
-      const now = new Date();
-      const body = typeof init?.body === 'string' ? init.body : '';
-      const existing = store.get(path);
-      store.set(path, {
-        isCollection: false,
-        content: body,
-        ctime: existing?.ctime ?? now,
-        mtime: now,
-      });
-      return new Response(null, { status: existing ? 204 : 201 });
-    }
-    if (method === 'DELETE') {
-      if (!resource) return new Response('', { status: 404 });
-      store.delete(path);
-      return new Response(null, { status: 204 });
-    }
-    if (method === 'MKCOL') {
-      if (store.has(path)) return new Response('', { status: 405 });
-      const parent = '/' + segmentsOf(path).slice(0, -1).join('/');
-      if (!store.has(parent)) return new Response('', { status: 409 });
-      const now = new Date();
-      store.set(path, { isCollection: true, content: '', ctime: now, mtime: now });
-      return new Response('', { status: 201 });
-    }
-    return new Response('', { status: 405 });
-  };
-
-  return { store, fetch: fetchImpl };
-};
+/** The shared in-memory WebDAV server; `propfindOverrides` maps a server path to the status `PROPFIND` answers. */
+const createMockServer = (propfindOverrides: ReadonlyMap<string, number> = new Map()) =>
+  createMockWebDavServer({ propfindOverrides });
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -533,5 +432,192 @@ describe('WebDavStorageRepository — basePath round-trip', () => {
 
     expect(collected.data.map(s => s.key)).toEqual(['inside']);
     expect(collected.done).toEqual({ total: 1 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Write preconditions
+// ---------------------------------------------------------------------------
+
+const makeJsonRepo = (
+  srv: ReturnType<typeof createMockWebDavServer>,
+  conditionalRequests: boolean,
+): WebDavStorageRepository =>
+  new WebDavStorageRepository(
+    { baseUrl: `http://dav.test${ROOT_PATH}`, fetch: srv.fetch, conditionalRequests },
+    { json: jsonSerializer },
+    'json',
+  );
+
+/** Runs `inject` once, just before the server handles the first `method` request to `path`. */
+const injectBefore = (
+  srv: ReturnType<typeof createMockWebDavServer>,
+  method: string,
+  path: string,
+  inject: () => void,
+): void => {
+  srv.beforeRequest = request => {
+    if (request.method !== method || request.path !== path) return;
+    srv.beforeRequest = undefined;
+    inject();
+  };
+};
+
+describe('WebDavStorageRepository — writePreconditions declaration', () => {
+  it('claims nothing enforced unless the caller says the server honours conditional requests', async () => {
+    const caps = await ContentiaTask.runPromise(makeJsonRepo(server, false).getCapabilities());
+    expect(caps.writePreconditions).toMatchObject({
+      ifAbsent: 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'best-effort',
+    });
+  });
+
+  it('claims ifAbsent and ifVersion enforced with conditionalRequests and one registered extension', async () => {
+    const caps = await ContentiaTask.runPromise(makeJsonRepo(server, true).getCapabilities());
+    expect(caps.writePreconditions).toMatchObject({
+      ifAbsent: 'enforced',
+      ifVersion: 'enforced',
+      ifEmpty: 'best-effort',
+    });
+  });
+
+  it('keeps ifAbsent best-effort with several extensions: If-None-Match guards one file name', async () => {
+    const repo = new WebDavStorageRepository(
+      { baseUrl: `http://dav.test${ROOT_PATH}`, fetch: server.fetch, conditionalRequests: true },
+      { md: mdSerializer, yaml: yamlSerializer },
+      'md',
+    );
+    const caps = await ContentiaTask.runPromise(repo.getCapabilities());
+    expect(caps.writePreconditions.ifAbsent).toBe('best-effort');
+    expect(caps.writePreconditions.ifVersion).toBe('enforced');
+  });
+});
+
+describe('WebDavStorageRepository — revisionId', () => {
+  it('is the getetag, and createObject, updateObject and getObject agree on it', async () => {
+    const repo = makeJsonRepo(server, true);
+    const created = await ContentiaTask.runPromise(repo.createObject({ key: 'doc', content: { v: 1 } }));
+    expect(created.metadata?.revisionId).toBe(server.store.get(`${ROOT_PATH}/doc.json`)?.etag);
+
+    const updated = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'doc', content: { v: 2 }, metadata: { revisionId: created.metadata?.revisionId } }),
+    );
+    expect(updated.metadata?.revisionId).toBe(server.store.get(`${ROOT_PATH}/doc.json`)?.etag);
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+
+    const read = await ContentiaTask.runPromise(repo.getObject('doc'));
+    expect(read.metadata?.revisionId).toBe(updated.metadata?.revisionId);
+  });
+
+  it('sends If-None-Match: * on create and If-Match on a revision-checked update', async () => {
+    const sent: Array<{ method: string, headers: Record<string, string> }> = [];
+    const spy: typeof fetch = async (input, init) => {
+      sent.push({ method: init?.method ?? 'GET', headers: { ...(init?.headers as Record<string, string>) } });
+      return server.fetch(input, init);
+    };
+    const repo = new WebDavStorageRepository(
+      { baseUrl: `http://dav.test${ROOT_PATH}`, fetch: spy },
+      { json: jsonSerializer },
+      'json',
+    );
+    const created = await ContentiaTask.runPromise(repo.createObject({ key: 'doc', content: { v: 1 } }));
+    await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'doc', content: { v: 2 }, metadata: { revisionId: created.metadata?.revisionId } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'doc', content: { v: 3 } }));
+
+    const puts = sent.filter(r => r.method === 'PUT').map(r => r.headers);
+    expect(puts[0]?.['If-None-Match']).toBe('*');
+    expect(puts[1]?.['If-Match']).toBe(created.metadata?.revisionId);
+    expect(puts[2]?.['If-Match']).toBeUndefined();
+  });
+
+  it('without conditionalRequests, a stale revisionId still fails when nothing races the check', async () => {
+    const ignoring = createMockWebDavServer({ conditionalRequests: false });
+    const repo = makeJsonRepo(ignoring, false);
+    const created = await ContentiaTask.runPromise(repo.createObject({ key: 'doc', content: { v: 1 } }));
+    await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'doc', content: { v: 2 }, metadata: { revisionId: created.metadata?.revisionId } }),
+    );
+
+    await expect(
+      ContentiaTask.runPromise(
+        repo.updateObject({ key: 'doc', content: { v: 3 }, metadata: { revisionId: created.metadata?.revisionId } }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(JSON.parse(ignoring.store.get(`${ROOT_PATH}/doc.json`)!.content)).toEqual({ v: 2 });
+  });
+
+  it('refuses a revision-checked update of a resource the server reports no ETag for', async () => {
+    server.store.set(`${ROOT_PATH}/doc.json`, {
+      isCollection: false,
+      content: '{"v":1}',
+      ctime: new Date(0),
+      mtime: new Date(0),
+    });
+    const repo = makeJsonRepo(server, true);
+    expect((await ContentiaTask.runPromise(repo.getObject('doc'))).metadata?.revisionId).toBeUndefined();
+
+    await expect(
+      ContentiaTask.runPromise(repo.updateObject({ key: 'doc', content: { v: 2 }, metadata: { revisionId: '"1"' } })),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(server.store.get(`${ROOT_PATH}/doc.json`)?.content).toBe('{"v":1}');
+  });
+});
+
+describe('WebDavStorageRepository — concurrent writes', () => {
+  it('ifAbsent: a file written between the existence check and the PUT makes createObject fail', async () => {
+    const repo = makeJsonRepo(server, true);
+    const target = `${ROOT_PATH}/race.json`;
+    injectBefore(server, 'PUT', target, () => {
+      server.store.set(target, {
+        isCollection: false,
+        content: '{"winner":"other"}',
+        ctime: new Date(),
+        mtime: new Date(),
+        etag: server.nextEtag(),
+      });
+    });
+
+    await expect(
+      ContentiaTask.runPromise(repo.createObject({ key: 'race', content: { winner: 'repo' } })),
+    ).rejects.toBeInstanceOf(EntryAlreadyExistsError);
+    expect(server.store.get(target)?.content).toBe('{"winner":"other"}');
+  });
+
+  it('ifVersion: a write between the revision check and the PUT makes updateObject fail', async () => {
+    const repo = makeJsonRepo(server, true);
+    const created = await ContentiaTask.runPromise(repo.createObject({ key: 'race', content: { v: 1 } }));
+    const target = `${ROOT_PATH}/race.json`;
+    injectBefore(server, 'PUT', target, () => {
+      const current = server.store.get(target)!;
+      server.store.set(target, { ...current, content: '{"v":"other"}', etag: server.nextEtag() });
+    });
+
+    await expect(
+      ContentiaTask.runPromise(
+        repo.updateObject({ key: 'race', content: { v: 2 }, metadata: { revisionId: created.metadata?.revisionId } }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(server.store.get(target)?.content).toBe('{"v":"other"}');
+  });
+});
+
+describe('WebDavStorageRepository — stored content that does not parse', () => {
+  it('getObject fails with InvalidData', async () => {
+    server.store.set(`${ROOT_PATH}/broken.json`, {
+      isCollection: false,
+      content: '{ not json',
+      ctime: new Date(0),
+      mtime: new Date(0),
+    });
+    const repo = makeJsonRepo(server, true);
+
+    const error = await ContentiaTask.runPromise(repo.getObject('broken')).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect((error as { code?: unknown }).code).toBe(InvalidData.CODE);
   });
 });

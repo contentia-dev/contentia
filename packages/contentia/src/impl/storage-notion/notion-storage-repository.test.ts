@@ -1,4 +1,11 @@
-import { ContentiaStream, ContentiaTask, InternalError, InvalidData, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  InternalError,
+  InvalidData,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import * as Result from 'effect/Result';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -149,14 +156,35 @@ describe('NotionStorageRepository body limits', () => {
 });
 
 describe('NotionStorageRepository revisions', () => {
-  it('reports no revisionId: Notion pages carry no version, and timestamps are rounded to the minute', async () => {
+  it('reports a revisionId that moves with the body, not with last_edited_time', async () => {
     const repo = makeRepo();
     const created = await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
     );
     const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'two' } }));
-    expect(created.metadata?.revisionId).toBeUndefined();
-    expect(updated.metadata?.revisionId).toBeUndefined();
+    const reverted = await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'one' } }));
+    expect(created.metadata?.revisionId).toMatch(/^[0-9a-f]{32}$/);
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+    expect(reverted.metadata?.revisionId).toBe(created.metadata?.revisionId);
+  });
+
+  it('fails an update from a stale revisionId with VersionMismatchError and archives nothing', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    const base = created.metadata?.revisionId;
+    await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'hello', content: { body: 'two' }, metadata: { revisionId: base } }),
+    );
+
+    const before = mock.requests.length;
+    const result = await ContentiaTask.runPromiseResult(
+      repo.updateObject({ key: 'hello', content: { body: 'three' }, metadata: { revisionId: base } }),
+    );
+    expect(Result.isFailure(result) && result.failure).toBeInstanceOf(VersionMismatchError);
+    expect(mock.requests.slice(before).filter(r => r.method !== 'GET')).toEqual([]);
+    expect((await ContentiaTask.runPromise(repo.getObject('hello'))).content).toEqual({ body: 'two' });
   });
 });
 

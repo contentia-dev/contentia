@@ -11,6 +11,12 @@ import { ContentfulStorageRepository } from '../contentful-storage-repository.js
 // - an entry can only be created under an existing, activated content type;
 // - updating or deleting an entry needs `X-Contentful-Version` to match the
 //   entry's `sys.version`, or it fails with 409; each write bumps the version;
+// - a `PUT` to an existing entry id without `X-Contentful-Version` is an
+//   update without the version, so it fails with 409 too: create-with-id
+//   never overwrites;
+// - there is no way to delete a content type that still has entries
+//   (Contentful refuses to deactivate it); the mock exposes no content-type
+//   delete at all, as the repository never sends one;
 // - collection endpoints page with `skip` / `limit` (at most 1000);
 // - every request needs the bearer token.
 // ---------------------------------------------------------------------------

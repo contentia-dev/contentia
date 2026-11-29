@@ -3,13 +3,12 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  ContentiaError,
+  type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
-  InternalError,
   NotFoundError,
   VersionMismatchError,
 } from 'contentia/core';
@@ -22,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -33,8 +31,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -70,13 +70,6 @@ const TYPE_FOLDER = 'folder';
 
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
-
-/** Run a serializer call. A `ContentiaError` it throws is kept; anything else becomes `InternalError`. */
-const attempt = <A>(thunk: () => Promise<A>, message: string): Effect.Effect<A, ContentiaError> =>
-  Effect.tryPromise({
-    try: thunk,
-    catch: cause => (cause instanceof ContentiaError ? cause : new InternalError(message, { cause })),
-  });
 
 const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
@@ -149,6 +142,8 @@ type FileRecord = StoredRecord & ArangoDocMeta;
  *  - Reads are `FOR doc IN collection FILTER … RETURN doc`.
  *  - Writing an object also writes a folder document for every folder above
  *    it (`INSERT … OPTIONS { overwriteMode: "ignore" }`), so listings show them.
+ *  - An object's `_key` is its key without the extension, so `createObject`'s
+ *    `INSERT` fails on a concurrent create of the key in any extension.
  *  - `updateObject` with a `metadata.revisionId` sends it as `_rev` with
  *    `ignoreRevs: false`, so a stale revision fails with `VersionMismatchError`.
  *  - `removeAtoms` deletes every object in one `FOR … REMOVE … RETURN OLD._key`
@@ -212,33 +207,15 @@ export class ArangoStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   private filePath(key: string, extension: string): string {
     const stripped = stripSlashes(this.stripExtension(key));
     return `${stripped}.${extension}`;
+  }
+
+  /** `_key` of an object: its encoded key without the extension, so a key holds one object whatever its extension. */
+  private fileDocKey(key: string): string {
+    const { parent, name } = splitPath(this.stripExtension(key));
+    return pathToKey(parent === '' ? name : `${parent}/${name}`);
   }
 
   /**
@@ -303,10 +280,11 @@ export class ArangoStorageRepository extends StorageRepository {
   private toObject(key: string, row: FileRecord): Effect.Effect<StorageObject, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const extension = row.extension ?? this.defaultFileExtension;
-      const content = yield* attempt(
-        () => this.deserialize(extension, row.content ?? ''),
-        `Could not deserialize ArangoDB document ${key}`,
-      );
+      const content = yield* deserializeStorageContent(this.serializerRegistry, {
+        key,
+        extension,
+        raw: row.content ?? '',
+      });
       return {
         type: 'object',
         key: stripSlashes(key),
@@ -401,15 +379,16 @@ export class ArangoStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* attempt(
-          () => this.serialize(extension, create.content),
-          `Could not serialize ArangoDB document ${create.key}`,
-        );
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const fullPath = this.filePath(create.key, extension);
         const now = new Date().toISOString();
         const doc: StoredRecord = {
-          _key: pathToKey(fullPath),
+          _key: this.fileDocKey(create.key),
           type: TYPE_FILE,
           path: fullPath,
           parent,
@@ -420,7 +399,8 @@ export class ArangoStorageRepository extends StorageRepository {
           updatedAt: now,
         };
         yield* this.ensureFolders(parent);
-        // A concurrent create of the same key loses here with errorNum 1210 → EntryAlreadyExistsError.
+        // A concurrent create of the same key, in any extension, loses here with
+        // errorNum 1210 → EntryAlreadyExistsError.
         yield* liftResult(this.dataSource.aql(
           `INSERT @doc INTO ${this.fileCollection} RETURN NEW`,
           { doc },
@@ -446,12 +426,11 @@ export class ArangoStorageRepository extends StorageRepository {
           );
         }
         if (update.content) {
-          const content = update.content;
-          const extension = existing.extension ?? this.defaultFileExtension;
-          const serialized = yield* attempt(
-            () => this.serialize(extension, content),
-            `Could not serialize ArangoDB document ${update.key}`,
-          );
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension ?? this.defaultFileExtension,
+            content: update.content,
+          });
           const changes = { content: serialized, updatedAt: new Date().toISOString() };
           // With a revision, ArangoDB compares `_rev` itself, so a write that lands
           // between the read above and this update still fails (errorNum 1200).
@@ -479,18 +458,18 @@ export class ArangoStorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const existing = yield* this.findFileRecord(create.key);
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
-        const content = create.content;
-        const serialized = content
-          ? yield* attempt(
-            () => this.serialize(extension, content),
-            `Could not serialize ArangoDB document ${create.key}`,
-          )
+        const serialized = create.content
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const fullPath = this.filePath(create.key, extension);
         const now = new Date().toISOString();
         const doc: StoredRecord = {
-          _key: pathToKey(fullPath),
+          _key: this.fileDocKey(create.key),
           type: TYPE_FILE,
           path: fullPath,
           parent,
@@ -547,6 +526,7 @@ export class ArangoStorageRepository extends StorageRepository {
         if (cleanKeys.length === 0) return { removed: 0, skipped: skipped0 };
 
         // ── Resolve every key: object, non-empty folder, empty folder document, or nothing.
+        // The deletes are later queries, so a child added in between goes unnoticed.
         const files: Array<{ key: string, record: FileRecord }> = [];
         const emptyFolders: Array<{ key: string, docKey: string }> = [];
         const nonEmptyFolders: string[] = [];
@@ -702,7 +682,8 @@ export class ArangoStorageRepository extends StorageRepository {
       compatibilityDate: CompatibilityDate.make('2026-05-20'),
       fileExtensions: {
         supported: true,
-        description: 'Each object is one ArangoDB document; the extension is stored in the `extension` field.',
+        description: 'Each object is one ArangoDB document with its extension in the `extension` field; its `_key` '
+          + 'is the key without the extension, so a key holds one object.',
         supportedExtensions: this.serializerRegistry,
       },
       pagination: {
@@ -711,6 +692,17 @@ export class ArangoStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject is an INSERT on `_key`, the encoded key without its extension, which fails with a '
+          + 'unique constraint violation when the document exists. updateObject with a revisionId sends it as `_rev` '
+          + 'with ignoreRevs: false, which ArangoDB checks as part of the write. removeAtoms checks a folder for '
+          + 'children and deletes it in separate queries. One query would not close that gap: ArangoDB runs queries '
+          + 'at snapshot isolation and detects conflicts only on the same document or unique index entry, so a child '
+          + 'inserted meanwhile goes unnoticed.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

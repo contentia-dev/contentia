@@ -2,6 +2,7 @@ import { exec } from 'child_process';
 import type { ContentiaResult } from 'contentia/core';
 import {
   DirInsteadOfFile,
+  EntryAlreadyExistsError,
   FileInsteadOfDir,
   ForbiddenError,
   InternalError,
@@ -9,6 +10,7 @@ import {
   NotFoundError,
 } from 'contentia/core';
 import { pathCombine, pathToSegments } from 'contentia/storage';
+import { createHash } from 'crypto';
 import * as Result from 'effect/Result';
 import type { Stats } from 'fs';
 import fs from 'fs/promises';
@@ -18,8 +20,6 @@ import posixPath from 'path/posix';
 import trash from 'trash';
 import type { DirSub, FileOrDir } from '../../domain/entities/file.js';
 import { mapFsErrorToContentiaError } from './utilities.js';
-
-const ALLOW_RECURSIVE = false;
 
 // Reject keys that resolve outside the configured content root, preventing
 // path-traversal reads/writes via "../" segments in object keys (LCMS-199).
@@ -35,6 +35,18 @@ const get = (obj: unknown, key: string): unknown => {
   if (typeof obj !== 'object' || obj === null) return undefined;
   return (obj as Record<string, unknown>)[key];
 };
+
+/** The revision of a file's contents: a SHA-256 of its bytes. */
+const revisionOf = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
+
+/** Options for {@link FileSystemDataSource.createOrUpdate}. */
+export interface CreateOrUpdateOptions {
+  /**
+   * Open the file with the exclusive-create flag (`wx`), so the write fails with
+   * `EntryAlreadyExistsError` when the file exists, as part of the same `open`.
+   */
+  readonly exclusive?: boolean;
+}
 
 export class FileSystemDataSource {
   constructor(
@@ -186,11 +198,22 @@ export class FileSystemDataSource {
     }
   }
 
+  /**
+   * Delete files and empty folders. Files go to the OS trash, or are unlinked
+   * when no trash is available. A folder is removed with `rmdir`, which the OS
+   * refuses for a non-empty directory, so a child written after the emptiness
+   * check keeps the folder in place. Files `isMarker` accepts (`.keep`,
+   * `.DS_Store`, ...) do not count as content; they are deleted with the folder.
+   * Folders are removed deepest first, so a folder and its empty subfolders can
+   * go in one call.
+   */
   async *deleteEntries(
     basePath: string,
     entries: readonly DirSub[],
+    isMarker: (relativePath: string) => boolean = () => false,
   ): AsyncGenerator<ContentiaResult<DirSub[]>> {
-    const successful: DirSub[] = [];
+    const files: DirSub[] = [];
+    const dirs: DirSub[] = [];
     for (const entry of entries) {
       const fullPath = path.join(basePath, entry.path);
       if (!isWithinRoot(basePath, fullPath)) {
@@ -206,46 +229,89 @@ export class FileSystemDataSource {
       }
       const stat = statResult.success;
       if (stat.isDirectory() && entry.type !== 'dir') {
-        throw new DirInsteadOfFile(`The path ${fullPath} is a directory`, {
-          translation: { message: 'storage.fs.expectedFileFoundDirectory' },
-        });
+        yield Result.fail(
+          new DirInsteadOfFile(`The path ${fullPath} is a directory`, {
+            translation: { message: 'storage.fs.expectedFileFoundDirectory' },
+          }),
+        );
+        continue;
       }
       if (stat.isFile() && entry.type !== 'file') {
-        throw new FileInsteadOfDir(`The path ${fullPath} is a file`, {
-          translation: { message: 'storage.fs.expectedDirectoryFoundFile' },
-        });
+        yield Result.fail(
+          new FileInsteadOfDir(`The path ${fullPath} is a file`, {
+            translation: { message: 'storage.fs.expectedDirectoryFoundFile' },
+          }),
+        );
+        continue;
       }
       if (!stat.isFile() && !stat.isDirectory()) {
-        throw new ForbiddenError(`Currently only files and directories can be deleted`, {
-          translation: { message: 'storage.fs.entryTypeUnsupported' },
-        });
+        yield Result.fail(
+          new ForbiddenError(`Currently only files and directories can be deleted`, {
+            translation: { message: 'storage.fs.entryTypeUnsupported' },
+          }),
+        );
+        continue;
       }
-      if (entry.type === 'dir') {
-        const listing = await fs.readdir(fullPath);
-        if (listing.length > 0 && !ALLOW_RECURSIVE) {
-          throw new ForbiddenError('Due to security concerns, deleting directories with content is not allowed', {
-            translation: { message: 'storage.fs.directoryNotEmpty' },
-          });
+      (entry.type === 'dir' ? dirs : files).push(entry);
+    }
+
+    if (files.length > 0) {
+      const paths = files.map(entry => path.join(basePath, entry.path));
+      try {
+        await trash(paths);
+      } catch {
+        // trash unavailable (e.g. WSL without PowerShell); fall back to direct deletion
+        for (const p of paths) {
+          await fs.rm(p, { force: true });
         }
       }
-      successful.push(entry);
+      yield Result.succeed(files);
     }
-    const paths = successful.map(entry => path.join(basePath, entry.path));
+
+    for (const dir of [...dirs].sort((a, b) => b.path.length - a.path.length)) {
+      yield await this.removeEmptyDirectory(basePath, dir, isMarker);
+    }
+  }
+
+  /**
+   * Remove one folder that holds nothing but marker files. The emptiness check
+   * is `rmdir` itself: a child that appears after the `readdir` makes it fail
+   * with `ENOTEMPTY`, and the folder stays.
+   */
+  private async removeEmptyDirectory(
+    basePath: string,
+    dir: DirSub,
+    isMarker: (relativePath: string) => boolean,
+  ): Promise<ContentiaResult<DirSub[]>> {
+    const fullPath = path.join(basePath, dir.path);
+    const notEmpty = (cause?: unknown) =>
+      Result.fail(
+        new ForbiddenError(`Folder "${dir.path}" is not empty`, {
+          cause,
+          translation: { message: 'storage.fs.directoryNotEmpty' },
+        }),
+      );
     try {
-      await trash(paths);
-    } catch {
-      // trash unavailable (e.g. WSL without PowerShell); fall back to direct deletion
-      for (const p of paths) {
-        await fs.rm(p, { recursive: true, force: true });
+      const children = await fs.readdir(fullPath, { withFileTypes: true });
+      const markers = children.filter(child => child.isFile() && isMarker(posixPath.join(dir.path, child.name)));
+      if (markers.length < children.length) return notEmpty();
+      for (const marker of markers) {
+        await fs.rm(path.join(fullPath, marker.name), { force: true });
       }
+      await fs.rmdir(fullPath);
+      return Result.succeed([dir]);
+    } catch (error) {
+      // POSIX lets rmdir report a non-empty directory as either ENOTEMPTY or EEXIST.
+      const code = get(error, 'code');
+      if (code === 'ENOTEMPTY' || code === 'EEXIST') return notEmpty(error);
+      return Result.fail(mapFsErrorToContentiaError(error));
     }
-    yield Result.succeed(successful);
   }
 
   getFileContents = async (
     basePath: string,
     relativePath: string,
-  ): Promise<ContentiaResult<{ content: string, path: string, extension: string }>> => {
+  ): Promise<ContentiaResult<{ content: string, path: string, extension: string, revision: string }>> => {
     if (!isWithinRoot(basePath, path.join(basePath, relativePath))) {
       return Result.fail(
         new InvalidData(TRAVERSAL_ERROR, { translation: { message: 'storage.fs.pathTraversalRejected' } }),
@@ -263,7 +329,8 @@ export class FileSystemDataSource {
       }
 
       const fullPath = path.join(basePath, resolvedPath);
-      const content = (await fs.readFile(fullPath)).toString('utf8');
+      const bytes = await fs.readFile(fullPath);
+      const content = bytes.toString('utf8');
 
       // Extract extension from resolved path
       const lastDot = resolvedPath.lastIndexOf('.');
@@ -272,7 +339,7 @@ export class FileSystemDataSource {
       // Return path without extension for the interface
       const pathWithoutExt = this.stripExtension(resolvedPath);
 
-      return Result.succeed({ content, path: pathWithoutExt, extension });
+      return Result.succeed({ content, path: pathWithoutExt, extension, revision: revisionOf(bytes) });
     } catch (error) {
       console.error(error);
       if (get(error, 'code') === 'ENOENT') {
@@ -473,6 +540,7 @@ export class FileSystemDataSource {
     relativePath: string,
     content: string,
     extension: string,
+    options: CreateOrUpdateOptions = {},
   ): Promise<ContentiaResult<{ path: string }>> => {
     if (!isWithinRoot(basePath, path.join(basePath, relativePath))) {
       return Result.fail(
@@ -491,13 +559,25 @@ export class FileSystemDataSource {
       // probe with access() first — the old check-then-create logged an error
       // (and was a TOCTOU race) on the normal "first write to a new folder" path.
       await fs.mkdir(dirPath, { recursive: true });
+    } catch (error) {
+      console.error(error, { fullPath, dirPath });
+      return Result.fail(mapFsErrorToContentiaError(error));
+    }
 
-      // Write the file
-      await fs.writeFile(fullPath, content);
+    try {
+      await fs.writeFile(fullPath, content, { flag: options.exclusive ? 'wx' : 'w' });
 
       // Return path without extension for the interface
       return Result.succeed({ path: pathWithoutExt });
     } catch (error) {
+      if (options.exclusive && get(error, 'code') === 'EEXIST') {
+        return Result.fail(
+          new EntryAlreadyExistsError(`An object already exists at "${pathWithExt}"`, {
+            cause: error,
+            translation: { message: 'storage.fs.entryAlreadyExists' },
+          }),
+        );
+      }
       console.error(error, { fullPath, dirPath });
       return Result.fail(mapFsErrorToContentiaError(error));
     }

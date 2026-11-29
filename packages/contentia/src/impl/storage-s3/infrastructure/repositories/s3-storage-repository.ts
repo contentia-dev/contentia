@@ -2,7 +2,6 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -10,6 +9,7 @@ import {
   EntryAlreadyExistsError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -20,7 +20,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -31,16 +30,19 @@ import {
   CompatibilityDate,
   compileIgnoreList,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   type IgnoreMatcher,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
   unsupportedChanges,
+  type WritePreconditionsCapability,
 } from 'contentia/storage';
 
 import type { S3Entry } from '../../domain/entities/s3-entry.js';
 import type { S3Config } from '../datasources/s3-client.js';
-import { S3DataSource, type S3ObjectWithContent } from '../datasources/s3-datasource.js';
+import { S3DataSource, type S3ObjectWithContent, type S3WriteCondition } from '../datasources/s3-datasource.js';
 
 const liftResult = <A>(p: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => p), Effect.fromResult);
@@ -64,12 +66,19 @@ const DEFAULT_IGNORE_LIST = [
  * `contentia-created-at` user metadata because S3 resets `LastModified` on
  * every write.
  *
+ * Writes are conditional by default: `createObject` sends `If-None-Match: *`
+ * and `updateObject` with a `revisionId` (the object's ETag) sends
+ * `If-Match`, so the store rejects a conflicting write. Set
+ * `config.conditionalWrites` to `false` for a store that does not support
+ * them.
+ *
  * The AWS SDK is not a dependency: pass your own `S3Client` and the command
  * classes from `@aws-sdk/client-s3` in `config`.
  */
 export class S3StorageRepository extends StorageRepository {
   private readonly dataSource: S3DataSource;
   private readonly isIgnored: IgnoreMatcher;
+  private readonly conditionalWrites: boolean;
 
   constructor(
     config: S3Config,
@@ -82,51 +91,28 @@ export class S3StorageRepository extends StorageRepository {
     if (defaultFileExtension.startsWith('.')) this.defaultFileExtension = defaultFileExtension.slice(1);
     this.dataSource = new S3DataSource(config, Object.keys(serializerRegistry));
     this.isIgnored = compileIgnoreList(ignoreList);
+    this.conditionalWrites = config.conditionalWrites ?? true;
   }
 
-  private serializerFor(extension: string): Effect.Effect<StorageSerializerRegistry[string], ContentiaError> {
-    const serializer = this.serializerRegistry[extension];
-    if (serializer) return Effect.succeed(serializer);
-    return Effect.fail(
-      new BadRequestError(
-        `No serializer found for file extension: .${extension}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-        { translation: { message: 'storage.s3.invalidRequest' } },
-      ),
-    );
-  }
-
-  private serialize(extension: string, content: StorageObjectContent): Effect.Effect<string, ContentiaError> {
-    return Effect.flatMap(this.serializerFor(extension), serializer =>
-      Effect.tryPromise({
-        try: () => serializer.serializeDocumentFileContents(content, {}),
-        catch: error =>
-          new BadRequestError(
-            `Failed to serialize content: ${error instanceof Error ? error.message : String(error)}`,
-            { translation: { message: 'storage.s3.invalidRequest' } },
-          ),
-      }));
+  private serialize(key: string, extension: string, content: StorageObject['content']) {
+    return serializeStorageContent(this.serializerRegistry, { key, extension, content });
   }
 
   private toStorageObject(object: S3ObjectWithContent): Effect.Effect<StorageObject, ContentiaError> {
-    return Effect.flatMap(this.serializerFor(object.extension), serializer =>
-      Effect.tryPromise({
-        try: () => serializer.deserializeDocumentFileContents(object.content, {}),
-        catch: error =>
-          new BadRequestError(
-            `Failed to deserialize ${object.key}: ${error instanceof Error ? error.message : String(error)}`,
-            { translation: { message: 'storage.s3.invalidRequest' } },
-          ),
-      }).pipe(
-        Effect.map((content): StorageObject => ({
-          type: 'object',
-          key: object.key,
-          createdAt: object.createdAt.toISOString(),
-          updatedAt: object.updatedAt.toISOString(),
-          content,
-          metadata: { extension: object.extension },
-        })),
-      ));
+    return deserializeStorageContent(this.serializerRegistry, {
+      key: object.key,
+      extension: object.extension,
+      raw: object.content,
+    }).pipe(
+      Effect.map((content): StorageObject => ({
+        type: 'object',
+        key: object.key,
+        createdAt: object.createdAt.toISOString(),
+        updatedAt: object.updatedAt.toISOString(),
+        content,
+        metadata: { extension: object.extension, ...revisionOf(object.etag) },
+      })),
+    );
   }
 
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
@@ -189,9 +175,10 @@ export class S3StorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const body = yield* this.serialize(extension, create.content);
-        yield* liftResult(this.dataSource.putObject(create.key, extension, body, new Date()));
-        return yield* this.readbackOrSynthesize(create, extension, emit);
+        const body = yield* this.serialize(create.key, extension, create.content);
+        const condition: S3WriteCondition | undefined = this.conditionalWrites ? { kind: 'absent' } : undefined;
+        const etag = yield* liftResult(this.dataSource.putObject(create.key, extension, body, new Date(), condition));
+        return yield* this.readbackOrSynthesize(create, extension, etag, emit);
       })
     );
   }
@@ -201,10 +188,10 @@ export class S3StorageRepository extends StorageRepository {
       Effect.gen({ self: this }, function*() {
         const existing = yield* liftResult(this.dataSource.findObject(create.key));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
-        const body = create.content ? yield* this.serialize(extension, create.content) : '';
+        const body = create.content ? yield* this.serialize(create.key, extension, create.content) : '';
         const createdAt = existing?.createdAt ?? new Date();
-        yield* liftResult(this.dataSource.putObject(create.key, extension, body, createdAt));
-        return yield* this.readbackOrSynthesize(create, extension, emit);
+        const etag = yield* liftResult(this.dataSource.putObject(create.key, extension, body, createdAt));
+        return yield* this.readbackOrSynthesize(create, extension, etag, emit);
       })
     );
   }
@@ -213,9 +200,21 @@ export class S3StorageRepository extends StorageRepository {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const existing = yield* liftResult(this.dataSource.headObject(update.key));
+        const base = update.metadata?.revisionId;
+        if (base !== undefined && base !== existing.etag) {
+          return yield* Effect.fail(
+            new VersionMismatchError(`Object "${update.key}" changed since revision ${base}`),
+          );
+        }
         if (update.content) {
-          const body = yield* this.serialize(existing.extension, update.content);
-          yield* liftResult(this.dataSource.putObject(update.key, existing.extension, body, existing.createdAt));
+          const body = yield* this.serialize(update.key, existing.extension, update.content);
+          // The check above and this write are separate requests; If-Match makes the store repeat it.
+          const condition: S3WriteCondition | undefined = base !== undefined && this.conditionalWrites
+            ? { kind: 'version', etag: base }
+            : undefined;
+          yield* liftResult(
+            this.dataSource.putObject(update.key, existing.extension, body, existing.createdAt, condition),
+          );
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -231,6 +230,7 @@ export class S3StorageRepository extends StorageRepository {
   private readbackOrSynthesize(
     create: StorageObjectCreate,
     extension: string,
+    etag: string,
     emit: ContentiaTask.ContentiaTaskEmit,
   ): Effect.Effect<StorageObject, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
@@ -244,7 +244,7 @@ export class S3StorageRepository extends StorageRepository {
         createdAt: now,
         updatedAt: now,
         content: create.content ?? {},
-        metadata: { extension },
+        metadata: { extension, ...revisionOf(etag) },
       } satisfies StorageObject;
     });
   }
@@ -273,7 +273,7 @@ export class S3StorageRepository extends StorageRepository {
         let removed = 0;
         let skipped = 0;
         for (const key of keys) {
-          const result = yield* Effect.promise(() => this.dataSource.deleteObject(key));
+          const result = yield* Effect.promise(() => this.dataSource.removeAtom(key));
           if (Result.isFailure(result)) {
             yield* emit.recoverableError(result.failure);
             skipped += 1;
@@ -389,6 +389,38 @@ export class S3StorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: this.writePreconditions(),
     });
   }
+
+  private writePreconditions(): WritePreconditionsCapability {
+    const ifEmpty = 'removeAtoms lists a folder, then deletes its markers, in separate requests.';
+    if (!this.conditionalWrites) {
+      return {
+        description: 'conditionalWrites is off: createObject and updateObject check with HeadObject, then write, '
+          + `in separate requests. The revisionId is the object's ETag. ${ifEmpty}`,
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      };
+    }
+    // A conditional create guards one object name, `<key>.<extension>`. With
+    // several extensions registered, two creates that pick different ones
+    // both succeed.
+    const oneExtension = Object.keys(this.serializerRegistry).length === 1;
+    return {
+      description: 'createObject sends If-None-Match: * and updateObject sends If-Match with the revisionId '
+        + "(the object's ETag), so a store that supports conditional PutObject (AWS S3, Cloudflare R2) refuses "
+        + 'the losing write; a store that ignores the headers does not.'
+        + (oneExtension ? '' : ' Several extensions are registered, so creates that pick different ones are not '
+          + 'detected.')
+        + ` ${ifEmpty}`,
+      ifAbsent: oneExtension ? 'enforced' : 'best-effort',
+      ifVersion: 'enforced',
+      ifEmpty: 'best-effort',
+    };
+  }
 }
+
+/** `metadata.revisionId` for an ETag; an S3-compatible store that sends none gets none. */
+const revisionOf = (etag: string): { revisionId?: string } => etag ? { revisionId: etag } : {};

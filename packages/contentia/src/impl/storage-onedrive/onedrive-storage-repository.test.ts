@@ -3,6 +3,7 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
@@ -114,6 +115,78 @@ describe('OneDriveStorageRepository', () => {
       ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } })),
     );
     expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+  });
+
+  /** A fetch that runs `before` ahead of the first content upload: another writer landing after our probe. */
+  const beforeFirstUpload = (before: () => void): typeof fetch => {
+    let fired = false;
+    return async (input, init) => {
+      const url = typeof input === 'string' ? input : (input as URL).toString();
+      if (!fired && init?.method === 'PUT' && url.includes(':/content')) {
+        fired = true;
+        before();
+      }
+      return mock.fetch(input, init);
+    };
+  };
+
+  const theirFile = (path: string, content: string): void => {
+    const now = new Date().toISOString();
+    const slash = path.lastIndexOf('/');
+    mock.items.set(path, {
+      id: 'theirs',
+      name: path.slice(slash + 1),
+      path,
+      type: 'file',
+      content,
+      parentPath: path.slice(0, slash),
+      createdDateTime: now,
+      lastModifiedDateTime: now,
+      eTag: '"{theirs}"',
+    });
+  };
+
+  const jsonOnlyRepo = (fetchImpl: typeof fetch): OneDriveStorageRepository =>
+    new OneDriveStorageRepository({
+      dataSource: new OneDriveDataSource({ auth: { accessToken: TOKEN }, apiUrl: API, fetch: fetchImpl }),
+      serializerRegistry: { json: serializerRegistry.json } as never,
+      defaultFileExtension: 'json',
+    });
+
+  it('ifAbsent is enforced with one registered extension, best-effort with more', async () => {
+    expect((await jsonOnlyRepo(mock.fetch).getCapabilities()).writePreconditions).toMatchObject({
+      ifAbsent: 'enforced',
+      ifVersion: 'best-effort',
+      ifEmpty: 'best-effort',
+    });
+    expect((await makeRepo().getCapabilities()).writePreconditions.ifAbsent).toBe('best-effort');
+  });
+
+  it('createObject that loses the race for the file name fails with EntryAlreadyExistsError and keeps theirs', async () => {
+    await ContentiaTask.runPromise(makeRepo().createFolder({ type: 'folder', key: 'notes' }));
+    const repo = jsonOnlyRepo(beforeFirstUpload(() => theirFile('notes/x.json', '{"theirs":true}')));
+    const error = await failureOf(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { ours: true } })),
+    );
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+    expect(mock.items.get('notes/x.json')?.content).toBe('{"theirs":true}');
+  });
+
+  it('a racing create under another extension is not caught, which is why ifAbsent is best-effort then', async () => {
+    await ContentiaTask.runPromise(makeRepo().createFolder({ type: 'folder', key: 'notes' }));
+    const repo = makeRepo({ fetch: beforeFirstUpload(() => theirFile('notes/x.json', '{"theirs":true}')) });
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'ours' } }));
+    expect(mock.items.has('notes/x.json')).toBe(true);
+    expect(mock.items.has('notes/x.md')).toBe(true);
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { a: 1 }, metadata: { extension: 'json' } }),
+    );
+    mock.items.get('notes/x.json')!.content = '{not json';
+    expect(await failureOf(ContentiaTask.runPromise(repo.getObject('notes/x')))).toBeInstanceOf(InvalidData);
   });
 
   it('updateObject with a stale metadata.revisionId fails with VersionMismatchError', async () => {

@@ -12,6 +12,12 @@ import { EtcdStorageRepository } from '../etcd-storage-repository.js';
 //   POST /v3/kv/txn           body { compare?, success?, failure? }
 //
 // Keys and values are base64-encoded on the wire, as on the real gateway.
+// A Txn evaluates its compares and runs its branch in one step. A compare with
+// a `rangeEnd` must hold for every key in the range, and an empty range
+// compares a missing key (all revisions 0), as etcd's `applyCompare` does.
+//
+// `raceBeforeWrite(write)` plays another client whose write commits just
+// before the next write request (put, deleterange or txn) is applied.
 // ---------------------------------------------------------------------------
 
 export const ETCD_TEST_URL = 'http://etcd.test:2379';
@@ -30,6 +36,11 @@ export interface MockEtcd {
   readonly store: Map<string, MockEtcdKv>;
   /** Requests seen per endpoint. */
   readonly calls: { range: number, put: number, deleteRange: number, txn: number };
+  /**
+   * Queue `write` to run once, just before the next write request is applied. It writes through
+   * `put` / `remove`, which bump the cluster revision like any other write.
+   */
+  raceBeforeWrite(write: (etcd: { put(key: string, value: string): void, remove(key: string): void }) => void): void;
 }
 
 const enc = new TextEncoder();
@@ -53,6 +64,7 @@ interface RawCompare {
   target: 'CREATE' | 'MOD';
   result: 'EQUAL' | 'NOT_EQUAL';
   key: string;
+  rangeEnd?: string;
   createRevision?: string;
   modRevision?: string;
 }
@@ -114,11 +126,25 @@ export const createMockEtcd = (url: string = ETCD_TEST_URL): MockEtcd => {
     return deleted;
   };
 
-  const evalCompare = (c: RawCompare): boolean => {
-    const kv = store.get(b64decode(c.key));
+  const compareKv = (c: RawCompare, kv: MockEtcdKv | undefined): boolean => {
     const actual = c.target === 'CREATE' ? (kv?.createRevision ?? '0') : (kv?.modRevision ?? '0');
     const expected = c.target === 'CREATE' ? c.createRevision! : c.modRevision!;
     return c.result === 'EQUAL' ? actual === expected : actual !== expected;
+  };
+
+  const evalCompare = (c: RawCompare): boolean => {
+    const key = b64decode(c.key);
+    const kvs = doRange(key, c.rangeEnd ? b64decode(c.rangeEnd) : undefined);
+    if (kvs.length === 0) return compareKv(c, undefined);
+    return kvs.every(kv => compareKv(c, kv));
+  };
+
+  let pendingRace: Parameters<MockEtcd['raceBeforeWrite']>[0] | undefined;
+  const concurrentCommit = (): void => {
+    const write = pendingRace;
+    if (!write) return;
+    pendingRace = undefined;
+    write({ put: doPut, remove: key => void doDeleteRange(key, undefined) });
   };
 
   const fetchImpl: typeof fetch = async (input, init) => {
@@ -145,6 +171,8 @@ export const createMockEtcd = (url: string = ETCD_TEST_URL): MockEtcd => {
         count: String(kvs.length),
       });
     }
+
+    if (path === '/v3/kv/put' || path === '/v3/kv/deleterange' || path === '/v3/kv/txn') concurrentCommit();
 
     if (path === '/v3/kv/put') {
       calls.put += 1;
@@ -187,7 +215,14 @@ export const createMockEtcd = (url: string = ETCD_TEST_URL): MockEtcd => {
     return new Response('not found', { status: 404 });
   };
 
-  return { fetch: fetchImpl, store, calls };
+  return {
+    fetch: fetchImpl,
+    store,
+    calls,
+    raceBeforeWrite: write => {
+      pendingRace = write;
+    },
+  };
 };
 
 const makeSerializerRegistry = () => ({

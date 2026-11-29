@@ -65,32 +65,37 @@ console.log(schemaDdl('contentia_storage'));
 //   CREATE TABLE IF NOT EXISTS "contentia_storage" (
 //     parent_key TEXT NOT NULL,
 //     name       TEXT NOT NULL,
+//     stem       TEXT,
 //     type       TEXT NOT NULL CHECK (type IN ('file', 'folder')),
 //     extension  TEXT,
 //     content    TEXT,
 //     created_at TEXT NOT NULL,
 //     updated_at TEXT NOT NULL,
 //     etag       TEXT NOT NULL,
-//     PRIMARY KEY (parent_key, name)
+//     PRIMARY KEY (parent_key, name),
+//     UNIQUE (parent_key, stem)
 //   )
 ```
 
+`name` includes the extension for objects (`hello.md`); `stem` is the name without it (`hello`) and
+`NULL` for folders. `UNIQUE (parent_key, stem)` allows one object per key whatever its extension,
+and indexes the key lookup.
+
 ## How operations map to SQL
 
-| Operation                    | SQL                                                                                                                    |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `getObject('hello')`         | `SELECT * FROM "<t>" WHERE parent_key = '' AND name >= 'hello.' AND name < 'hello/'` → filter to registered extensions |
-| `getFolder('notes')`         | `SELECT * FROM "<t>" WHERE parent_key = '' AND name = 'notes'`                                                         |
-| `listAtomSummaries('notes')` | the `getFolder` lookup, then `SELECT name, type, extension FROM "<t>" WHERE parent_key = 'notes'`                      |
-| `createObject`               | the lookup, one `INSERT … ON CONFLICT DO NOTHING` of every parent folder row, then `INSERT INTO "<t>" (...) VALUES`    |
-| `updateObject`               | the lookup, then `UPDATE "<t>" SET content = ?, … WHERE parent_key = ? AND name = ? AND etag = ? RETURNING etag`       |
-| `removeAtoms` (file)         | `DELETE FROM "<t>" WHERE parent_key = ? AND name = ? RETURNING name`                                                   |
-| `removeAtoms` (folder)       | the same `DELETE`, plus `AND NOT EXISTS (SELECT 1 FROM "<t>" WHERE parent_key = ?)`                                    |
+| Operation                    | SQL                                                                                                              |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `getObject('hello')`         | `SELECT * FROM "<t>" WHERE parent_key = '' AND stem = 'hello'`                                                   |
+| `getFolder('notes')`         | `SELECT * FROM "<t>" WHERE parent_key = '' AND name = 'notes'`                                                   |
+| `listAtomSummaries('notes')` | the `getFolder` lookup, then `SELECT name, type, extension FROM "<t>" WHERE parent_key = 'notes'`                |
+| `createObject`               | the lookup, then one batch: `INSERT … ON CONFLICT DO NOTHING` of every parent folder row and `INSERT INTO "<t>"` |
+| `createFolder`               | one batch of `INSERT … ON CONFLICT DO NOTHING` of the folder and every folder above it                           |
+| `updateObject`               | the lookup, then `UPDATE "<t>" SET content = ?, … WHERE parent_key = ? AND name = ? AND etag = ? RETURNING etag` |
+| `removeAtoms` (file)         | `DELETE FROM "<t>" WHERE parent_key = ? AND name = ? RETURNING name`                                             |
+| `removeAtoms` (folder)       | the same `DELETE`, plus `AND type = 'folder' AND NOT EXISTS (SELECT 1 FROM "<t>" WHERE parent_key = ?)`          |
 
-`getObject` resolves the extension with a single range query on the primary key instead of probing
-each registered serializer extension separately: it receives every row whose name starts with
-`hello.` (no name contains `/`, the next character after `.`) and returns the one whose extension is
-registered. That is one round-trip whatever the registry size, for basenames of any length. The
+A batch is a `{ batch: [{ sql, params }] }` body. D1 runs it as one SQL transaction: if a statement
+fails, none of them is applied. `D1DataSource.batch` sends your own statements the same way. The
 repository uses no `LIKE`, whose patterns D1 limits to 50 bytes.
 
 ## Trade-offs
@@ -100,15 +105,12 @@ repository uses no `LIKE`, whose patterns D1 limits to 50 bytes.
 - **One table per repository instance.** Pass `tableName` per tenant for multi-tenant deployments.
   D1 does not accept identifiers as bound parameters, so the validated name is interpolated.
 - **Folders are rows.** `createObject` and `createFolder` write a `folder` row for every missing
-  parent, keeping the ones that exist. Listing a folder that has no row returns `total: 0` with a
-  recoverable `NotFoundError`. The folder rows and the object are separate statements: if the object
-  insert fails, the folder rows stay.
+  parent, keeping the ones that exist, in the same batch as the object. If the object insert fails,
+  the folder rows are rolled back with it. Listing a folder that has no row returns `total: 0` with
+  a recoverable `NotFoundError`.
 - **`metadata.revisionId`** is an opaque per-write `etag` (a UUID). Every `UPDATE` is conditional on
   the etag it read. Pass `metadata.revisionId` to `updateObject` and a stale one fails with
   `VersionMismatchError`; without it, an update that races another write is applied on top of it.
-- **Duplicate keys.** `createObject` is a plain `INSERT`, so a concurrent create of the same key and
-  extension fails with `EntryAlreadyExistsError`. The primary key includes the extension, so two
-  concurrent creates of one key with different extensions can both succeed.
 - **Deletes** run one statement per key, objects first and then folders deepest first, so a folder
   can be removed together with everything in it. A folder that still has children is skipped with a
   recoverable `ForbiddenError`; a key that is missing, or gone by the time of its `DELETE`, with a
@@ -118,6 +120,18 @@ repository uses no `LIKE`, whose patterns D1 limits to 50 bytes.
   serializer. Use the `json` serializer for structured content.
 - **2 MB per row**, D1's limit. Fine for content; put large binaries in R2. Listings don't read
   `content`, which keeps them far from D1's 50 MB result limit.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares all three preconditions `enforced`. Each check is
+part of the statement that writes, and D1 runs those one at a time on the primary database: a query
+over the REST API never goes to a read replica, which only the Workers Sessions API uses.
+
+| Precondition | Value      | Why                                                                                                                                                                                                                                                    |
+| ------------ | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ifAbsent`   | `enforced` | The object `INSERT` fails on `UNIQUE (parent_key, stem)`, whatever the extension, with `EntryAlreadyExistsError`. Its folder rows are in the same batch and are rolled back with it.                                                                   |
+| `ifVersion`  | `enforced` | The `UPDATE` carries `AND etag = ?`. A write that landed after the read leaves it matching no row, and with `metadata.revisionId` it fails with `VersionMismatchError`.                                                                                |
+| `ifEmpty`    | `enforced` | The folder `DELETE` carries `AND NOT EXISTS (SELECT 1 … WHERE parent_key = ?)`, and every object is inserted in one batch with its folder rows. A child created at the same time either lands first, and the folder is kept, or re-creates the folder. |
 
 ## Errors
 

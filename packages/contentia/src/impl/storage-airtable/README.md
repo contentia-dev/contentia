@@ -95,8 +95,8 @@ object, a folder, whether a folder has children) send `maxRecords=1`, so each is
 
 ## Behaviour notes
 
-- **No revisions.** An Airtable record has no version and no modified time, only `createdTime`, so
-  `metadata.revisionId` is not reported and updates are last-writer-wins.
+- **Revisions.** An Airtable record has no version and no modified time, only `createdTime`, so
+  `metadata.revisionId` is a digest of the record's `Content`. It changes when the content does.
 - **Timestamps.** `createdAt` and `updatedAt` are both the record's `createdTime`, so `updatedAt`
   does not move on update.
 - **Deletes.** `removeAtoms` refuses the root and non-empty folders with a recoverable
@@ -107,6 +107,18 @@ object, a folder, whether a folder has children) send `maxRecords=1`, so each is
   throttle; a 429 surfaces as `TooManyRequestsError` for the caller to back off on.
 - **Capabilities.** Every page of a query is fetched (Airtable's `offset` cursor), then offset/page
   slicing is applied in memory. Cursor pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+Airtable has no unique fields and takes no precondition on a create, update or delete. Each check is
+a `filterByFormula` lookup sent before the write, so a write by someone else that lands between the
+two goes unseen.
+
+| Precondition | Value         | Why                                                                                                                                                                            |
+| ------------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ifAbsent`   | `best-effort` | `createObject` looks the key up, then creates the record. Two racing creates can both succeed and leave two records at one key.                                                |
+| `ifVersion`  | `best-effort` | `updateObject` compares the given `revisionId` with the digest of the record it just read, then sends the PATCH. Airtable cannot make the PATCH conditional.                   |
+| `ifEmpty`    | `best-effort` | `removeAtoms` checks the folder for children, then deletes it. Nothing ties a child's `Parent` to the folder record, so a child created in between is left without its folder. |
 
 ## Errors
 

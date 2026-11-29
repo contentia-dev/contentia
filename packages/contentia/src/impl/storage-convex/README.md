@@ -22,9 +22,9 @@ on your deployment URL (`https://<deployment>.convex.cloud`) with a body like:
 Convex answers HTTP 200 with `{ "status": "success", "value": … }`, or HTTP 560 with
 `{ "status": "error", "errorMessage": …, "errorData": … }` when the function throws, and the data
 source unwraps that envelope. Each mutation runs as one Convex transaction, so the reference
-functions check and write in one step: `createFile` refuses a taken path, `updateFile` a stale
+functions check and write in one step: `createFile` refuses a taken key, `updateFile` a stale
 revision, `removeFolder` a folder with something in it, and `removeFiles` deletes a whole batch
-atomically.
+atomically. See [Concurrent writes](#concurrent-writes).
 
 ## Usage
 
@@ -159,8 +159,9 @@ export const hasDescendants = query({
 export const createFile = mutation({
   args: fileShape,
   handler: async (ctx, args) => {
+    // The key is `(parent, name)`: a file under another extension takes it too.
     const existing = await ctx.db.query('contentia_files')
-      .withIndex('by_path', q => q.eq('path', args.path)).first();
+      .withIndex('by_parent_name', q => q.eq('parent', args.parent).eq('name', args.name)).first();
     if (existing) throw fail('entry_already_exists');
     return await ctx.db.insert('contentia_files', { ...args, revision: 1 });
   },
@@ -286,6 +287,21 @@ Deploy with `npx convex deploy`.
 A file row stores the extension-free key as `parent` + `name`, the serialized content as a string,
 `path` as `<key>.<extension>`, and `revision` as a write counter. The function names are
 configurable; the arguments, return values and `ConvexError` codes are fixed.
+
+## Concurrent writes
+
+Convex mutations are serializable transactions: when two conflict, Convex re-runs one against the
+other's result. The reference functions do their check and their write in the same mutation, so
+every precondition holds against concurrent writers.
+
+| Precondition | Value      | How                                                                                                                                                       |
+| ------------ | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` | `createFile` looks the key up with `by_parent_name` and throws `entry_already_exists` when a file has it, under any extension: `EntryAlreadyExistsError`. |
+| `ifVersion`  | `enforced` | `updateFile` compares `expectedRevision` with the row's `revision` and throws `version_mismatch` when they differ: `VersionMismatchError`.                |
+| `ifEmpty`    | `enforced` | `removeFolder` looks for a child with `by_parent` and returns `not_empty` when it finds one; `removeAtoms` skips the folder with a `ForbiddenError`.      |
+
+These guarantees hold for the reference module. Functions of your own under `functions` must check
+and write in the same mutation to keep them.
 
 ## Custom function paths
 

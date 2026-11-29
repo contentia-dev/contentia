@@ -21,7 +21,16 @@ import { PostgrestStorageRepository } from '../postgrest-storage-repository.js';
 //   - `canWrite` models row-level security on writes: PATCH and DELETE
 //     silently skip rows it rejects; an INSERT of such a row fails with
 //     42501 (403).
-//   - A unique `Path` is enforced: a duplicate INSERT fails with 23505 (409).
+//   - The documented schema's constraints, checked at the end of each
+//     statement like Postgres' `NO ACTION` foreign keys. The unique
+//     ("Type", "Path") fails a duplicate INSERT with 23505 (409). The foreign
+//     key from the generated "ParentType" and "Parent" to the folder's
+//     ("Type", "Path") fails, with 23503 (409), an INSERT into a missing
+//     folder and a DELETE of a folder that still has rows in it. A failed
+//     statement changes nothing.
+//   - `on_conflict=Type,Path` with `Prefer: resolution=ignore-duplicates` is
+//     `ON CONFLICT DO NOTHING`: conflicting rows are skipped and not returned.
+//     A bulk INSERT's objects must all have the same keys.
 //   - Timestamps come back the way Postgres renders `timestamptz` in JSON
 //     (`2026-01-01T00:00:00.123+00:00`) and compare as timestamps.
 // ---------------------------------------------------------------------------
@@ -40,6 +49,8 @@ export interface MockPostgrestRow {
   Content: string | null;
   created_at: string;
   updated_at: string;
+  /** Generated: `'folder'` below the root, `null` at it. */
+  ParentType: 'folder' | null;
 }
 
 export interface MockPostgrestOptions {
@@ -55,10 +66,24 @@ export interface MockPostgrestRequest {
   readonly headers: Readonly<Record<string, string>>;
 }
 
-const COLUMNS = new Set(['id', 'Parent', 'Name', 'Path', 'Type', 'Extension', 'Content', 'created_at', 'updated_at']);
+const COLUMNS = new Set([
+  'id',
+  'Parent',
+  'Name',
+  'Path',
+  'Type',
+  'Extension',
+  'Content',
+  'created_at',
+  'updated_at',
+  'ParentType',
+]);
+const GENERATED_COLUMNS = new Set(['ParentType']);
 const TIMESTAMP_COLUMNS = new Set(['created_at', 'updated_at']);
 const SIMPLE_OPERATORS = new Set(['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'like', 'ilike', 'match', 'imatch']);
-const RESERVED_PARAMS = new Set(['select', 'order', 'limit', 'offset', 'or', 'and']);
+const RESERVED_PARAMS = new Set(['select', 'order', 'limit', 'offset', 'or', 'and', 'on_conflict', 'columns']);
+
+const FOREIGN_KEY = 'contentia_storage_ParentType_Parent_fkey';
 
 /** Postgres' JSON rendering of a `timestamptz` in UTC, trailing fractional zeros dropped. */
 const pgTimestamp = (ms: number): string => {
@@ -270,6 +295,7 @@ const evaluate = (condition: Condition, row: MockPostgrestRow): boolean => {
 // ---- Fake server ----------------------------------------------------------
 
 export const createMockPostgrest = (options: MockPostgrestOptions = {}) => {
+  /** The table, by `id`. */
   const rows = new Map<string, MockPostgrestRow>();
   const requests: MockPostgrestRequest[] = [];
   const canWrite = options.canWrite ?? (() => true);
@@ -282,17 +308,30 @@ export const createMockPostgrest = (options: MockPostgrestOptions = {}) => {
   const error = (status: number, code: string, message: string) =>
     json({ code, message, details: null, hint: null }, status);
 
+  class StatementError extends Error {
+    constructor(readonly status: number, readonly code: string, message: string) {
+      super(message);
+    }
+  }
+
+  const find = (type: MockPostgrestRow['Type'], path: string): MockPostgrestRow | undefined =>
+    [...rows.values()].find(r => r.Type === type && r.Path === path);
+
   const toRow = (input: Record<string, unknown>, existing?: MockPostgrestRow): MockPostgrestRow => {
     for (const column of Object.keys(input)) {
       if (!COLUMNS.has(column)) throw new ParseError(`column "${column}" does not exist`);
+      if (GENERATED_COLUMNS.has(column)) {
+        throw new StatementError(400, '428C9', `cannot insert a non-DEFAULT value into column "${column}"`);
+      }
     }
     const now = pgTimestamp(Date.now());
     const merged = { ...existing, ...input } as Record<string, unknown>;
     const timestamp = (column: string): string =>
       merged[column] === undefined ? now : pgTimestamp(Date.parse(String(merged[column])));
+    const parent = merged['Parent'] as string;
     return {
       id: String(merged['id'] ?? `row-${++idCounter}`),
-      Parent: merged['Parent'] as string,
+      Parent: parent,
       Name: merged['Name'] as string,
       Path: merged['Path'] as string,
       Type: merged['Type'] as MockPostgrestRow['Type'],
@@ -300,11 +339,62 @@ export const createMockPostgrest = (options: MockPostgrestOptions = {}) => {
       Content: (merged['Content'] ?? null) as string | null,
       created_at: timestamp('created_at'),
       updated_at: timestamp('updated_at'),
+      ParentType: typeof parent === 'string' && parent !== '' ? 'folder' : null,
     };
   };
 
   const missingRequired = (row: MockPostgrestRow): string | undefined =>
     (['Parent', 'Name', 'Path', 'Type'] as const).find(c => row[c] === undefined || row[c] === null);
+
+  /** The end-of-statement checks of `unique ("Type", "Path")` and the foreign key. */
+  const checkConstraints = (written: readonly MockPostgrestRow[], deleted: readonly MockPostgrestRow[]) => {
+    const identities = new Set<string>();
+    for (const row of rows.values()) {
+      const identity = `${row.Type}\u0000${row.Path}`;
+      if (identities.has(identity)) {
+        throw new StatementError(
+          409,
+          '23505',
+          'duplicate key value violates unique constraint "contentia_storage_Type_Path_key"',
+        );
+      }
+      identities.add(identity);
+    }
+    for (const row of written) {
+      if (row.ParentType !== null && !find(row.ParentType, row.Parent)) {
+        throw new StatementError(
+          409,
+          '23503',
+          `insert or update on table "contentia_storage" violates foreign key constraint "${FOREIGN_KEY}"`,
+        );
+      }
+    }
+    for (const gone of deleted) {
+      if (gone.Type !== 'folder' || find('folder', gone.Path)) continue;
+      if ([...rows.values()].some(r => r.ParentType === 'folder' && r.Parent === gone.Path)) {
+        throw new StatementError(
+          409,
+          '23503',
+          `update or delete on table "contentia_storage" violates foreign key constraint "${FOREIGN_KEY}" `
+            + 'on table "contentia_storage"',
+        );
+      }
+    }
+  };
+
+  /** Run one statement: it applies completely, or it changes nothing and throws. */
+  const statement = <A>(run: () => { result: A, written: MockPostgrestRow[], deleted: MockPostgrestRow[] }): A => {
+    const snapshot = new Map(rows);
+    try {
+      const { result, written, deleted } = run();
+      checkConstraints(written, deleted);
+      return result;
+    } catch (e) {
+      rows.clear();
+      for (const [id, row] of snapshot) rows.set(id, row);
+      throw e;
+    }
+  };
 
   const project = (row: MockPostgrestRow, select: string | null): Record<string, unknown> => {
     if (!select || select === '*') return { ...row };
@@ -365,39 +455,71 @@ export const createMockPostgrest = (options: MockPostgrestOptions = {}) => {
 
     if (method === 'POST') {
       const parsed = JSON.parse(body || '[]') as Record<string, unknown> | Array<Record<string, unknown>>;
-      const incoming = (Array.isArray(parsed) ? parsed : [parsed]).map(input => toRow(input));
-      const paths = new Set<string>();
-      for (const row of incoming) {
-        const missing = missingRequired(row);
-        if (missing) return error(400, '23502', `null value in column "${missing}" violates not-null constraint`);
-        if (rows.has(row.Path) || paths.has(row.Path)) {
-          return error(409, '23505', 'duplicate key value violates unique constraint "contentia_storage_Path_key"');
-        }
-        if (!canWrite(row)) {
-          return error(403, '42501', 'new row violates row-level security policy for table "contentia_storage"');
-        }
-        paths.add(row.Path);
+      const inputs = Array.isArray(parsed) ? parsed : [parsed];
+      const keys = (input: Record<string, unknown>) => Object.keys(input).sort().join(',');
+      if (inputs.some(input => keys(input) !== keys(inputs[0]!))) {
+        return error(400, 'PGRST102', 'All object keys must match');
       }
-      for (const row of incoming) rows.set(row.Path, row);
-      return representation ? json(incoming, 201) : new Response(null, { status: 201 });
+      const onConflict = url.searchParams.get('on_conflict');
+      const ignoreDuplicates = prefer.includes('resolution=ignore-duplicates');
+      if (onConflict !== null && onConflict !== 'Type,Path') {
+        return error(
+          400,
+          '42P10',
+          'there is no unique or exclusion constraint matching the ON CONFLICT specification',
+        );
+      }
+      const inserted = statement(() => {
+        const written: MockPostgrestRow[] = [];
+        for (const input of inputs) {
+          const row = toRow(input);
+          const missing = missingRequired(row);
+          if (missing) {
+            throw new StatementError(400, '23502', `null value in column "${missing}" violates not-null constraint`);
+          }
+          // ON CONFLICT ("Type", "Path") DO NOTHING; without it the unique check fails the statement.
+          if (ignoreDuplicates && onConflict !== null && find(row.Type, row.Path)) continue;
+          if (!canWrite(row)) {
+            throw new StatementError(
+              403,
+              '42501',
+              'new row violates row-level security policy for table "contentia_storage"',
+            );
+          }
+          rows.set(row.id, row);
+          written.push(row);
+        }
+        return { result: written, written, deleted: [] };
+      });
+      return representation ? json(inserted, 201) : new Response(null, { status: 201 });
     }
 
     if (method === 'PATCH') {
       const patch = JSON.parse(body || '{}') as Record<string, unknown>;
-      // Row-level security's USING clause: rows it rejects are skipped without an error.
-      const updated = matching().filter(canWrite).map(row => toRow(patch, row));
-      for (const row of updated) {
-        if (!canWrite(row)) {
-          return error(403, '42501', 'new row violates row-level security policy for table "contentia_storage"');
+      const updated = statement(() => {
+        // Row-level security's USING clause: rows it rejects are skipped without an error.
+        const written = matching().filter(canWrite).map(row => toRow(patch, row));
+        for (const row of written) {
+          if (!canWrite(row)) {
+            throw new StatementError(
+              403,
+              '42501',
+              'new row violates row-level security policy for table "contentia_storage"',
+            );
+          }
+          rows.set(row.id, row);
         }
-      }
-      for (const row of updated) rows.set(row.Path, row);
+        return { result: written, written, deleted: [] };
+      });
       return representation ? json(updated) : new Response(null, { status: 204 });
     }
 
     if (method === 'DELETE') {
-      const deleted = matching().filter(canWrite);
-      for (const row of deleted) rows.delete(row.Path);
+      const deleted = statement(() => {
+        const gone = matching().filter(canWrite);
+        for (const row of gone) rows.delete(row.id);
+        return { result: gone, written: [], deleted: gone };
+      });
       return representation ? json(deleted) : new Response(null, { status: 204 });
     }
 
@@ -420,11 +542,13 @@ export const createMockPostgrest = (options: MockPostgrestOptions = {}) => {
       return handle(method, url, headers, (init?.body as string | undefined) ?? '');
     } catch (e) {
       if (e instanceof ParseError) return error(400, 'PGRST100', e.message);
+      if (e instanceof StatementError) return error(e.status, e.code, e.message);
       throw e;
     }
   };
 
   return {
+    /** The table, by `id`. Use {@link file}, {@link folder}, {@link put} and {@link drop} to address rows by key. */
     rows,
     fetch: fetchImpl,
     /** Every request the fake received, in order. */
@@ -433,6 +557,29 @@ export const createMockPostgrest = (options: MockPostgrestOptions = {}) => {
     /** Set a hook that can answer a request before the fake does (inject failures, simulate concurrent writers). */
     setBefore(hook: typeof before): void {
       before = hook;
+    },
+    /** The object row at `path`. */
+    file: (path: string): MockPostgrestRow | undefined => find('file', path),
+    /** The folder row at `path`. */
+    folder: (path: string): MockPostgrestRow | undefined => find('folder', path),
+    /**
+     * Write a row as another client would have, replacing the row with the
+     * same ("Type", "Path"). Skips the constraint checks, so a test can set up
+     * any state.
+     */
+    put(
+      row: Partial<MockPostgrestRow> & Pick<MockPostgrestRow, 'Parent' | 'Name' | 'Path' | 'Type'>,
+    ): MockPostgrestRow {
+      const existing = find(row.Type, row.Path);
+      const { ParentType: _generated, ...input } = { ...existing, ...row };
+      const written = toRow(input, undefined);
+      rows.set(written.id, written);
+      return written;
+    },
+    /** Delete a row as another client would have. */
+    drop(type: MockPostgrestRow['Type'], path: string): void {
+      const existing = find(type, path);
+      if (existing) rows.delete(existing.id);
     },
   };
 };

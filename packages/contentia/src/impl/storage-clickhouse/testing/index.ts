@@ -13,9 +13,13 @@ import { ClickHouseStorageRepository } from '../clickhouse-storage-repository.js
 // `{name:Type}` placeholders take their value from `param_<name>`, parsed
 // from ClickHouse's escaped text format: a raw tab or newline is an error,
 // `\N` is NULL. Tables behave as `ReplacingMergeTree(version)` ordered by
-// `(type, parent, name)`: `FINAL` keeps the highest version per key, the
-// last insert winning a tie. Errors use ClickHouse's HTTP statuses: 400 for
-// a syntax error, 404 for an unknown table, database or setting.
+// `(type, parent, name, rowId)`: `FINAL` keeps the highest version per key,
+// the last insert winning a tie. A lightweight DELETE whose WHERE is
+// `(columns) IN (tuples)` removes every matching row. Like one ClickHouse
+// node, a read sees every insert acknowledged before it. Settings travel as
+// URL parameters.
+// Errors use ClickHouse's HTTP statuses: 400 for a syntax error, 404 for an
+// unknown table, database or setting.
 // ---------------------------------------------------------------------------
 
 export const CLICKHOUSE_FAKE_URL = 'http://ch-mock.test:8123';
@@ -27,6 +31,7 @@ export interface ClickHouseFakeRow {
   parent: string;
   name: string;
   type: 'file' | 'folder';
+  rowId: string;
   extension: string;
   content: string;
   version: number;
@@ -56,6 +61,12 @@ export interface ClickHouseFakeOptions {
 
 export interface ClickHouseFake {
   readonly fetch: typeof fetch;
+  /**
+   * Awaited before each request is handled, after it is recorded. Return a
+   * response to answer it instead; delay to hold the request back, e.g. to
+   * let another client's request go first.
+   */
+  beforeRequest?: (request: ClickHouseFakeRequest) => Response | undefined | Promise<Response | undefined>;
   /** Every request, in order. */
   readonly requests: ClickHouseFakeRequest[];
   /** Physical rows, including versions a merge would collapse, optionally for one `path`. */
@@ -74,6 +85,19 @@ class FakeError extends Error {
 }
 
 const syntaxError = (sql: string) => new FakeError(400, `Code: 62. DB::Exception: Syntax error: ${sql.slice(0, 120)}`);
+
+/** The settings the fake accepts as URL parameters; any other is an unknown setting. */
+const KNOWN_SETTINGS = new Set([
+  'insert_quorum',
+  'insert_quorum_parallel',
+  'insert_quorum_timeout',
+  'select_sequential_consistency',
+  'async_insert',
+  'wait_for_async_insert',
+  'max_result_rows',
+  'result_overflow_mode',
+  'output_format_json_quote_64bit_integers',
+]);
 
 /** Parse a `param_<name>` value from ClickHouse's escaped text format. */
 const parseEscaped = (name: string, raw: string): string | null => {
@@ -129,7 +153,7 @@ export const createClickHouseFake = (options: ClickHouseFakeOptions = {}): Click
   const finalRows = (): ClickHouseFakeRow[] => {
     const latest = new Map<string, ClickHouseFakeRow>();
     for (const row of stored) {
-      const key = `${row.type}\0${row.parent}\0${row.name}`;
+      const key = `${row.type}\0${row.parent}\0${row.name}\0${row.rowId}`;
       const current = latest.get(key);
       // Later inserts come later in `stored`, so `>=` lets the last one win a tie.
       if (!current || row.version >= current.version) latest.set(key, row);
@@ -228,6 +252,7 @@ export const createClickHouseFake = (options: ClickHouseFakeOptions = {}): Click
         parent: String(raw['parent'] ?? ''),
         name: String(raw['name'] ?? ''),
         type: raw['type'] === 'folder' ? 'folder' : 'file',
+        rowId: String(raw['rowId'] ?? ''),
         extension: String(raw['extension'] ?? ''),
         content: String(raw['content'] ?? ''),
         version: (raw['version'] as number | undefined) ?? Date.now(),
@@ -238,31 +263,45 @@ export const createClickHouseFake = (options: ClickHouseFakeOptions = {}): Click
   };
 
   const remove = (sql: string) => {
-    const m = sql.match(/^DELETE FROM (\w+) WHERE \(type, path\) IN \((.+)\)(?: SETTINGS (.+))?$/);
+    const m = sql.match(/^DELETE FROM (\w+) WHERE \(([\w, ]+)\) IN \((.+)\)(?: SETTINGS (.+))?$/);
     if (!m) throw syntaxError(sql);
     checkTable(m[1]!);
-    for (const setting of (m[3] ?? '').split(', ').filter(Boolean)) {
+    for (const setting of (m[4] ?? '').split(', ').filter(Boolean)) {
       const name = setting.split(' = ')[0];
       if (name !== 'lightweight_deletes_sync' && name !== 'mutations_sync') {
         throw new FakeError(404, `Code: 115. DB::Exception: Unknown setting ${name}`);
       }
     }
-    const src = m[2]!;
-    const targets: Array<{ type: string, path: string }> = [];
+    const columns = m[2]!.split(', ');
+    for (const c of columns) {
+      if (!['path', 'parent', 'name', 'type', 'rowId'].includes(c)) {
+        throw new FakeError(404, `Code: 47. DB::Exception: Unknown identifier ${c}`);
+      }
+    }
+    const src = m[3]!;
+    const targets: string[][] = [];
     let i = 0;
     while (i < src.length) {
       if (src[i] !== '(') throw syntaxError(sql);
-      const type = readLiteral(src, i + 1);
-      if (src.slice(type.end, type.end + 2) !== ', ') throw syntaxError(sql);
-      const path = readLiteral(src, type.end + 2);
-      if (src[path.end] !== ')') throw syntaxError(sql);
-      targets.push({ type: type.value, path: path.value });
-      i = path.end + 1;
+      const values: string[] = [];
+      let at = i + 1;
+      for (let c = 0; c < columns.length; c += 1) {
+        if (c > 0) {
+          if (src.slice(at, at + 2) !== ', ') throw syntaxError(sql);
+          at += 2;
+        }
+        const literal = readLiteral(src, at);
+        values.push(literal.value);
+        at = literal.end;
+      }
+      if (src[at] !== ')') throw syntaxError(sql);
+      targets.push(values);
+      i = at + 1;
       if (src.slice(i, i + 2) === ', ') i += 2;
     }
     for (let j = stored.length - 1; j >= 0; j -= 1) {
-      const row = stored[j]!;
-      if (targets.some(t => t.type === row.type && t.path === row.path)) stored.splice(j, 1);
+      const row = stored[j]! as unknown as Cell;
+      if (targets.some(t => columns.every((c, k) => String(row[c]) === t[k]))) stored.splice(j, 1);
     }
   };
 
@@ -283,10 +322,19 @@ export const createClickHouseFake = (options: ClickHouseFakeOptions = {}): Click
       if (k.startsWith('param_')) params[k.slice(6)] = v;
     }
     const body = (init?.body as string | undefined) ?? '';
-    requests.push({ url, sql: rawSql, params, body });
+    const request = { url, sql: rawSql, params, body };
+    requests.push(request);
+
+    const answered = await fake.beforeRequest?.(request);
+    if (answered) return answered;
 
     const failure = failures.find(f => f.match(rawSql));
     if (failure) return new Response(failure.body, { status: failure.status });
+
+    for (const name of u.searchParams.keys()) {
+      if (name === 'database' || name === 'query' || name.startsWith('param_') || KNOWN_SETTINGS.has(name)) continue;
+      return new Response(`Code: 115. DB::Exception: Unknown setting ${name}`, { status: 404 });
+    }
 
     if (u.searchParams.get('database') !== database) {
       return new Response(`Code: 81. DB::Exception: Database ${u.searchParams.get('database')} does not exist`, {
@@ -319,7 +367,7 @@ export const createClickHouseFake = (options: ClickHouseFakeOptions = {}): Click
     }
   };
 
-  return {
+  const fake: ClickHouseFake = {
     fetch: fetchImpl,
     requests,
     physicalRows: path => stored.filter(row => path === undefined || row.path === path),
@@ -327,6 +375,7 @@ export const createClickHouseFake = (options: ClickHouseFakeOptions = {}): Click
       failures.push({ match, status, body });
     },
   };
+  return fake;
 };
 
 const serializerRegistry = {

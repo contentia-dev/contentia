@@ -95,10 +95,34 @@ any missing ancestors.
   object store such as [`contentia/storage/s3`](../storage-s3) and use Algolia as a searchable
   mirror.
 - **`revisionId`** is the record's `_revision`, a random token written with every write.
+  `updateObject` with a `metadata.revisionId` that is no longer current fails with
+  `VersionMismatchError`.
 - **Missing folders.** Listing a folder with no marker record returns `total: 0` with a recoverable
   `NotFoundError`.
 - **Capabilities.** Pagination is in-memory offset/page slicing after a natural-order sort. Cursor
   pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` reports how each write precondition holds up when two writers
+race. Every precondition is a lookup, then a queued write task, so a write that lands in between
+goes undetected:
+
+| Precondition | Value         | Why                                                                                     |
+| ------------ | ------------- | --------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `best-effort` | `createObject` gets the key under every registered extension, then PUTs the record.     |
+| `ifVersion`  | `best-effort` | `updateObject` compares the record's `_revision` with `metadata.revisionId`, then PUTs. |
+| `ifEmpty`    | `best-effort` | `removeAtoms` browses for one child of the folder, then DELETEs the folder marker.      |
+
+Algolia's PUT and DELETE take no condition. Its partial-update operation `IncrementFrom` is a
+compare-and-set on a numeric attribute. The repository doesn't use it, because:
+
+- A rejected update fails silently: the task reports no outcome, and Algolia notes that an ignored
+  operation may not show as `published`. The repository would have to poll the record instead.
+- The counter starts again at 1 when a record is deleted and created anew, so an update made from a
+  read of the old record would match the new one and overwrite it.
+- An object's `objectID` includes its extension, so a create under another extension is a different
+  record and no condition on one record covers it.
 
 ## Errors
 

@@ -60,6 +60,8 @@ CREATE TABLE contentia_storage (
   Extension TEXT,
   Content   TEXT,
   Revision  TEXT,
+  CreatedAt TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  UpdatedAt TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   UNIQUE (Type, Parent, Name)
 );
 CREATE INDEX contentia_storage_parent_idx ON contentia_storage (Parent);
@@ -68,7 +70,8 @@ CREATE INDEX contentia_storage_parent_idx ON contentia_storage (Parent);
 `Path` includes the extension (`notes/hello.md`); `Parent` and `Name` don't. The
 `(Type, Parent, Name)` constraint makes extension-free lookups an index lookup, and makes a second
 object with the same key fail even when it has another extension. `Revision` is a random value the
-repository writes with every change to an object.
+repository writes with every change to an object. `CreatedAt` and `UpdatedAt` are ISO 8601 UTC
+timestamps from the server's clock.
 
 ## Behaviour notes
 
@@ -81,8 +84,7 @@ repository writes with every change to an object.
   `COMMIT` didn't. It is applied completely or not at all. `LibSqlDataSource.batch` does the same
   for your own statements.
 - **Writes.** `createObject` inserts the object and a folder row for each missing ancestor in one
-  transaction; a concurrent create of the same key fails on the unique constraint with
-  `EntryAlreadyExistsError`. `updateObject` is an `UPDATE` of `Content` and `Revision`, and
+  transaction. `updateObject` is an `UPDATE` of `Content`, `Revision` and `UpdatedAt`, and
   `createOrUpdateObject` an `INSERT … ON CONFLICT(Path) DO UPDATE` with the ancestor folder rows.
   Each write reads the row back through `getObject`.
 - **Revisions.** `metadata.revisionId` is the row's `Revision`, which changes on every write. Pass
@@ -98,13 +100,25 @@ repository writes with every change to an object.
   after the other deletes of the call, so a folder can be removed together with its contents. The
   storage root, missing keys and non-empty folders are skipped with a recoverable `ForbiddenError`
   or `NotFoundError`; a key whose lookup fails is skipped with that error.
-- **Timestamps.** The table has no timestamp columns: `createdAt` and `updatedAt` are the time of
-  the read.
+- **Timestamps.** A new row takes `CreatedAt` and `UpdatedAt` from the column defaults. Every write
+  to an object sets `UpdatedAt` and keeps `CreatedAt`. `getFolder` reports a folder row's
+  timestamps; the root and a folder that exists only through its children have none.
 - **Transport.** Only the HTTP pipeline is used. Embedded replicas (which need `@libsql/client`) and
   hrana over WebSocket are not supported. Listings don't fetch `Content`; `sqld` rejects a response
   over its `--max-response-size` (10 MB by default) with an error rather than truncating it.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the `SELECT` results. Cursor
   pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares all three preconditions `enforced`. SQLite runs one
+write transaction at a time, and each check is part of the statement that writes:
+
+| Precondition | Value      | Why                                                                                                                                                                                                                                                      |
+| ------------ | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` | The object `INSERT` fails on `UNIQUE (Type, Parent, Name)`, whatever the extension, with `EntryAlreadyExistsError`. The ancestor folder rows are in the same transaction and are rolled back with it.                                                    |
+| `ifVersion`  | `enforced` | With `metadata.revisionId`, the `UPDATE` carries `AND Revision = ?`. A write that landed after the read leaves it matching no row, and it fails with `VersionMismatchError`.                                                                             |
+| `ifEmpty`    | `enforced` | The folder `DELETE` carries `AND NOT EXISTS (SELECT 1 … WHERE Parent = ?)`, and every object is inserted in one transaction with its folder rows. A child created at the same time either lands first, and the folder is kept, or re-creates the folder. |
 
 ## Errors
 

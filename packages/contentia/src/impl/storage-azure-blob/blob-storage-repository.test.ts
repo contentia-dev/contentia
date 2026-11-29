@@ -1,10 +1,20 @@
-import { ContentiaStream, ContentiaTask, NotFoundError, ServiceUnavailableError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InvalidData,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
+import type { StorageSerializerRegistry } from 'contentia/storage';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { azureContractCase, createMockBlobOps, type MockBlobOps } from './testing/index.js';
 
-import type { BlobOps } from './blob-datasource.js';
+import { type AzureContainerClientLike, azureContainerOps, type BlobOps } from './blob-datasource.js';
 import { AzureBlobStorageRepository } from './blob-storage-repository.js';
 
 // ---------------------------------------------------------------------------
@@ -17,19 +27,24 @@ beforeEach(() => {
   mock = createMockBlobOps();
 });
 
-const makeRepo = (basePath?: string, ops: BlobOps = mock.ops) =>
-  new AzureBlobStorageRepository({
-    ops,
-    basePath,
-    serializerRegistry: {
-      md: {
-        format: { mediaType: 'text/markdown' } as never,
-        serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
-        deserializeDocumentFileContents: async raw => ({ body: raw }),
-      },
-    },
-    defaultFileExtension: 'md',
-  });
+const markdown: StorageSerializerRegistry = {
+  md: {
+    format: { mediaType: 'text/markdown' } as never,
+    serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
+    deserializeDocumentFileContents: async raw => ({ body: raw }),
+  },
+};
+
+const json: StorageSerializerRegistry = {
+  json: {
+    format: { mediaType: 'application/json' } as never,
+    serializeDocumentFileContents: async content => JSON.stringify(content),
+    deserializeDocumentFileContents: async raw => JSON.parse(raw),
+  },
+};
+
+const makeRepo = (basePath?: string, ops: BlobOps = mock.ops, serializerRegistry = markdown) =>
+  new AzureBlobStorageRepository({ ops, basePath, serializerRegistry, defaultFileExtension: 'md' });
 
 const seed = (name: string, content = '') => {
   mock.store.set(name, {
@@ -164,8 +179,10 @@ describe('AzureBlobStorageRepository BlobOps abstraction', () => {
     // satisfying BlobOps proves the abstraction works. Make it explicit.
     const fakeOps: BlobOps = {
       exists: async () => false,
-      getProperties: async () => null,
-      download: async () => '',
+      download: async () => ({
+        content: '',
+        properties: { contentLength: 0, lastModified: new Date(), etag: '"x"' },
+      }),
       upload: async () => ({ contentLength: 0, lastModified: new Date(), etag: '"x"' }),
       delete: async () => undefined,
       async *listByHierarchy() {/* yields nothing */},
@@ -193,9 +210,6 @@ describe('AzureBlobStorageRepository lookup failures', () => {
   const failingOps = (): BlobOps => ({
     ...mock.ops,
     exists: async () => {
-      throw serverBusy();
-    },
-    getProperties: async () => {
       throw serverBusy();
     },
     listByHierarchy: () => ({
@@ -237,6 +251,161 @@ describe('AzureBlobStorageRepository lookup failures', () => {
     const removed = await ContentiaStream.runPromiseCollect(makeRepo(undefined, failingOps()).removeAtoms(['hello']));
     expect(removed.done).toEqual({ removed: 0, skipped: 1 });
     expect(removed.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+  });
+});
+
+describe('AzureBlobStorageRepository folders', () => {
+  it('removeAtoms removes a folder that holds only its .keep marker', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty']));
+    expect(removed.data).toEqual(['empty']);
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(mock.store.has('empty/.keep')).toBe(false);
+  });
+
+  it('removeAtoms refuses a folder with a blob in it, and keeps both', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    seed('notes/a.md', 'a');
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(mock.store.has('notes/.keep')).toBe(true);
+    expect(mock.store.has('notes/a.md')).toBe(true);
+  });
+});
+
+describe('AzureBlobStorageRepository under concurrent writers', () => {
+  it('declares ifAbsent enforced for one extension, best-effort for several', async () => {
+    const one = await ContentiaTask.runPromise(makeRepo().getCapabilities());
+    expect(one.writePreconditions).toMatchObject({
+      ifAbsent: 'enforced',
+      ifVersion: 'enforced',
+      ifEmpty: 'best-effort',
+    });
+    const two = await ContentiaTask.runPromise(
+      makeRepo(undefined, mock.ops, { ...markdown, ...json }).getCapabilities(),
+    );
+    expect(two.writePreconditions).toMatchObject({
+      ifAbsent: 'best-effort',
+      ifVersion: 'enforced',
+      ifEmpty: 'best-effort',
+    });
+  });
+
+  it('ifAbsent: a create that lands after the existence probe makes this create fail', async () => {
+    mock.beforeNextUpload(async () => {
+      await ContentiaTask.runPromise(
+        makeRepo().createObject({ type: 'object', key: 'race', content: { body: 'rival' } }),
+      );
+    });
+
+    const error = await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'race', content: { body: 'mine' } }),
+    ).catch(e => e);
+
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+    expect(mock.store.get('race.md')?.content).toBe('rival');
+  });
+
+  it('ifVersion: an update that lands after the caller read the blob makes this update fail', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'race', content: { body: 'v1' } }),
+    );
+    const base = created.metadata?.revisionId;
+    mock.beforeNextUpload(async () => {
+      await ContentiaTask.runPromise(
+        makeRepo().updateObject({ key: 'race', content: { body: 'rival' }, metadata: { revisionId: base } }),
+      );
+    });
+
+    const error = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'race', content: { body: 'mine' }, metadata: { revisionId: base } }),
+    ).catch(e => e);
+
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(mock.store.get('race.md')?.content).toBe('rival');
+  });
+
+  it('getObject reports the ETag of the content it read, even when a write lands mid-read', async () => {
+    seed('hello.md', 'v1');
+    // A write between the existence probe and the download.
+    const ops: BlobOps = {
+      ...mock.ops,
+      exists: async name => {
+        const found = await mock.ops.exists(name);
+        if (found) await mock.ops.upload(name, 'v2', 'text/markdown');
+        return found;
+      },
+    };
+
+    const object = await ContentiaTask.runPromise(makeRepo(undefined, ops).getObject('hello'));
+    expect(object.content).toEqual({ body: 'v2' });
+    expect(object.metadata?.revisionId).toBe(mock.store.get('hello.md')?.etag);
+  });
+});
+
+describe('azureContainerOps', () => {
+  const containerClient = (
+    download: () => ReturnType<ReturnType<AzureContainerClientLike['getBlobClient']>['download']>,
+    uploads: unknown[] = [],
+  ): AzureContainerClientLike => ({
+    getBlobClient: () => ({ exists: async () => true, download, deleteIfExists: async () => undefined }),
+    getBlockBlobClient: () => ({
+      upload: async (_body, _length, options) => {
+        uploads.push(options);
+        return { etag: '"uploaded"', lastModified: new Date('2026-05-02') };
+      },
+    }),
+    listBlobsByHierarchy: async function*() {/* yields nothing */},
+  });
+
+  it('download takes the ETag and timestamps from the download response itself', async () => {
+    const ops = azureContainerOps(containerClient(async () => ({
+      blobBody: Promise.resolve(new Blob(['hello'])),
+      etag: '"from-download"',
+      lastModified: new Date('2026-05-01'),
+      contentLength: 5,
+      contentType: 'text/markdown',
+    })));
+
+    expect(await ops.download('hello.md')).toEqual({
+      content: 'hello',
+      properties: {
+        etag: '"from-download"',
+        lastModified: new Date('2026-05-01'),
+        contentLength: 5,
+        contentType: 'text/markdown',
+      },
+    });
+  });
+
+  it('upload passes its conditions to the SDK', async () => {
+    const uploads: unknown[] = [];
+    const ops = azureContainerOps(containerClient(async () => ({}), uploads));
+    await ops.upload('a.md', 'x', 'text/markdown', { ifNoneMatch: '*' });
+    await ops.upload('a.md', 'y', 'text/markdown');
+    expect(uploads).toEqual([
+      { blobHTTPHeaders: { blobContentType: 'text/markdown' }, conditions: { ifNoneMatch: '*' } },
+      { blobHTTPHeaders: { blobContentType: 'text/markdown' } },
+    ]);
+  });
+});
+
+describe('AzureBlobStorageRepository stored content', () => {
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    mock.store.set('broken.json', {
+      content: '{not json',
+      contentType: 'application/json',
+      lastModified: new Date('2026-05-01'),
+      etag: '"broken"',
+    });
+    const error = await ContentiaTask.runPromise(makeRepo(undefined, mock.ops, json).getObject('broken')).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidData);
   });
 });
 

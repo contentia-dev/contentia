@@ -2,14 +2,16 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
+  ConflictError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import {
   applyPagination,
@@ -20,6 +22,7 @@ import {
   CompatibilityDate,
   compileIgnoreList,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   type Folder,
   type FolderCreate,
@@ -28,8 +31,8 @@ import {
   type ListAtomsOptions,
   pathCombine,
   type RemoveAtomsDone,
+  serializeStorageContent,
   type StorageObject,
-  type StorageObjectContent,
   type StorageObjectCreate,
   type StorageObjectUpdate,
   StorageRepository,
@@ -59,6 +62,9 @@ const DEFAULT_IGNORE_LIST = [
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
 
+/** How often a guarded write reruns when Bitbucket reports that the branch moved under it. */
+const MAX_COMMIT_ATTEMPTS = 5;
+
 /**
  * A {@link StorageRepository} backed by a Bitbucket Cloud repository.
  * Closes the git-platform triumvirate alongside `contentia/storage-github` and
@@ -70,6 +76,11 @@ const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, C
  * commit) is a thin layer above `dataSource.commit({...})`. The current
  * repository surface stays one-file-at-a-time for API parity with the
  * other git platforms.
+ *
+ * `createObject`, `updateObject` and `removeAtoms` check their precondition
+ * against a fixed head commit and commit with that commit as the parent;
+ * Bitbucket refuses the commit when the branch moved in between, and the
+ * write reruns on the new head.
  */
 export class BitbucketStorageRepository extends StorageRepository {
   private readonly dataSource: BitbucketDataSource;
@@ -118,14 +129,15 @@ export class BitbucketStorageRepository extends StorageRepository {
     return path;
   }
 
-  /** Try each registered extension and return the first that exists on the branch. */
+  /** Try each registered extension and return the first that exists at `ref` (default: the branch). */
   private async resolvePathWithExtension(
     key: string,
+    ref?: string,
   ): Promise<ContentiaResult<{ path: string, extension: string } | null>> {
     const base = this.stripExtension(key);
     const probes = await Promise.all(
       this.availableExtensions.map(async ext => {
-        const meta = await this.dataSource.getFileMeta(`${base}.${ext}`);
+        const meta = await this.dataSource.getFileMeta(`${base}.${ext}`, ref);
         return { ext, meta };
       }),
     );
@@ -138,28 +150,23 @@ export class BitbucketStorageRepository extends StorageRepository {
     return Result.succeed(null);
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
+  /**
+   * Run `attempt` against the current head commit; `attempt` commits with that head
+   * as its parent. When Bitbucket refuses the commit because the branch moved, rerun
+   * on the new head, so the precondition is always checked on the tree the commit
+   * replaces.
+   */
+  private atHead<A>(attempt: (head: string) => Effect.Effect<A, ContentiaError>): Effect.Effect<A, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      for (let attempts = 1;; attempts += 1) {
+        const head = yield* liftResult(this.dataSource.getBranchHead());
+        const result = yield* Effect.result(attempt(head));
+        if (Result.isSuccess(result)) return result.success;
+        if (!(result.failure instanceof ConflictError) || attempts >= MAX_COMMIT_ATTEMPTS) {
+          return yield* Effect.fail(result.failure);
+        }
+      }
+    });
   }
 
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
@@ -169,83 +176,125 @@ export class BitbucketStorageRepository extends StorageRepository {
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         }
-        const [meta, raw] = yield* Effect.all(
+        const [meta, file] = yield* Effect.all(
           [
             liftResult(this.dataSource.getFileMeta(resolved.path)),
             liftResult(this.dataSource.getFileContents(resolved.path)),
           ],
           { concurrency: 2 },
         );
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, raw));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw: file.content,
+        });
         return {
           type: 'object',
           key: this.stripExtension(resolved.path),
           createdAt: meta?.createdAt?.toISOString(),
           updatedAt: meta?.updatedAt?.toISOString(),
           content,
-          metadata: { extension: resolved.extension, revisionId: meta?.commit },
+          // The git blob sha of the bytes returned, so the revision changes exactly when the content does.
+          metadata: { extension: resolved.extension, revisionId: file.sha },
         } satisfies StorageObject;
       })
     );
   }
 
   createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
         }
-        const existing = yield* liftResult(this.resolvePathWithExtension(create.key));
-        if (existing) {
-          return yield* Effect.fail(
-            new EntryAlreadyExistsError(
-              `An object with key "${create.key}" already exists with extension .${existing.extension}`,
-            ),
-          );
-        }
         const ext = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(ext, create.content));
         const path = `${this.stripExtension(create.key)}.${ext}`;
-        yield* liftResult(
-          this.dataSource.createOrUpdate(path, serialized, {
-            commitMessage: `Create ${path}`,
-            author: this.commitAuthor,
-          }),
+        yield* this.atHead(head =>
+          Effect.gen({ self: this }, function*() {
+            const existing = yield* liftResult(this.resolvePathWithExtension(create.key, head));
+            if (existing) {
+              return yield* Effect.fail(
+                new EntryAlreadyExistsError(
+                  `An object with key "${create.key}" already exists with extension .${existing.extension}`,
+                ),
+              );
+            }
+            const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+              key: create.key,
+              extension: ext,
+              content: create.content,
+            });
+            yield* liftResult(
+              this.dataSource.createOrUpdate(path, serialized, {
+                commitMessage: `Create ${path}`,
+                author: this.commitAuthor,
+                parent: head,
+              }),
+            );
+          })
         );
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
+  /**
+   * With `metadata.revisionId` (the git blob sha from an earlier read), the file at the
+   * head is compared with it before the guarded commit; a mismatch fails with
+   * `VersionMismatchError`. Without it, the last write wins.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const resolved = yield* liftResult(this.resolvePathWithExtension(update.key));
-        if (!resolved) {
-          return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
-        }
-        if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(resolved.extension, update.content!));
-          yield* liftResult(
-            this.dataSource.createOrUpdate(resolved.path, serialized, {
-              commitMessage: `Update ${resolved.path}`,
-              author: this.commitAuthor,
-            }),
-          );
-        }
-        return yield* ContentiaTask.runValue(this.getObject(update.key));
+        yield* this.atHead(head =>
+          Effect.gen({ self: this }, function*() {
+            const resolved = yield* liftResult(this.resolvePathWithExtension(update.key, head));
+            if (!resolved) {
+              return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
+            }
+            if (!update.content) return;
+            const expected = update.metadata?.revisionId;
+            if (expected) {
+              const current = yield* liftResult(this.dataSource.getFileContents(resolved.path, head));
+              if (current.sha !== expected) {
+                return yield* Effect.fail(
+                  new VersionMismatchError(
+                    `Conflict writing ${resolved.path}: someone else modified the file since you last viewed it.`,
+                  ),
+                );
+              }
+            }
+            const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+              key: update.key,
+              extension: resolved.extension,
+              content: update.content,
+            });
+            yield* liftResult(
+              this.dataSource.createOrUpdate(resolved.path, serialized, {
+                commitMessage: `Update ${resolved.path}`,
+                author: this.commitAuthor,
+                parent: head,
+              }),
+            );
+          })
+        );
+        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
   }
 
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const existing = yield* liftResult(this.resolvePathWithExtension(create.key));
         const ext = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const path = existing?.path ?? `${this.stripExtension(create.key)}.${ext}`;
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(ext, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension: ext,
+            content: create.content,
+          })
           : '';
         yield* liftResult(
           this.dataSource.createOrUpdate(path, serialized, {
@@ -253,7 +302,7 @@ export class BitbucketStorageRepository extends StorageRepository {
             author: this.commitAuthor,
           }),
         );
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
@@ -378,29 +427,19 @@ export class BitbucketStorageRepository extends StorageRepository {
     });
   }
 
+  /**
+   * Removes objects, and folders that hold nothing but their `.keep` marker. A folder
+   * with anything else in it is refused with a recoverable `ForbiddenError`. The
+   * folder is listed at the head the delete commits on, so a file added in between
+   * makes Bitbucket refuse the delete and the check runs again.
+   */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
         let removed = 0;
         let skipped = 0;
         for (const key of keys) {
-          const resolved = yield* Effect.result(liftResult(this.resolvePathWithExtension(key)));
-          if (Result.isFailure(resolved)) {
-            yield* emit.recoverableError(resolved.failure);
-            skipped += 1;
-            continue;
-          }
-          if (!resolved.success) {
-            yield* emit.recoverableError(new NotFoundError(`No object found at key "${key}"`));
-            skipped += 1;
-            continue;
-          }
-          const deleted = yield* Effect.result(liftResult(
-            this.dataSource.deleteFile(resolved.success.path, {
-              commitMessage: `Delete ${resolved.success.path}`,
-              author: this.commitAuthor,
-            }),
-          ));
+          const deleted = yield* Effect.result(this.atHead(head => this.removeAt(key, head)));
           if (Result.isFailure(deleted)) {
             yield* emit.recoverableError(deleted.failure);
             skipped += 1;
@@ -412,6 +451,36 @@ export class BitbucketStorageRepository extends StorageRepository {
         return { removed, skipped };
       })
     );
+  }
+
+  /** Delete the object at `key`, or the empty folder's `.keep`, as they are at `head`. */
+  private removeAt(key: string, head: string): Effect.Effect<void, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const resolved = yield* liftResult(this.resolvePathWithExtension(key, head));
+      let target = resolved?.path;
+      if (!target) {
+        const listing = yield* Effect.result(liftResult(this.dataSource.listDirectory(key, head)));
+        if (Result.isFailure(listing)) {
+          return yield* Effect.fail(
+            listing.failure instanceof NotFoundError
+              ? new NotFoundError(`No object found at key "${key}"`)
+              : listing.failure,
+          );
+        }
+        const keepPath = pathCombine(key, '.keep');
+        if (listing.success.length !== 1 || listing.success[0].path !== keepPath) {
+          return yield* Effect.fail(new ForbiddenError(`Folder "${key}" is not empty`));
+        }
+        target = keepPath;
+      }
+      yield* liftResult(
+        this.dataSource.deleteFile(target, {
+          commitMessage: `Delete ${target}`,
+          author: this.commitAuthor,
+          parent: head,
+        }),
+      );
+    });
   }
 
   getCapabilities(): ContentiaTask.ContentiaTask<Capabilities> {
@@ -428,6 +497,14 @@ export class BitbucketStorageRepository extends StorageRepository {
         supported: true,
         description: 'In-memory slicing over the Bitbucket tree listing; cursor pagination is not exposed.',
         styles: { offset: true, page: true, cursor: false },
+      },
+      writePreconditions: {
+        description: 'createObject, updateObject and removeAtoms check the key, revisionId or folder at a head commit, '
+          + 'then commit with that head as the parent. Bitbucket refuses the commit with a 409 when the branch moved, '
+          + 'and the write reruns on the new head. The revisionId is the git blob sha of the content.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
       },
     });
   }

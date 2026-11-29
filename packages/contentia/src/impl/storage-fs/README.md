@@ -51,7 +51,8 @@ const post = await repo.getObject('posts/hello-world');
   under any registered extension.
 - **Deletes.** `removeAtoms` resolves each key to its on-disk path (trying each registered extension
   in turn) before deleting, so `releases/v1.2-notes` isn't misparsed as having a `.2-notes`
-  extension.
+  extension. Files go to the OS trash, or are deleted when no trash is available. Only empty folders
+  are removed; a folder with anything in it is skipped with a recoverable `ForbiddenError`.
 - **Live change notifications.** `subscribeChanges` lazily starts a single recursive `fs.watch` on
   `rootDirectory`, shared by all subscribers. Emissions are debounced (50ms) and coalesced by key,
   so a burst of writes to one file yields a single change event; a rename surfaces as a delete of
@@ -68,6 +69,19 @@ const post = await repo.getObject('posts/hello-world');
   WebDAV, `storage-r2`/`storage-s3`, `storage-web`, and `storage-web-fs`; the silent
   `listAtomSummaries` matches `contentia/storage-github`, `storage-drizzle`, and
   `storage-github-cdn` (which are silent on both methods). See LCMS-1004.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value                                                             | Why                                                                                                                                                                                                                                                  |
+| ------------ | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` with one registered extension, otherwise `best-effort` | `createObject` opens the file with the exclusive-create flag (`wx`), so of two racing creates of the same file, one fails. A key can be stored under any registered extension, and two creates that pick different extensions write different files. |
+| `ifVersion`  | `best-effort`                                                     | `metadata.revisionId` is a SHA-256 of the file. `updateObject` compares it with the file on disk right before writing, but the filesystem has no compare-and-swap, so a write between the two steps goes undetected.                                 |
+| `ifEmpty`    | `enforced`                                                        | `removeAtoms` deletes a folder with `rmdir`, which fails on a non-empty directory. Files the ignore list hides (`.keep`, `.DS_Store`, ...) don't count as content and are deleted with the folder.                                                   |
+
+The declaration assumes a local file system. Node's `fs` docs note that the exclusive-create flag
+might not work on a network file system; on one that ignores it, `ifAbsent` is only best-effort.
 
 ## Testing
 

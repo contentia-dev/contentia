@@ -67,6 +67,7 @@ delete predicates; the content is a field:
 | `extension`    | tag   | file extension (files only)                         |
 | `content`      | field | serialized content as a JSON string (files only)    |
 | `revision`     | field | random token, new on every write                    |
+| `createdAt`    | field | creation time, on every point after the first       |
 | `_time`        | time  | write time                                          |
 
 InfluxDB rejects empty tag values, so the root's `parent` is `/`, and folders carry no `extension`
@@ -85,10 +86,12 @@ exported from the subpath as well. Requests authenticate with `Authorization: To
   the bucket until the entry is deleted or expires. Concurrent writes to the same entry produce two
   points and the later one wins on read. Two writes to the same entry in the same millisecond land
   on the same timestamp, and InfluxDB keeps the newer field values.
-- **Timestamps and revisions.** `createdAt` and `updatedAt` are both the `_time` of the latest
-  point, so `createdAt` moves on every update. Timestamps are written as nanosecond strings from
-  `Date.now()`, so they have millisecond resolution. `metadata.revisionId` is the point's `revision`
-  field, so it changes on every write even within one millisecond.
+- **Timestamps and revisions.** `updatedAt` is the `_time` of the latest point. `createdAt` is the
+  `_time` of the first point: every later write carries it forward in a `createdAt` field, so it
+  stays put across updates. Timestamps are written as nanosecond strings from `Date.now()`, so they
+  have millisecond resolution. `metadata.revisionId` is the point's `revision` field, so it changes
+  on every write even within one millisecond. `updateObject` with a `metadata.revisionId` that is no
+  longer current fails with `VersionMismatchError`.
 - **Folders.** Creating an object or a folder also writes a folder point for every ancestor that
   doesn't have one, so `a/b/leaf` makes `a` and `a/b` show up in listings and `getFolder`.
   `createFolder` on an existing folder writes nothing. Listing a folder that doesn't exist completes
@@ -103,6 +106,18 @@ exported from the subpath as well. Requests authenticate with `Authorization: To
 - **Capabilities.** Pagination is in-memory offset/page slicing over the query result. Cursor
   pagination and `subscribeChanges` are not supported.
 
+## Concurrent writes
+
+`getCapabilities().writePreconditions` reports how each write precondition holds up when two writers
+race. InfluxDB writes and deletes points with no condition on what is stored, so every precondition
+is a Flux query, then a write or delete, and a write that lands in between goes undetected:
+
+| Precondition | Value         | Why                                                                                                           |
+| ------------ | ------------- | ------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `best-effort` | `createObject` queries for the entry, then writes its first point.                                            |
+| `ifVersion`  | `best-effort` | `updateObject` compares the latest point's `revision` with `metadata.revisionId`, then writes the next point. |
+| `ifEmpty`    | `best-effort` | `removeAtoms` queries for anything with the folder as its `parent`, then deletes the folder's series.         |
+
 ## Errors
 
 | InfluxDB response                                  | Error                     |
@@ -115,6 +130,7 @@ exported from the subpath as well. Requests authenticate with `Authorization: To
 | 5xx                                                | `ServiceUnavailableError` |
 | other non-2xx                                      | `InternalError`           |
 | unparseable CSV body, or an `error` table in a 200 | `InternalError`           |
+| stored `content` that doesn't decode or parse      | `InvalidData`             |
 | a point line protocol can't carry                  | `BadRequestError`         |
 
 `getObject`, `getFolder` and `getAtom` fail with `NotFoundError` only when nothing exists at the

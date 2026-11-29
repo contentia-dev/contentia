@@ -1,7 +1,10 @@
+import * as Result from 'effect/Result';
+
 import {
   AuthenticationError,
   ContentiaStream,
   ContentiaTask,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
   InvalidData,
@@ -18,6 +21,7 @@ import {
   clickhouseContractCase,
   type ClickHouseFake,
   type ClickHouseFakeOptions,
+  type ClickHouseFakeRequest,
   createClickHouseFake,
 } from './testing/index.js';
 
@@ -286,6 +290,125 @@ describe('ClickHouseStorageRepository folders', () => {
   });
 });
 
+describe('ClickHouseStorageRepository concurrent creates', () => {
+  const isInsert = (r: ClickHouseFakeRequest) => r.sql.startsWith('INSERT');
+  const isVerify = (r: ClickHouseFakeRequest) => r.sql.trimStart().startsWith('SELECT rowId');
+  const isLookup = (r: ClickHouseFakeRequest) => r.sql.includes('ORDER BY createdAt, rowId');
+
+  /** A promise and the function that resolves it. */
+  const signal = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(r => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  const createTask = (repo: ClickHouseStorageRepository, body: string) =>
+    ContentiaTask.runPromiseResult(repo.createObject({ type: 'object', key: 'notes/race', content: { body } }));
+
+  it('ifAbsent: two creates that both insert before either verifies both fail, and leave nothing', async () => {
+    // Hold each INSERT until both creates have sent theirs: both lookups found nothing.
+    const bothInserting = signal();
+    let inserts = 0;
+    fake.beforeRequest = async request => {
+      if (!isInsert(request)) return undefined;
+      inserts += 1;
+      if (inserts === 2) bothInserting.resolve();
+      await bothInserting.promise;
+      return undefined;
+    };
+    const [a, b] = await Promise.all([createTask(makeRepo(), 'a'), createTask(makeRepo(), 'b')]);
+    expect(sqlOf('INSERT')).toHaveLength(2);
+    for (const result of [a, b]) {
+      expect(Result.isFailure(result) && result.failure).toBeInstanceOf(EntryAlreadyExistsError);
+    }
+    expect(fake.physicalRows('notes/race.md')).toHaveLength(0);
+    expect(await failure(ContentiaTask.runPromise(makeRepo().getObject('notes/race')))).toBeInstanceOf(NotFoundError);
+  });
+
+  it('ifAbsent: a create that verifies before the other inserts wins; the other removes its row', async () => {
+    const bothLookedUp = signal();
+    const firstDone = signal();
+    let lookups = 0;
+    fake.beforeRequest = async request => {
+      if (isLookup(request) && ++lookups === 2) bothLookedUp.resolve();
+      if (isInsert(request) && request.body.includes('"content":"first"')) await bothLookedUp.promise;
+      if (isInsert(request) && request.body.includes('"content":"second"')) await firstDone.promise;
+      return undefined;
+    };
+    const first = createTask(makeRepo(), 'first').finally(firstDone.resolve);
+    const [a, b] = await Promise.all([first, createTask(makeRepo(), 'second')]);
+    expect(Result.isSuccess(a) && a.success.content).toEqual({ body: 'first' });
+    expect(Result.isFailure(b) && b.failure).toBeInstanceOf(EntryAlreadyExistsError);
+    expect(fake.physicalRows('notes/race.md').map(r => r.content)).toEqual(['first']);
+    const fetched = await ContentiaTask.runPromise(makeRepo().getObject('notes/race'));
+    expect(fetched.content).toEqual({ body: 'first' });
+  });
+
+  it('readers that find two live rows for a key all pick the same one, and list the key once', async () => {
+    const rows = [
+      { rowId: 'b', createdAt: '2026-01-01T00:00:02.000Z', content: 'later' },
+      { rowId: 'a', createdAt: '2026-01-01T00:00:01.000Z', content: 'earlier' },
+    ].map(r => ({ path: 'race.md', parent: '', name: 'race', type: 'file', extension: 'md', version: 1, ...r }));
+    for (const order of [rows, [...rows].reverse()]) {
+      fake = newFake();
+      const ds = new ClickHouseDataSource({
+        url: API,
+        database: DATABASE,
+        auth: { basic: { username: USER, password: PASS } },
+        fetch: fake.fetch,
+      });
+      for (const row of order) await ds.insertRows('contentia_storage', [row]);
+      const repo = makeRepo();
+      expect((await ContentiaTask.runPromise(repo.getObject('race'))).content).toEqual({ body: 'earlier' });
+      const listed = await ContentiaStream.runPromiseCollect(
+        repo.listAtomSummaries('', { depth: 1, pagination: PAGE }),
+      );
+      expect(listed.data).toEqual([{ type: 'object-summary', key: 'race' }]);
+    }
+  });
+
+  it('a create that cannot read back its own row fails instead of guessing, and removes it', async () => {
+    fake.beforeRequest = request => isVerify(request) ? new Response('', { status: 200 }) : undefined;
+    const error = await failure(
+      ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'x', content: { body: 'a' } })),
+    );
+    expect(error).toBeInstanceOf(InternalError);
+    expect(sqlOf('DELETE')).toHaveLength(1);
+    expect(fake.physicalRows('x.md')).toHaveLength(0);
+  });
+});
+
+describe('ClickHouseDataSource settings', () => {
+  it('sends settings as URL parameters on every statement', async () => {
+    const ds = new ClickHouseDataSource({
+      url: API,
+      database: DATABASE,
+      auth: { basic: { username: USER, password: PASS } },
+      settings: { insert_quorum: 'auto', select_sequential_consistency: 1 },
+      fetch: fake.fetch,
+    });
+    const repo = new ClickHouseStorageRepository({
+      dataSource: ds,
+      serializerRegistry: serializerRegistry as never,
+      defaultFileExtension: 'md',
+    });
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'x', content: { body: 'a' } }));
+    for (const request of fake.requests) {
+      const url = new URL(request.url);
+      expect(url.searchParams.get('insert_quorum')).toBe('auto');
+      expect(url.searchParams.get('select_sequential_consistency')).toBe('1');
+    }
+  });
+
+  it('refuses a setting that would replace the query, the database or a parameter', () => {
+    for (const name of ['query', 'database', 'param_x']) {
+      expect(() => new ClickHouseDataSource({ url: API, settings: { [name]: 'x' } })).toThrow(InternalError);
+    }
+  });
+});
+
 describe('ClickHouseStorageRepository revisions', () => {
   it('updateObject in the same millisecond still reports a new revisionId', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
@@ -373,7 +496,7 @@ describe('ClickHouseStorageRepository lookup failures', () => {
 });
 
 describe('ClickHouseStorageRepository removeAtoms', () => {
-  it('uses one lightweight DELETE with a (type, path) IN-list and lightweight_deletes_sync', async () => {
+  it('uses one lightweight DELETE with a (type, parent, name) IN-list and lightweight_deletes_sync', async () => {
     const repo = makeRepo();
     for (const k of ['a', 'b', 'c']) {
       await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: `notes/${k}`, content: { body: k } }));
@@ -383,7 +506,7 @@ describe('ClickHouseStorageRepository removeAtoms', () => {
     expect([...removed.data].sort()).toEqual(['notes/a', 'notes/b', 'notes/c']);
     expect(sqlOf('DELETE')).toHaveLength(1);
     expect(lastSql()).toContain('SETTINGS lightweight_deletes_sync = 2');
-    expect(lastSql()).toMatch(/\(type, path\) IN \(/);
+    expect(lastSql()).toMatch(/\(type, parent, name\) IN \(/);
     expect(fake.physicalRows().filter(r => r.type === 'file')).toHaveLength(0);
   });
 

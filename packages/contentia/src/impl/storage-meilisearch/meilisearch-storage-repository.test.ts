@@ -1,4 +1,12 @@
-import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError, ServiceUnavailableError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  InvalidData,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -360,5 +368,50 @@ describe('MeiliStorageRepository lookup failures', () => {
     const removed = await ContentiaStream.runPromiseCollect(makeRepo(unavailable).removeAtoms(['notes/a']));
     expect(removed.done).toEqual({ removed: 0, skipped: 1 });
     expect(removed.recoverableErrors[0]).toBeInstanceOf(ServiceUnavailableError);
+  });
+});
+
+describe('MeiliStorageRepository write preconditions', () => {
+  it('declares every precondition best-effort: Meilisearch has no conditional write', async () => {
+    const { writePreconditions } = await ContentiaTask.runPromise(makeRepo().getCapabilities());
+    expect(writePreconditions).toMatchObject({
+      ifAbsent: 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'best-effort',
+    });
+  });
+
+  it('updateObject with a stale revisionId fails without writing', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    mock.calls.upsert = 0;
+
+    const error = await ContentiaTask.runPromise(
+      repo.updateObject({
+        key: 'notes/x',
+        content: { body: 'c' },
+        metadata: { revisionId: created.metadata?.revisionId },
+      }),
+    ).catch(e => e);
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(mock.calls.upsert).toBe(0);
+    expect(docAt('notes/x.md')?.content).toBe('b');
+  });
+});
+
+describe('MeiliStorageRepository stored content', () => {
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/broken', content: { a: 1 }, metadata: { extension: 'json' } }),
+    );
+    const stored = docAt('notes/broken.json')!;
+    mock.indexes.get(INDEX)!.documents.set(stored.id, { ...stored, content: '{not json' });
+
+    const error = await ContentiaTask.runPromise(repo.getObject('notes/broken')).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidData);
   });
 });

@@ -14,7 +14,9 @@ import { VercelBlobStorageRepository } from '../vercel-blob-storage-repository.j
 //   GET  <cdn>/<pathname>                     public read, no auth
 //
 // - An upload without `x-add-random-suffix: 0` gets a random suffix, and one
-//   without `x-allow-overwrite: 1` fails if the pathname exists.
+//   without `x-allow-overwrite: 1` fails if the pathname exists. One with
+//   `x-if-match` fails with `precondition_failed` unless the blob exists with
+//   that ETag.
 // - Every upload gets a new ETag and upload time; the URL stays the same.
 // - Errors are `{error: {code, message}}`, as the SDK expects.
 //
@@ -129,6 +131,11 @@ export const createVercelBlobFake = (): VercelBlobFake => {
           'bad_request',
           'This blob already exists, use `allowOverwrite: true` if you want to overwrite it.',
         );
+      }
+      // A blob that is missing has no ETag, so it can't match either.
+      const ifMatch = headers['x-if-match'];
+      if (ifMatch !== undefined && store.get(pathname)?.etag !== ifMatch) {
+        return blobError(412, 'precondition_failed', 'Precondition failed: ETag mismatch.');
       }
       const raw = init?.body;
       const body = typeof raw === 'string' ? raw : raw instanceof Uint8Array ? new TextDecoder().decode(raw) : '';

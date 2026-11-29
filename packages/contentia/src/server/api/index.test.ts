@@ -781,6 +781,12 @@ const makeStorageCaps = (): Capabilities => ({
   fileExtensions: { supported: false, description: 'none' },
   pagination: { supported: false, description: 'none' },
   changes: { supported: false, description: 'none' },
+  writePreconditions: {
+    description: 'none',
+    ifAbsent: 'best-effort',
+    ifVersion: 'unsupported',
+    ifEmpty: 'best-effort',
+  },
 });
 
 const makeDocumentsCaps = (): DocumentsCapabilities => ({

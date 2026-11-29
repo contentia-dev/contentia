@@ -2,7 +2,6 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -21,7 +20,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +30,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
   unsupportedChanges,
 } from 'contentia/storage';
@@ -122,30 +122,6 @@ export class DdbStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   private stripExtension(name: string): string {
     for (const ext of this.availableExtensions) {
       if (name.endsWith(`.${ext}`)) return name.slice(0, -(ext.length + 1));
@@ -167,7 +143,11 @@ export class DdbStorageRepository extends StorageRepository {
         if (!found || !found.item.content) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         }
-        const content = yield* Effect.promise(() => this.deserialize(found.extension, found.item.content!));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: found.extension,
+          raw: found.item.content,
+        });
         return {
           type: 'object',
           key,
@@ -232,8 +212,22 @@ export class DdbStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
-        yield* liftResult(this.dataSource.putFile(parent, `${name}.${extension}`, serialized, extension));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
+        // The probe above can't see a create that lands after it; the write's
+        // own condition can, under every registered extension.
+        const siblings = this.availableExtensions.filter(ext => ext !== extension).map(ext => `${name}.${ext}`);
+        yield* liftResult(this.dataSource.putFile({
+          parentKey: parent,
+          name: `${name}.${extension}`,
+          content: serialized,
+          extension,
+          createdAt: new Date().toISOString(),
+          condition: { kind: 'absent', siblings },
+        }));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -248,8 +242,22 @@ export class DdbStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
-          yield* liftResult(this.dataSource.putFile(parent, existing.item.name, serialized, existing.extension));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension,
+            content: update.content,
+          });
+          const revisionId = update.metadata?.revisionId;
+          yield* liftResult(this.dataSource.putFile({
+            parentKey: parent,
+            name: existing.item.name,
+            content: serialized,
+            extension: existing.extension,
+            createdAt: existing.item.createdAt,
+            // Without a revisionId the last write wins, but a row removed
+            // since the read is not written back.
+            condition: revisionId === undefined ? { kind: 'exists' } : { kind: 'revision', etag: revisionId },
+          }));
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -263,9 +271,20 @@ export class DdbStorageRepository extends StorageRepository {
         const existing = yield* liftResult(this.dataSource.findFile(parent, name));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
-        yield* liftResult(this.dataSource.putFile(parent, `${name}.${extension}`, serialized, extension));
+        yield* liftResult(this.dataSource.putFile({
+          parentKey: parent,
+          name: `${name}.${extension}`,
+          content: serialized,
+          extension,
+          createdAt: existing?.item.createdAt ?? new Date().toISOString(),
+          condition: { kind: 'none' },
+        }));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -437,6 +456,15 @@ export class DdbStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject and updateObject are conditional writes: a ConditionExpression on the row, '
+          + 'and for a key that could exist under another registered extension, a TransactWriteItems that '
+          + 'also checks those rows. removeAtoms lists a folder, then deletes it: no DynamoDB condition '
+          + 'can require a partition to be empty.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

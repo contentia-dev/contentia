@@ -3,7 +3,7 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  ContentiaError,
+  type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
@@ -22,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -33,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -68,6 +69,10 @@ const splitKey = (key: string): { parent: string, name: string } => {
  * `wrangler d1 execute --file=schema.sql`, etc.). The repository never runs DDL on its own — it
  * assumes the table already exists.
  *
+ * `UNIQUE (parent_key, stem)` is what makes a second object at a key fail
+ * whatever its extension: `stem` is the name without its extension, and
+ * `NULL` for folders, so folders never collide with it.
+ *
  * Returns a single CREATE TABLE statement (no trailing semicolon).
  */
 export const schemaDdl = (tableName = DEFAULT_TABLE_NAME): string =>
@@ -75,18 +80,21 @@ export const schemaDdl = (tableName = DEFAULT_TABLE_NAME): string =>
 CREATE TABLE IF NOT EXISTS "${tableName}" (
   parent_key TEXT NOT NULL,
   name TEXT NOT NULL,
+  stem TEXT,
   type TEXT NOT NULL CHECK (type IN ('file', 'folder')),
   extension TEXT,
   content TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   etag TEXT NOT NULL,
-  PRIMARY KEY (parent_key, name)
+  PRIMARY KEY (parent_key, name),
+  UNIQUE (parent_key, stem)
 )`.trim();
 
 interface StorageRow {
   parent_key: string;
   name: string;
+  stem: string | null;
   type: 'file' | 'folder';
   extension: string | null;
   content: string | null;
@@ -98,6 +106,7 @@ interface StorageRow {
 const rowToStorageRow = (row: D1Row): StorageRow => ({
   parent_key: String(row.parent_key ?? ''),
   name: String(row.name ?? ''),
+  stem: row.stem === null || row.stem === undefined ? null : String(row.stem),
   type: (row.type === 'folder' ? 'folder' : 'file'),
   extension: row.extension === null || row.extension === undefined ? null : String(row.extension),
   content: row.content === null || row.content === undefined ? null : String(row.content),
@@ -124,6 +133,7 @@ const newEtag = (): string => {
  *
  *     parent_key TEXT NOT NULL    folder path of the entry's parent
  *     name       TEXT NOT NULL    basename — includes the extension for files
+ *     stem       TEXT             files only: the basename without its extension
  *     type       TEXT NOT NULL    'file' | 'folder'
  *     extension  TEXT             files only
  *     content    TEXT             serialized content, files only
@@ -131,13 +141,14 @@ const newEtag = (): string => {
  *     updated_at TEXT NOT NULL    ISO timestamp
  *     etag       TEXT NOT NULL    opaque per-write tag — exposed as `metadata.revisionId`
  *     PRIMARY KEY (parent_key, name)
+ *     UNIQUE (parent_key, stem)
  *
  * Listing a folder is one indexed `SELECT … WHERE parent_key = ?`. Finding
- * an extension-free key is one primary-key range scan,
- * `SELECT … WHERE parent_key = ? AND name >= ? AND name < ?`, over every
- * name that starts with the key's basename and a dot, filtered client-side to the registered
- * serializer extensions: one round-trip whatever the registry size, and no
- * `LIKE` (D1 rejects `LIKE` patterns over 50 bytes).
+ * an extension-free key is one lookup on the unique index,
+ * `SELECT … WHERE parent_key = ? AND stem = ?`, whatever the registry size.
+ *
+ * Every write that touches more than one row (an object and its ancestor
+ * folder rows) is one D1 batch, which D1 runs as one transaction.
  *
  * The repository never runs DDL — call {@link schemaDdl} once at deploy
  * time to provision the table.
@@ -184,44 +195,6 @@ export class D1StorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private serializerFor(extension: string): Effect.Effect<StorageSerializerRegistry[string], ContentiaError> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (serializer) return Effect.succeed(serializer);
-    return Effect.fail(
-      new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      ),
-    );
-  }
-
-  private serialize(extension: string, content: StorageObjectContent): Effect.Effect<string, ContentiaError> {
-    return Effect.flatMap(this.serializerFor(extension), serializer =>
-      Effect.tryPromise({
-        try: () => serializer.serializeDocumentFileContents(content, {}),
-        catch: cause =>
-          cause instanceof ContentiaError
-            ? cause
-            : new InvalidData(`Could not serialize content as .${extension}`, { cause }),
-      }));
-  }
-
-  private deserialize(
-    extension: string,
-    raw: string,
-    key: string,
-  ): Effect.Effect<StorageObjectContent, ContentiaError> {
-    return Effect.flatMap(this.serializerFor(extension), serializer =>
-      Effect.tryPromise({
-        try: () => serializer.deserializeDocumentFileContents(raw, {}),
-        catch: cause =>
-          cause instanceof ContentiaError
-            ? cause
-            : new InvalidData(`Could not parse the stored .${extension} content of "${key}"`, { cause }),
-      }));
-  }
-
   private async getRow(parentKey: string, name: string): Promise<ContentiaResult<StorageRow | null>> {
     const rows = await this.dataSource.query<D1Row>(
       `SELECT * FROM "${this.tableName}" WHERE parent_key = ? AND name = ?`,
@@ -233,53 +206,47 @@ export class D1StorageRepository extends StorageRepository {
   }
 
   /**
-   * Find a file by extension-free key: one primary-key range scan over the
-   * names in `[<name>., <name>/)`, which is every name that starts with
-   * `<name>.` (no name contains `/`), then a client-side filter to the
-   * registered serializer extensions. A failed query is returned as its
-   * error; only a query that ran and matched nothing succeeds with `null`.
+   * Find a file by extension-free key: one lookup on the unique
+   * `(parent_key, stem)` index. A file whose extension has no registered
+   * serializer is not returned. A failed query is returned as its error;
+   * only a query that ran and matched nothing succeeds with `null`.
    */
   private async findExistingFile(key: string): Promise<ContentiaResult<StorageRow | null>> {
     const { parent, name } = splitKey(key);
     if (name === '') return Result.succeed(null);
     const rows = await this.dataSource.query<D1Row>(
-      `SELECT * FROM "${this.tableName}" WHERE parent_key = ? AND name >= ? AND name < ?`,
-      [parent, `${name}.`, `${name}/`],
+      `SELECT * FROM "${this.tableName}" WHERE parent_key = ? AND stem = ?`,
+      [parent, name],
     );
     if (Result.isFailure(rows)) return Result.fail(rows.failure);
-    for (const raw of rows.success) {
-      const row = rowToStorageRow(raw);
-      if (row.type !== 'file') continue;
-      const ext = row.extension ?? '';
-      if (ext && this.availableExtensions.includes(ext) && row.name === `${name}.${ext}`) {
-        return Result.succeed(row);
-      }
-    }
-    return Result.succeed(null);
+    const row = rows.success[0] ? rowToStorageRow(rows.success[0]) : null;
+    const registered = row?.type === 'file' && this.availableExtensions.includes(row.extension ?? '');
+    return Result.succeed(registered ? row : null);
   }
 
   /**
-   * Insert a folder row for `folderKey` and every folder above it, keeping
-   * rows that already exist. One multi-row `INSERT … ON CONFLICT DO NOTHING`
-   * per 16 levels (D1 allows 100 bound parameters per query).
+   * `INSERT`s of a folder row for `folderKey` and every folder above it,
+   * keeping rows that already exist. One multi-row
+   * `INSERT … ON CONFLICT DO NOTHING` per 16 levels (D1 allows 100 bound
+   * parameters per query).
    */
-  private async ensureFolderChain(folderKey: string): Promise<ContentiaResult<void>> {
+  private folderChainStatements(folderKey: string): Array<{ sql: string, params: unknown[] }> {
     const trimmed = trimSlashes(folderKey);
-    if (trimmed === '') return Result.succeed(undefined);
+    if (trimmed === '') return [];
     const segments = trimmed.split('/');
     const now = new Date().toISOString();
     const rows = segments.map((name, i) => [segments.slice(0, i).join('/'), name, 'folder', now, now, newEtag()]);
+    const statements: Array<{ sql: string, params: unknown[] }> = [];
     for (let start = 0; start < rows.length; start += FOLDER_ROWS_PER_INSERT) {
       const chunk = rows.slice(start, start + FOLDER_ROWS_PER_INSERT);
-      const exec = await this.dataSource.execute(
-        `INSERT INTO "${this.tableName}" (parent_key, name, type, created_at, updated_at, etag) VALUES `
+      statements.push({
+        sql: `INSERT INTO "${this.tableName}" (parent_key, name, type, created_at, updated_at, etag) VALUES `
           + chunk.map(() => '(?, ?, ?, ?, ?, ?)').join(', ')
           + ' ON CONFLICT DO NOTHING',
-        chunk.flat(),
-      );
-      if (Result.isFailure(exec)) return Result.fail(exec.failure);
+        params: chunk.flat(),
+      });
     }
-    return Result.succeed(undefined);
+    return statements;
   }
 
   // -----------------------------------------------------------------------
@@ -293,7 +260,11 @@ export class D1StorageRepository extends StorageRepository {
         if (!row || !row.extension || row.content === null) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         }
-        const content = yield* this.deserialize(row.extension, row.content, key);
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: row.extension,
+          raw: row.content,
+        });
         return {
           type: 'object',
           key: trimSlashes(key),
@@ -373,17 +344,25 @@ export class D1StorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* this.serialize(extension, create.content);
-        if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const now = new Date().toISOString();
-        // A plain INSERT: a concurrent create of the same name fails on the
-        // primary key and surfaces as EntryAlreadyExistsError.
-        yield* liftResult(this.dataSource.execute(
-          `INSERT INTO "${this.tableName}" `
-            + `(parent_key, name, type, extension, content, created_at, updated_at, etag) `
-            + `VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [parent, `${name}.${extension}`, 'file', extension, serialized, now, now, newEtag()],
-        ));
+        // The folder rows and the object in one batch, which D1 runs as one
+        // transaction. A concurrent create of the same key, with any
+        // extension, fails the INSERT on UNIQUE (parent_key, stem); that
+        // surfaces as EntryAlreadyExistsError and rolls the folder rows back.
+        yield* liftResult(this.dataSource.batch([
+          ...this.folderChainStatements(parent),
+          {
+            sql: `INSERT INTO "${this.tableName}" `
+              + `(parent_key, name, stem, type, extension, content, created_at, updated_at, etag) `
+              + `VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            params: [parent, `${name}.${extension}`, name, 'file', extension, serialized, now, now, newEtag()],
+          },
+        ]));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -401,7 +380,11 @@ export class D1StorageRepository extends StorageRepository {
           return yield* Effect.fail(new VersionMismatchError(`"${update.key}" changed since revision ${expected}`));
         }
         if (update.content) {
-          const serialized = yield* this.serialize(existing.extension!, update.content);
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension!,
+            content: update.content,
+          });
           // Conditional on the etag that was read, so a write that lands in
           // between makes this UPDATE match nothing. `RETURNING` reports
           // exactly which row changed.
@@ -446,7 +429,7 @@ export class D1StorageRepository extends StorageRepository {
   createFolder(folderCreate: FolderCreate): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(emit =>
       Effect.gen({ self: this }, function*() {
-        yield* liftResult(this.ensureFolderChain(folderCreate.key));
+        yield* liftResult(this.dataSource.batch(this.folderChainStatements(folderCreate.key)));
         return yield* ContentiaTask.runValueForwarding(this.getFolder(folderCreate.key), emit);
       })
     );
@@ -643,6 +626,15 @@ export class D1StorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'ifAbsent: the object INSERT fails on UNIQUE (parent_key, stem), whatever the extension. '
+          + 'ifVersion: the UPDATE carries `AND etag = ?`, so a stale revision matches no row. ifEmpty: the '
+          + 'folder DELETE carries `AND NOT EXISTS` a child, and an object is inserted in one batch '
+          + 'transaction with its folder rows. Every check runs on the primary, inside the writing statement.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

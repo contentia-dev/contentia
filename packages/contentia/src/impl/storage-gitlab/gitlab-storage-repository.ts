@@ -8,6 +8,7 @@ import {
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  ForbiddenError,
   InvalidData,
   NotFoundError,
 } from 'contentia/core';
@@ -20,6 +21,7 @@ import {
   CompatibilityDate,
   compileIgnoreList,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   type Folder,
   type FolderCreate,
@@ -28,8 +30,8 @@ import {
   type ListAtomsOptions,
   pathCombine,
   type RemoveAtomsDone,
+  serializeStorageContent,
   type StorageObject,
-  type StorageObjectContent,
   type StorageObjectCreate,
   type StorageObjectUpdate,
   StorageRepository,
@@ -138,30 +140,6 @@ export class GitlabStorageRepository extends StorageRepository {
     return null;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
@@ -176,21 +154,30 @@ export class GitlabStorageRepository extends StorageRepository {
           ],
           { concurrency: 2 },
         );
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, contents.content));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw: contents.content,
+        });
         return {
           type: 'object',
           key: this.stripExtension(resolved.path),
           createdAt: meta.createdAt.toISOString(),
           updatedAt: meta.updatedAt.toISOString(),
           content,
-          metadata: { extension: resolved.extension, revisionId: meta.lastCommitId },
+          // The last_commit_id read with the content, so the revision always describes what was returned.
+          metadata: { extension: resolved.extension, revisionId: contents.lastCommitId },
         } satisfies StorageObject;
       })
     );
   }
 
+  /**
+   * Checks every registered extension first, then creates the file with a `POST`,
+   * which GitLab refuses when a file appeared at the path in the meantime.
+   */
   createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
@@ -204,43 +191,55 @@ export class GitlabStorageRepository extends StorageRepository {
           );
         }
         const ext = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(ext, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension: ext,
+          content: create.content,
+        });
         const path = `${this.stripExtension(create.key)}.${ext}`;
         yield* liftResult(
-          this.dataSource.createOrUpdate(path, serialized, {
+          this.dataSource.createFile(path, serialized, {
             commitMessage: `Create ${path}`,
             author: this.commitAuthor,
           }),
         );
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
+  /**
+   * With `metadata.revisionId` (the file's `last_commit_id` from an earlier read), the
+   * `PUT` carries it and GitLab refuses the write when a later commit changed the file.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const resolved = yield* Effect.promise(() => this.resolvePathWithExtension(update.key));
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(resolved.extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: resolved.extension,
+            content: update.content,
+          });
           yield* liftResult(
-            this.dataSource.createOrUpdate(resolved.path, serialized, {
+            this.dataSource.updateFile(resolved.path, serialized, {
               expectedLastCommitId: update.metadata?.revisionId,
               commitMessage: `Update ${resolved.path}`,
               author: this.commitAuthor,
             }),
           );
         }
-        return yield* ContentiaTask.runValue(this.getObject(update.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
   }
 
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         // When metadata pins an extension, honour it — don't let a stale file
         // at a different extension capture the write.
@@ -252,7 +251,11 @@ export class GitlabStorageRepository extends StorageRepository {
         const ext = metadataExt ?? existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const path = existing?.path ?? `${this.stripExtension(create.key)}.${ext}`;
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(ext, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension: ext,
+            content: create.content,
+          })
           : '';
         yield* liftResult(
           this.dataSource.createOrUpdate(path, serialized, {
@@ -260,7 +263,7 @@ export class GitlabStorageRepository extends StorageRepository {
             author: this.commitAuthor,
           }),
         );
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
@@ -398,22 +401,28 @@ export class GitlabStorageRepository extends StorageRepository {
     });
   }
 
+  /**
+   * Removes objects, and folders that hold nothing but their `.keep` marker. A folder
+   * with anything else in it is refused with a recoverable `ForbiddenError`. The check
+   * and the delete are separate requests, so a file added in between is not seen; it
+   * is kept, and only the marker goes.
+   */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
         let removed = 0;
         let skipped = 0;
         for (const key of keys) {
-          const resolved = yield* Effect.promise(() => this.resolvePathWithExtension(key));
-          if (!resolved) {
-            yield* emit.recoverableError(new NotFoundError(`No object found at key "${key}"`));
+          const target = yield* Effect.result(this.removalTarget(key));
+          if (Result.isFailure(target)) {
+            yield* emit.recoverableError(target.failure);
             skipped += 1;
             continue;
           }
           const deleted = yield* Effect.result(
             liftResult(
-              this.dataSource.deleteFile(resolved.path, {
-                commitMessage: `Delete ${resolved.path}`,
+              this.dataSource.deleteFile(target.success, {
+                commitMessage: `Delete ${target.success}`,
                 author: this.commitAuthor,
               }),
             ),
@@ -431,6 +440,28 @@ export class GitlabStorageRepository extends StorageRepository {
     );
   }
 
+  /** The file to delete to remove `key`: the object's file, or an empty folder's `.keep`. */
+  private removalTarget(key: string): Effect.Effect<string, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const resolved = yield* Effect.promise(() => this.resolvePathWithExtension(key));
+      if (resolved) return resolved.path;
+      const listing = yield* Effect.result(liftResult(this.dataSource.listDirectory(key)));
+      if (Result.isFailure(listing)) {
+        return yield* Effect.fail(
+          listing.failure instanceof NotFoundError
+            ? new NotFoundError(`No object found at key "${key}"`)
+            : listing.failure,
+        );
+      }
+      const keepPath = pathCombine(key, '.keep');
+      const entries = listing.success;
+      if (entries.length !== 1 || entries[0].path !== keepPath) {
+        return yield* Effect.fail(new ForbiddenError(`Folder "${key}" is not empty`));
+      }
+      return keepPath;
+    });
+  }
+
   getCapabilities(): ContentiaTask.ContentiaTask<Capabilities> {
     return ContentiaTask.succeed<Capabilities>({
       changes: unsupportedChanges,
@@ -445,6 +476,23 @@ export class GitlabStorageRepository extends StorageRepository {
         description: 'In-memory slicing over the GitLab tree listing; cursor pagination is not supported.',
         styles: { offset: true, page: true, cursor: false },
       },
+      writePreconditions: this.writePreconditions(),
     });
+  }
+
+  private writePreconditions(): Capabilities['writePreconditions'] {
+    const singleExtension = this.availableExtensions.length === 1;
+    return {
+      description: 'createObject uses a POST, which GitLab refuses when a file is already at that path; '
+        + (singleExtension
+          ? 'with one registered extension that path is the only place the key can live. '
+          : 'with several registered extensions, a racing create under another extension is not caught. ')
+        + 'updateObject sends the revisionId as last_commit_id, which GitLab compares before it reads the branch '
+        + 'head it commits on, so two updates that reach GitLab at nearly the same moment can both land. '
+        + 'removeAtoms lists a folder, then deletes its .keep marker in a separate request.',
+      ifAbsent: singleExtension ? 'enforced' : 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'best-effort',
+    };
   }
 }

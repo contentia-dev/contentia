@@ -52,6 +52,11 @@ export interface CloudinaryResource {
   readonly secure_url?: string;
   readonly folder?: string;
   readonly etag?: string;
+  /**
+   * Contextual metadata. A single-resource lookup always includes it when
+   * the asset has any; a listing only when asked for (`context=true`).
+   */
+  readonly context?: { readonly custom?: Readonly<Record<string, string>> };
 }
 
 const DEFAULT_API_URL = 'https://api.cloudinary.com/v1_1';
@@ -116,19 +121,33 @@ const collectBytes = async (
 
 /**
  * Compute the Cloudinary signature for `params` — sort by key, concatenate as
- * `k1=v1&k2=v2…`, append the API secret, SHA-1 hex digest. Exported so the
- * shape can be unit-tested directly.
+ * `k1=v1&k2=v2…` with each `&` inside a pair sent as `%26` (signature version
+ * 2, the official SDKs' default, so a value can't smuggle in a parameter),
+ * append the API secret, SHA-1 hex digest. An array is signed as its items
+ * joined by `,`, under its name without `[]`. Exported so the shape can be
+ * unit-tested directly.
  */
 export const signParams = async (
-  params: Record<string, string | number>,
+  params: Record<string, string | number | readonly string[]>,
   apiSecret: string,
   subtle: SubtleCrypto = globalThis.crypto.subtle,
 ): Promise<string> => {
   const sorted = Object.entries(params).sort(([a], [b]) => a.localeCompare(b));
-  const payload = sorted.map(([k, v]) => `${k}=${v}`).join('&') + apiSecret;
+  const payload = sorted
+    .map(([k, v]) => `${k}=${Array.isArray(v) ? v.join(',') : String(v)}`.replace(/&/g, '%26'))
+    .join('&') + apiSecret;
   const digest = await subtle.digest('SHA-1', new TextEncoder().encode(payload));
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
 };
+
+/**
+ * Encode contextual metadata for the REST API: `key=value` pairs joined by
+ * `|`, with `=` and `|` in a value escaped by a backslash, as the official
+ * SDKs do. Keys are sent as they are; see `contextProblem` in the
+ * repository for what Cloudinary accepts.
+ */
+export const encodeContext = (context: Readonly<Record<string, string>>): string =>
+  Object.entries(context).map(([k, v]) => `${k}=${v.replace(/([=|])/g, '\\$1')}`).join('|');
 
 const safeText = async (response: Response): Promise<string> => {
   try {
@@ -222,12 +241,18 @@ export class CloudinaryDataSource {
   /**
    * Upload an asset by public_id. `overwrite=true` replaces any existing
    * resource; `overwrite=false` returns an `EntryAlreadyExistsError`.
+   * `context` is stored as the asset's contextual metadata.
    */
   async upload(
     publicId: string,
     content: Uint8Array | ArrayBuffer | ReadableStream<Uint8Array>,
     mimeType: string,
-    options: { overwrite?: boolean, folder?: string, resourceType?: 'image' | 'video' | 'raw' } = {},
+    options: {
+      overwrite?: boolean,
+      folder?: string,
+      resourceType?: 'image' | 'video' | 'raw',
+      context?: Readonly<Record<string, string>>,
+    } = {},
   ): Promise<ContentiaResult<CloudinaryResource>> {
     const resourceType = options.resourceType ?? 'image';
     const timestamp = Math.floor(Date.now() / 1000);
@@ -239,6 +264,9 @@ export class CloudinaryDataSource {
       overwrite: options.overwrite === false ? 'false' : 'true',
     };
     if (options.folder !== undefined) signable.folder = options.folder;
+    if (options.context !== undefined && Object.keys(options.context).length > 0) {
+      signable.context = encodeContext(options.context);
+    }
 
     const signature = await signParams(signable, this.auth.apiSecret, this.subtle);
 
@@ -264,6 +292,65 @@ export class CloudinaryDataSource {
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), publicId);
     return Result.succeed((await response.json()) as CloudinaryResource);
+  }
+
+  /**
+   * Add contextual metadata to an asset, through the Upload API's signed
+   * `context` method (`command=add`). Cloudinary doesn't document whether
+   * `add` keeps keys it isn't given. Returns the public ids Cloudinary
+   * reports as updated.
+   */
+  async addContext(
+    publicId: string,
+    context: Readonly<Record<string, string>>,
+    resourceType: 'image' | 'video' | 'raw' = 'image',
+  ): Promise<ContentiaResult<string[]>> {
+    return this.contextCommand(publicId, resourceType, { command: 'add', context: encodeContext(context) });
+  }
+
+  /** Remove all contextual metadata from an asset (`command=remove_all`). Returns the public ids updated. */
+  async removeAllContext(
+    publicId: string,
+    resourceType: 'image' | 'video' | 'raw' = 'image',
+  ): Promise<ContentiaResult<string[]>> {
+    return this.contextCommand(publicId, resourceType, { command: 'remove_all' });
+  }
+
+  private async contextCommand(
+    publicId: string,
+    resourceType: 'image' | 'video' | 'raw',
+    params: { command: 'add' | 'remove_all', context?: string },
+  ): Promise<ContentiaResult<string[]>> {
+    const signable: Record<string, string | number | readonly string[]> = {
+      ...params,
+      public_ids: [publicId],
+      timestamp: Math.floor(Date.now() / 1000),
+    };
+    const signature = await signParams(signable, this.auth.apiSecret, this.subtle);
+    const form = new URLSearchParams();
+    form.set('command', params.command);
+    if (params.context !== undefined) form.set('context', params.context);
+    form.append('public_ids[]', publicId);
+    form.set('timestamp', String(signable.timestamp));
+    form.set('api_key', this.auth.apiKey);
+    form.set('signature', signature);
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(
+        `${this.apiUrl}/${encodeURIComponent(this.auth.cloudName)}/${resourceType}/context`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: form.toString(),
+        },
+      );
+    } catch (cause) {
+      return Result.fail(new ServiceUnavailableError('Cloudinary unreachable', { cause }));
+    }
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), publicId);
+    const result = (await response.json()) as { public_ids?: string[] };
+    return Result.succeed(result.public_ids ?? []);
   }
 
   // -----------------------------------------------------------------------
@@ -322,6 +409,8 @@ export class CloudinaryDataSource {
     do {
       const params = new URLSearchParams();
       params.set('max_results', MAX_RESULTS);
+      // Listings leave contextual metadata out unless asked.
+      params.set('context', 'true');
       if (prefix !== '') params.set('prefix', prefix);
       if (nextCursor) params.set('next_cursor', nextCursor);
       let response: Response;

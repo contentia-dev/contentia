@@ -47,7 +47,7 @@ are exported as `TYPE_FILE_MODEL` and `TYPE_FOLDER_MODEL`):
 model ContentiaObject {
   parent     String
   name       String
-  path       String
+  path       String      # set as unique (Validations â†’ "Set field as unique")
   extension  String
   content    String      # long-text / multi-line
 }
@@ -62,11 +62,16 @@ model ContentiaFolder {
 Without them, every query fails with a `Cannot query field â€¦` GraphQL error, surfaced as
 `InternalError`. An object's `name` includes its extension (`hello.md`); its `path` doesn't.
 
+`ContentiaObject.path` must be set as unique. The repository looks objects up with
+`contentiaObject(where: { path })`, which Hygraph only accepts for a unique field, so with a
+non-unique `path` every object read and write fails with an `InternalError` rather than allowing two
+entries for one key.
+
 ## Operations
 
 | Operation                    | GraphQL operation                                                                                                   |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `getObject('hello')`         | `FindContentiaObject`, `where: { parent: "", name_in: [...] }`, one entry per registered extension                  |
+| `getObject('hello')`         | `FindContentiaObject`, `contentiaObject(where: { path: "hello" })`                                                  |
 | `getFolder('notes')`         | `GetContentiaFolder`, `where: { path: "notes" }`                                                                    |
 | `listAtomSummaries('notes')` | `ListContentiaChildren`, both models' connections by parent in one request, 100 per page, until neither has more    |
 | `createObject`               | `CreateContentiaObject`, plus `CreateContentiaFolder` for each missing ancestor; `Publishâ€¦` for each with PUBLISHED |
@@ -100,11 +105,26 @@ and Hygraph's create, update and delete mutations change only `DRAFT`; `publishâ
   `ForbiddenError`, and reports missing keys as skipped with a recoverable `NotFoundError`.
 - **`revisionId`** is a digest of the entry's `updatedAt` and its stored content. Hygraph has no
   version counter, and two writes can share an `updatedAt`; the digest still changes when the
-  content does. `updateObject` compares a `metadata.revisionId` you pass with the current one and
-  fails with `VersionMismatchError` when they differ. Hygraph mutations take no precondition, so the
-  check and the write are separate requests and a write landing between them goes unseen.
+  content does.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full listings. Cursor
   pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value         | How                                                                                                                                                                                                           |
+| ------------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced`    | `path` is unique, and Hygraph won't save an entry whose `path` another entry in the stage holds. `path` has no extension, so a racing create under another extension loses too.                               |
+| `ifVersion`  | `best-effort` | `updateObject` compares a `metadata.revisionId` you pass with the current one, then updates. Single-entry mutations take only a unique `where` (`id` or a unique field), so there is nothing to condition on. |
+| `ifEmpty`    | `best-effort` | `removeAtoms` runs `HasContentiaChildren`, then deletes the folder. The Content API has no transactions.                                                                                                      |
+
+A create that loses the race comes back from Hygraph as a GraphQL error. Its wording isn't
+documented, so `createObject` looks the key up again and fails with `EntryAlreadyExistsError` when
+an entry is there; otherwise it fails with Hygraph's error. On the `best-effort` axes, a write that
+lands between the check and the write goes undetected: an update overwrites it, and a folder deleted
+around a new child leaves that child where listings don't reach it. `createOrUpdateObject` is last
+write wins.
 
 ## Errors
 
@@ -123,3 +143,6 @@ and Hygraph's create, update and delete mutations change only `DRAFT`; `publishâ
 
 A failed lookup is never read as "not found": `getAtom`, `createObject` and the rest fail with its
 error.
+
+Stored content that doesn't parse fails `getObject` with `InvalidData`, and an extension with no
+registered serializer with `UnsupportedFileTypeError`.

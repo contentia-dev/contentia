@@ -1,4 +1,10 @@
-import { ContentiaStream, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
 import type { Atom, AtomSummary, Folder, StorageObject } from 'contentia/storage';
 import type { StorageRepository } from 'contentia/storage';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -67,9 +73,11 @@ const failureOf = async (task: PromiseLike<unknown>): Promise<unknown> => {
   throw new Error('expected the task to fail, and it succeeded');
 };
 
-const expectNotFound = (error: unknown): void => {
-  expect((error as { code?: unknown }).code).toBe(NotFoundError.CODE);
+const expectCode = (error: unknown, code: string): void => {
+  expect((error as { code?: unknown }).code).toBe(code);
 };
+
+const expectNotFound = (error: unknown): void => expectCode(error, NotFoundError.CODE);
 
 export function runStorageRepositoryContract(testCase: StorageContractCase): void {
   const { name, makeRepo, teardown, skip = [] } = testCase;
@@ -99,6 +107,59 @@ export function runStorageRepositoryContract(testCase: StorageContractCase): voi
       expect(typeof caps.compatibilityDate).toBe('string');
       expect(caps.fileExtensions).toBeDefined();
       expect(caps.pagination).toBeDefined();
+    });
+
+    it('getCapabilities: declares how each write precondition is enforced', async () => {
+      const { writePreconditions } = await repo.getCapabilities();
+      expect(writePreconditions, 'every repository declares writePreconditions').toBeDefined();
+      expect(typeof writePreconditions.description).toBe('string');
+      expect(['enforced', 'best-effort']).toContain(writePreconditions.ifAbsent);
+      expect(['enforced', 'best-effort', 'unsupported']).toContain(writePreconditions.ifVersion);
+      expect(['enforced', 'best-effort']).toContain(writePreconditions.ifEmpty);
+    });
+
+    itOrSkip('createObject')('ifAbsent: createObject on an existing key fails and keeps the object', async () => {
+      const key = `contract-test/if-absent-${Date.now()}`;
+      await repo.createObject({ key, type: 'object', content: { first: true } });
+      expectCode(
+        await failureOf(repo.createObject({ key, type: 'object', content: { second: true } })),
+        EntryAlreadyExistsError.CODE,
+      );
+      expect((await repo.getObject(key)).content).toMatchObject({ first: true });
+    });
+
+    itOrSkip('updateObject')(
+      'ifVersion: an update from a stale revisionId fails and keeps the newer content',
+      async () => {
+        const { writePreconditions } = await repo.getCapabilities();
+        if (writePreconditions.ifVersion === 'unsupported') return;
+        const key = `contract-test/if-version-${Date.now()}`;
+        const created: StorageObject = await repo.createObject({ key, type: 'object', content: { v: 1 } });
+        const base = created.metadata?.revisionId;
+        expect(base, 'a repository that checks ifVersion reports a revisionId').toBeDefined();
+
+        await repo.updateObject({ key, content: { v: 2 }, metadata: { revisionId: base } });
+        expectCode(
+          await failureOf(repo.updateObject({ key, content: { v: 3 }, metadata: { revisionId: base } })),
+          VersionMismatchError.CODE,
+        );
+        expect((await repo.getObject(key)).content).toMatchObject({ v: 2 });
+      },
+    );
+
+    itOrSkip('removeAtoms')('ifEmpty: removeAtoms refuses a folder with something in it', async () => {
+      // The folder every contract test writes under: each case can write in it, and it is one
+      // segment deep, so it fits backends whose keys are at most `<folder>/<entry>`.
+      const folder = 'contract-test';
+      const child = `${folder}/if-empty-${Date.now()}`;
+      await repo.createObject({ key: child, type: 'object', content: { kept: true } });
+
+      const collected = await ContentiaStream.runPromiseCollect(repo.removeAtoms([folder]));
+      expect(collected.done.removed).toBe(0);
+      expect(collected.done.skipped).toBe(1);
+      expect(collected.recoverableErrors.map(e => (e as { code?: unknown }).code)).toContain(ForbiddenError.CODE);
+      // Checked by key: some backends keep only part of the content.
+      expect((await repo.getObject(child)).key).toBe(child);
     });
 
     // --- createObject then getObject ---

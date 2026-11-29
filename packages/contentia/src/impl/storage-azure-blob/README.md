@@ -67,10 +67,13 @@ const blobServiceClient = new BlobServiceClient(
 
 ### `BlobOps`
 
-The repository reaches Azure through `BlobOps`, six methods: `exists`, `getProperties`, `download`,
-`upload`, `delete` and `listByHierarchy`. `azureContainerOps` implements them over the SDK and turns
-the download stream (Node) or `Blob` (browser) into a string. Implement `BlobOps` yourself to run
-without the SDK, or to test against a plain in-memory object.
+The repository reaches Azure through `BlobOps`, five methods: `exists`, `download`, `upload`,
+`delete` and `listByHierarchy`. `download` returns the content together with the ETag and
+`Last-Modified` of the version it read, from one Get Blob request. `upload` takes optional
+`conditions` (`ifMatch`, `ifNoneMatch`), passed to the SDK's `conditions` option.
+`azureContainerOps` implements them over the SDK and turns the download stream (Node) or `Blob`
+(browser) into a string. Implement `BlobOps` yourself to run without the SDK, or to test against a
+plain in-memory object.
 
 ## Behaviour notes
 
@@ -86,18 +89,32 @@ without the SDK, or to test against a plain in-memory object.
   `application/octet-stream` for anything unrecognised.
 - **Timestamps.** `createdAt` and `updatedAt` both come from the blob's `Last-Modified`, so
   `createdAt` moves on every write.
-- **`revisionId`** is the blob's ETag. Writes are unconditional: the repository sends no `If-Match`,
-  so the last writer wins.
-- **Deletes.** `removeAtoms` resolves each key first. Missing keys are reported as skipped, with a
-  recoverable `NotFoundError`.
+- **`revisionId`** is the blob's ETag, taken from the same download as the content, so it always
+  belongs to the content returned. Pass it back as `metadata.revisionId` on `updateObject` to make
+  the upload conditional; see [Concurrent writes](#concurrent-writes).
+- **Deletes.** `removeAtoms` resolves each key first. A key with no blob is a folder: one that holds
+  only its `.keep` blob is removed, one that holds anything else is refused with a recoverable
+  `ForbiddenError`. Missing keys are reported as skipped, with a recoverable `NotFoundError`.
 - **Errors.** SDK errors map to Contentia errors: `BlobNotFound`, `ContainerNotFound` and HTTP 404 →
-  `NotFoundError`, 401 → `AuthenticationError`, 403 → `ForbiddenError`, 412 or `ConditionNotMet` →
-  `VersionMismatchError`, 429 → `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, anything
-  else → `InternalError`. `getObject`, `getFolder` and `getAtom` fail with `NotFoundError` only when
-  nothing exists at the key. When an `exists`, `getProperties` or listing call fails, they fail with
-  that call's mapped error, and `createObject` does not upload.
+  `NotFoundError`, 401 → `AuthenticationError`, 403 → `ForbiddenError`, 409 `BlobAlreadyExists` →
+  `EntryAlreadyExistsError`, 412 or `ConditionNotMet` → `VersionMismatchError`, 429 →
+  `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, anything else → `InternalError`.
+  `getObject`, `getFolder` and `getAtom` fail with `NotFoundError` only when nothing exists at the
+  key. When an `exists`, `download` or listing call fails, they fail with that call's mapped error,
+  and `createObject` does not upload.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full listing. Cursor
   pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` reports how each write precondition holds up when two writers
+race:
+
+| Precondition | Value                                                        | Why                                                                                                                                                                                                                                                                                                                                   |
+| ------------ | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` with one registered extension, else `best-effort` | `createObject` uploads with `If-None-Match: *`, so Azure refuses it when the blob exists (409 `BlobAlreadyExists`, reported as `EntryAlreadyExistsError`). The same key under another registered extension is a different blob: with several extensions, only the existence probe before the upload sees a create of `<key>.<other>`. |
+| `ifVersion`  | `enforced`                                                   | `updateObject` with a `metadata.revisionId` uploads with `If-Match: <revisionId>`, so Azure refuses it when the blob changed since (412, reported as `VersionMismatchError`). Without a `revisionId` the upload is unconditional and the last write wins.                                                                             |
+| `ifEmpty`    | `best-effort`                                                | `removeAtoms` lists the folder, then deletes its `.keep` blob. Azure has no condition across blobs, so a blob written into the folder between the two requests goes unnoticed.                                                                                                                                                        |
 
 ## What this does not do
 

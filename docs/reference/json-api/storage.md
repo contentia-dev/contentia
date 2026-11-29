@@ -49,6 +49,16 @@ and `updatedAt`, though the schema marks them optional.
 storage backends page by offset or page number only: they report `pagination.styles.cursor: false`,
 so `page[after]` and `page[before]` return 400. [Conventions](./#conventions) covers the parameters.
 
+**Concurrent writes.** Three writes carry a precondition: creating an object fails with 409
+`entry_already_exists` when one exists at the key, updating with the `metadata.revisionId` of an
+earlier read fails with 409 `version_mismatch` when the object changed since, and removing a folder
+with anything in it is refused with a `forbidden` warning. `GET /capabilities` reports each one
+under `writePreconditions` (`ifAbsent`, `ifVersion`, `ifEmpty`) as `enforced`, `best-effort` or, for
+`ifVersion`, `unsupported`. Enforced means the backend checks the precondition as part of the write,
+so of two racing writes one fails. Best-effort means the backend checks first and writes after, and
+a write that lands in between goes undetected. Each backend's page under
+[Adapters](https://contentia.dev/adapters/) says which it gives.
+
 <OASpec :spec="data.storage.spec" :tags="data.storage.tags" hide-info hide-servers hide-branding>
   <template #code-samples="{ operationId }">
     <div v-html="data.storage.samples[operationId]" />

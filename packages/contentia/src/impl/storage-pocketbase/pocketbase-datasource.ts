@@ -3,6 +3,7 @@ import * as Result from 'effect/Result';
 import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
   NotFoundError,
@@ -67,12 +68,31 @@ const readJson = async <T>(response: Response, context: string): Promise<Content
   }
 };
 
+/**
+ * PocketBase's error body, `{ status, message, data }`. A write that breaks a unique index answers
+ * 400 with `data.<field>.code` set to `validation_not_unique` for each indexed field, whether its
+ * own validation caught it or SQLite's constraint did.
+ */
+interface PocketBaseErrorBody {
+  readonly message?: string;
+  readonly data?: Readonly<Record<string, { readonly code?: unknown } | undefined>>;
+}
+
 const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
   let detail = '';
+  let notUnique: string[] = [];
   try {
-    const parsed = JSON.parse(body) as { message?: string };
+    const parsed = JSON.parse(body) as PocketBaseErrorBody;
     if (parsed.message) detail = `: ${parsed.message}`;
+    notUnique = Object.entries(parsed.data ?? {})
+      .filter(([, error]) => error?.code === 'validation_not_unique')
+      .map(([field]) => field);
   } catch { /* not JSON */ }
+  if (status === 400 && notUnique.length > 0) {
+    return Result.fail(
+      new EntryAlreadyExistsError(`PocketBase already has a record with this ${notUnique.join(', ')} (${context})`),
+    );
+  }
   switch (status) {
     case 401:
       return Result.fail(new AuthenticationError(`PocketBase authentication failed for ${context}${detail}`));
@@ -212,15 +232,19 @@ export class PocketBaseDataSource {
     return Result.succeed(data.success.items[0] ?? null);
   }
 
-  /** Create a new record. PocketBase auto-assigns the `id`. */
+  /**
+   * Create a new record. PocketBase auto-assigns the `id`. Fails with `EntryAlreadyExistsError`
+   * when the record breaks a unique index of the collection.
+   */
   async create(fields: Record<string, unknown>): Promise<ContentiaResult<PocketBaseRecord>> {
+    const context = typeof fields.path === 'string' ? `create "${fields.path}"` : 'create';
     let response: Response;
     try {
       response = await this.request('POST', this.collectionPath(), fields);
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('PocketBase unreachable', { cause }));
     }
-    if (!response.ok) return errorForResponse(response.status, await safeText(response), 'create');
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
     return readJson<PocketBaseRecord>(response, 'create');
   }
 

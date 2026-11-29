@@ -2,7 +2,6 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -21,7 +20,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,10 +30,12 @@ import {
   CompatibilityDate,
   compileIgnoreList,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   type IgnoreMatcher,
   naturalCompare,
   pathCombine,
+  serializeStorageContent,
   StorageRepository,
   unsupportedChanges,
 } from 'contentia/storage';
@@ -122,6 +122,11 @@ const NO_STORAGE_MESSAGE = 'WebStorageRepository: no `storage` option was provid
  * first use — never at import or construction time — so this module and an
  * unused repository instance are safe to include in isomorphic/SSR bundles.
  *
+ * `metadata.revisionId` is a hash of the stored entry. Every write precondition
+ * is checked and applied in one synchronous step, so writers on the same page
+ * cannot interleave; other tabs and windows of the same origin can, because
+ * `localStorage` has no locking across them.
+ *
  * See {@link WebStorageRepositoryOptions} for the security note on Web Storage
  * not being a secret store.
  */
@@ -173,42 +178,6 @@ export class WebStorageRepository extends StorageRepository {
     return globalStorage;
   }
 
-  private async serialize(ext: string, content: StorageObjectContent): Promise<string> {
-    if (ext.startsWith('.')) ext = ext.slice(1);
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-      );
-    }
-    try {
-      return await serializer.serializeDocumentFileContents(content, {});
-    } catch (error) {
-      throw new BadRequestError(
-        `Failed to serialize content: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
-
-  private async deserialize(ext: string, content: string): Promise<StorageObjectContent> {
-    if (ext.startsWith('.')) ext = ext.slice(1);
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-      );
-    }
-    try {
-      return await serializer.deserializeDocumentFileContents(content, {});
-    } catch (error) {
-      throw new BadRequestError(
-        `Failed to deserialize content: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
-
   getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(() =>
       Effect.gen({ self: this }, function*() {
@@ -230,14 +199,17 @@ export class WebStorageRepository extends StorageRepository {
    * a swallowed boolean check.
    */
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
-    return ContentiaTask.make<Atom>(() =>
+    return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const objectResult = yield* Effect.result(ContentiaTask.runValue(this.getObject(key)));
+        const objectResult = yield* Effect.result(ContentiaTask.runValueForwarding(this.getObject(key), emit));
         if (Result.isSuccess(objectResult)) return objectResult.success;
         if (!(objectResult.failure instanceof NotFoundError)) {
           return yield* Effect.fail(objectResult.failure);
         }
-        return yield* ContentiaTask.runValue(this.getFolder(key)) as Effect.Effect<Atom, ContentiaError>;
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit) as Effect.Effect<
+          Atom,
+          ContentiaError
+        >;
       })
     );
   }
@@ -253,35 +225,49 @@ export class WebStorageRepository extends StorageRepository {
           { concurrency: 2 },
         );
         const ext = contents.extension;
-        const content = yield* Effect.promise(() => this.deserialize(ext, contents.content));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: ext,
+          raw: contents.content,
+        });
         return {
           type: 'object',
           key: contents.key,
           createdAt: meta.createdAt.toISOString(),
           updatedAt: meta.updatedAt.toISOString(),
           content,
-          metadata: { extension: ext },
+          metadata: { extension: ext, revisionId: contents.revision },
         } satisfies StorageObject;
       })
     );
   }
 
+  /**
+   * With `metadata.revisionId`, fails with `VersionMismatchError` when the
+   * stored entry's revision differs; the check and the write are one
+   * synchronous step. Without one, the write is unconditional.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const meta = yield* liftResult(this.dataSource.getObjectMeta(update.key));
         const ext = meta.extension;
-        if (update.content) {
-          const stringified = yield* Effect.promise(() => this.serialize(ext, update.content!));
-          yield* liftResult(this.dataSource.createOrUpdate(update.key, stringified, ext));
-        }
-        return yield* ContentiaTask.runValue(this.getObject(update.key));
+        const stringified = update.content
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: ext,
+            content: update.content,
+          })
+          : undefined;
+        yield* liftResult(this.dataSource.update(update.key, ext, stringified, update.metadata?.revisionId));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
   }
 
+  /** Checks every registered extension and writes in one synchronous step. */
   createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
@@ -295,44 +281,53 @@ export class WebStorageRepository extends StorageRepository {
           );
         }
         const ext = this.resolveExtension(create.key, create.metadata);
-        const stringified = yield* Effect.promise(() => this.serialize(ext, create.content!));
-        yield* liftResult(this.dataSource.createOrUpdate(create.key, stringified, ext));
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        const stringified = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension: ext,
+          content: create.content,
+        });
+        yield* liftResult(this.dataSource.createIfAbsent(create.key, stringified, ext));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const existingExt = yield* Effect.promise(() => this.dataSource.findExistingObjectExtension(create.key));
         const ext = existingExt ?? this.resolveExtension(create.key, create.metadata);
         const stringified = create.content
-          ? yield* Effect.promise(() => this.serialize(ext, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension: ext,
+            content: create.content,
+          })
           : '';
         yield* liftResult(this.dataSource.createOrUpdate(create.key, stringified, ext));
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
   createFolder(folderCreate: FolderCreate): ContentiaTask.ContentiaTask<Folder> {
-    return ContentiaTask.make<Folder>(() =>
+    return ContentiaTask.make<Folder>(emit =>
       Effect.gen({ self: this }, function*() {
         yield* liftResult(
           this.dataSource.createOrUpdate(pathCombine(folderCreate.key, '.keep'), '', ''),
         );
-        return yield* ContentiaTask.runValue(this.getFolder(folderCreate.key));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(folderCreate.key), emit);
       })
     );
   }
 
+  /** Removes objects and empty folders; a folder with anything but its `.keep` marker in it is refused. */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
         const results = yield* Effect.promise(async () => {
           const out: ContentiaResult<string>[] = [];
-          for await (const r of this.dataSource.deleteObjects(keys)) out.push(r);
+          for await (const r of this.dataSource.deleteAtoms(keys)) out.push(r);
           return out;
         });
 
@@ -473,6 +468,14 @@ export class WebStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Each precondition is checked and its write applied in one synchronous step, so '
+          + 'writers on the same page cannot interleave. Other tabs and windows of the same origin share '
+          + 'localStorage with no locking, so their writes can land between the check and the write.',
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

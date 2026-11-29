@@ -159,15 +159,16 @@ const readJson = async <T>(response: Response, context: string): Promise<Content
 };
 
 /**
- * Talks the AT Protocol XRPC repo endpoints over `fetch`. Six endpoints
+ * Talks the AT Protocol XRPC repo endpoints over `fetch`. Seven endpoints
  * carry the work:
  *
- *  - `GET  /xrpc/com.atproto.repo.getRecord`    — fetch by `(repo, collection, rkey)`
- *  - `GET  /xrpc/com.atproto.repo.listRecords`  — one collection, in pages of up to 100 records, by `cursor`
- *  - `POST /xrpc/com.atproto.repo.createRecord` — create
- *  - `POST /xrpc/com.atproto.repo.putRecord`    — upsert; `swapRecord` makes it a compare-and-swap
- *  - `POST /xrpc/com.atproto.repo.deleteRecord` — delete by triple; supports `swapRecord` CAS
- *  - `POST /xrpc/com.atproto.repo.applyWrites`  — atomic batch of create/update/delete actions
+ *  - `GET  /xrpc/com.atproto.repo.getRecord`       — fetch by `(repo, collection, rkey)`
+ *  - `GET  /xrpc/com.atproto.repo.listRecords`     — one collection, in pages of up to 100 records, by `cursor`
+ *  - `GET  /xrpc/com.atproto.sync.getLatestCommit` — the repo's current commit CID
+ *  - `POST /xrpc/com.atproto.repo.createRecord`    — create
+ *  - `POST /xrpc/com.atproto.repo.putRecord`       — upsert; `swapRecord` makes it a compare-and-swap
+ *  - `POST /xrpc/com.atproto.repo.deleteRecord`    — delete by triple; supports `swapRecord` CAS
+ *  - `POST /xrpc/com.atproto.repo.applyWrites`     — atomic batch of create/update/delete actions; `swapCommit` CAS
  */
 export class AtprotoDataSource {
   private readonly fetchImpl: typeof fetch;
@@ -331,14 +332,41 @@ export class AtprotoDataSource {
   }
 
   /**
+   * The repo's current commit, from `com.atproto.sync.getLatestCommit`. Its
+   * `cid` is what `swapCommit` compares against: every write to the repo makes
+   * a new commit.
+   */
+  async getLatestCommit(): Promise<ContentiaResult<{ cid: string, rev: string }>> {
+    const url = new URL(`${this.pdsUrl}/xrpc/com.atproto.sync.getLatestCommit`);
+    url.searchParams.set('did', this.repo);
+    let response: Response;
+    try {
+      response = await this.request('GET', url.toString());
+    } catch (cause) {
+      return Result.fail(new ServiceUnavailableError('AT Protocol PDS unreachable', { cause }));
+    }
+    const context = `getLatestCommit(${this.repo})`;
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
+    const body = await readJson<{ cid?: unknown, rev?: unknown }>(response, context);
+    if (Result.isFailure(body)) return Result.fail(body.failure);
+    const { cid, rev } = body.success;
+    if (typeof cid !== 'string' || typeof rev !== 'string') {
+      return Result.fail(new InternalError(`AT Protocol ${context} returned no commit cid and rev`));
+    }
+    return Result.succeed({ cid, rev });
+  }
+
+  /**
    * Atomic batch of writes. Each action is a discriminated-union object
    * tagged with `$type: 'com.atproto.repo.applyWrites#{create|update|delete}'`.
    * The PDS commits the whole array atomically — partial failures roll
-   * back.
+   * back. `swapCommit` makes the batch a compare-and-swap on the whole repo:
+   * it fails with `InvalidSwap` (mapped to `VersionMismatchError`) when the
+   * repo's current commit is not that CID.
    */
   async applyWrites(
     writes: readonly ApplyWritesAction[],
-    options: { validate?: boolean } = {},
+    options: { validate?: boolean, swapCommit?: string } = {},
   ): Promise<ContentiaResult<ApplyWritesResult[]>> {
     if (writes.length === 0) return Result.succeed([]);
     let response: Response;
@@ -348,6 +376,7 @@ export class AtprotoDataSource {
           repo: this.repo,
           writes,
           ...(options.validate !== undefined ? { validate: options.validate } : {}),
+          ...(options.swapCommit !== undefined ? { swapCommit: options.swapCommit } : {}),
         }),
         headers: { 'Content-Type': 'application/json' },
       });

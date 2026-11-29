@@ -21,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +31,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -174,30 +175,6 @@ export class TrelloStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   private parentToListName(parent: string): string {
     return parent === '' ? ROOT_LIST_NAME : parent;
   }
@@ -281,7 +258,11 @@ export class TrelloStorageRepository extends StorageRepository {
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`Trello card not found: ${key}`));
         }
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, resolved.card.desc ?? ''));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw: resolved.card.desc ?? '',
+        });
         const revisionId = yield* Effect.promise(() => this.revisionOf(resolved.card));
         return {
           type: 'object',
@@ -343,9 +324,15 @@ export class TrelloStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const list = yield* liftResult(this.ensureList(this.parentToListName(parent)));
+        // Card names aren't unique and creating a card takes no precondition:
+        // a card another writer created since the probe above is not detected.
         yield* liftResult(this.dataSource.createCard(list.id, `${name}.${extension}`, {
           desc: serialized,
           pos: 'bottom',
@@ -374,7 +361,11 @@ export class TrelloStorageRepository extends StorageRepository {
           }
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension,
+            content: update.content,
+          });
           yield* liftResult(this.dataSource.updateCard(existing.card.id, { desc: serialized }));
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
@@ -617,6 +608,15 @@ export class TrelloStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: "Trello's REST API takes no precondition on any write, and card names in a list are not "
+          + 'unique. createObject looks the key up, then creates the card; updateObject compares '
+          + "metadata.revisionId with a digest of the card's dateLastActivity and desc, then updates it; removeAtoms "
+          + "lists a folder's cards and sub-folder lists, then archives its list.",
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

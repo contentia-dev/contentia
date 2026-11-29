@@ -95,13 +95,12 @@ human-readable names.
 ## Behaviour notes
 
 - **`revisionId`** is the document's `updateTime`, which Firestore advances on every change.
-- **Writes** are `PATCH`es that replace the whole document, with a precondition:
-  - `createObject` sends `currentDocument.exists=false`, so a concurrent create of the same key
-    fails with `EntryAlreadyExistsError` instead of overwriting it.
-  - `updateObject` with a `metadata.revisionId` sends it as `currentDocument.updateTime`; if the
-    document changed since, the write fails with `VersionMismatchError`. Without one it sends
-    `currentDocument.exists=true` and the last writer wins, but a document deleted since it was read
-    fails with `NotFoundError` instead of being recreated.
+  `createObject` and `updateObject` return the update time of their own write, from the commit or
+  `PATCH` response, not from a read-back that could see a later write.
+- **Writes.** `createObject` and `createFolder` commit the file and any missing parent folders in
+  one transaction. `updateObject` is a `PATCH` that replaces the whole document. Without a
+  `revisionId` it sends `currentDocument.exists=true` and the last writer wins, but a document
+  deleted since it was read fails with `NotFoundError` instead of being recreated.
 - **Deletes.** `removeAtoms` deletes one document at a time. It refuses to delete a non-empty folder
   or the root, reporting either as a recoverable `ForbiddenError`.
 - **Missing folders.** Listing a folder with no marker document returns `total: 0` with a
@@ -109,6 +108,30 @@ human-readable names.
   mid-walk) is skipped with a recoverable `NotFoundError`; any other failure fails the listing.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full subcollection listing.
   Cursor pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` reports `enforced` on all three axes. Firestore isolates a
+read-write transaction serializably: its reads and its commit count as happening at the commit time,
+so the commit lands only if nothing it read has changed. Depending on the database's concurrency
+mode, a conflicting writer either waits for the transaction's locks or makes its commit fail with
+`ABORTED`. The repository retries an aborted transaction from a fresh read, up to five times, then
+fails with `ConflictError`.
+
+- **`ifAbsent`: `enforced`.** `createObject` reads the key under every registered extension, and
+  each parent folder, in a transaction, and commits the file with `currentDocument.exists=false`. A
+  create of the same key that lands first, under any extension, makes it fail with
+  `EntryAlreadyExistsError`. A parent folder removed in the meantime is written again, so an object
+  never ends up in a folder without a marker.
+- **`ifVersion`: `enforced`.** `updateObject` sends the given `revisionId` as
+  `currentDocument.updateTime`, so Firestore refuses the `PATCH` when the document changed since,
+  and the call fails with `VersionMismatchError`.
+- **`ifEmpty`: `enforced`.** `removeAtoms` reads the folder marker and queries the folder for one
+  item in the transaction that deletes the marker. An item written in between aborts the commit; the
+  retry finds it and refuses with `ForbiddenError`.
+
+A transaction costs a `beginTransaction`, a read and a `commit` (or a `rollback` when nothing is
+written), so `createFolder` on an existing folder sends four requests.
 
 ## Errors
 
@@ -118,8 +141,9 @@ human-readable names.
 | 403                                                    | `ForbiddenError`          |
 | 404                                                    | `NotFoundError`           |
 | `ALREADY_EXISTS` (409)                                 | `EntryAlreadyExistsError` |
+| `ABORTED` (409), after the retries of a transaction    | `ConflictError`           |
 | `FAILED_PRECONDITION` (400) on a write with a revision | `VersionMismatchError`    |
-| other 409 (`ABORTED`), 412                             | `VersionMismatchError`    |
+| other 409, 412                                         | `VersionMismatchError`    |
 | 429                                                    | `TooManyRequestsError`    |
 | 5xx, network failure                                   | `ServiceUnavailableError` |
 | Other                                                  | `InternalError`           |
@@ -128,4 +152,3 @@ human-readable names.
 
 - No real-time listeners. `onSnapshot` is not part of the storage contract; use the Firestore SDK
   directly for it.
-- No transactions or batched writes. Preconditions apply to one document at a time.

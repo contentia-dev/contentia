@@ -1,6 +1,7 @@
 import {
   type ContentiaError,
   ContentiaStream,
+  EntryAlreadyExistsError,
   ForbiddenError,
   IllegalStateException,
   InvalidData,
@@ -8,6 +9,7 @@ import {
   PermissionPromptRequiredError,
   QuotaExceededError,
   StaleHandleError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type { StorageFormat, StorageObjectContent, StorageSerializer } from 'contentia/storage';
 
@@ -255,5 +257,93 @@ describe('WebFsStorageRepository: SSR safety', () => {
     const repo = new WebFsStorageRepository({ serializerRegistry: { json: jsonSerializer }, defaultExtension: 'json' });
     const caps = await repo.getCapabilities();
     expect(caps.fileExtensions.supported).toBe(true);
+  });
+});
+
+describe('WebFsStorageRepository: write preconditions', () => {
+  it('declares ifEmpty enforced and the rest best-effort: the File System API has no conditional write', async () => {
+    const { writePreconditions } = await makeRepo(new InMemoryWebFsDirectoryHandle()).getCapabilities();
+    expect(writePreconditions).toMatchObject({
+      ifAbsent: 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'enforced',
+    });
+  });
+
+  it('revisionId is a content hash, and createObject, updateObject and getObject agree on it', async () => {
+    const repo = makeRepo(new InMemoryWebFsDirectoryHandle());
+    const created = await repo.createObject({ key: 'doc', type: 'object', content: { v: 1 } });
+    const updated = await repo.updateObject({
+      key: 'doc',
+      content: { v: 2 },
+      metadata: { revisionId: created.metadata?.revisionId },
+    });
+    expect(created.metadata?.revisionId).toMatch(/^[0-9a-f]{32}$/);
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+    expect((await repo.getObject('doc')).metadata?.revisionId).toBe(updated.metadata?.revisionId);
+  });
+
+  it('a stale revisionId fails with VersionMismatchError and keeps the newer content', async () => {
+    const repo = makeRepo(new InMemoryWebFsDirectoryHandle());
+    const created = await repo.createObject({ key: 'doc', type: 'object', content: { v: 1 } });
+    await repo.updateObject({ key: 'doc', content: { v: 2 }, metadata: { revisionId: created.metadata?.revisionId } });
+
+    await expect(
+      repo.updateObject({ key: 'doc', content: { v: 3 }, metadata: { revisionId: created.metadata?.revisionId } })
+        .run(),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect((await repo.getObject('doc')).content).toEqual({ v: 2 });
+  });
+
+  it('createObject on a key that exists under another extension fails and writes nothing', async () => {
+    const root = new InMemoryWebFsDirectoryHandle();
+    const repo = new WebFsStorageRepository({
+      root,
+      serializerRegistry: { json: jsonSerializer, md: jsonSerializer },
+      defaultExtension: 'json',
+    });
+    await repo.createObject({ key: 'doc', type: 'object', content: { first: true }, metadata: { extension: 'md' } });
+
+    await expect(repo.createObject({ key: 'doc', type: 'object', content: { second: true } }).run()).rejects
+      .toBeInstanceOf(EntryAlreadyExistsError);
+    const namespace = await root.getDirectoryHandle('contentia');
+    await expect(namespace.getFileHandle('doc.json')).rejects.toThrow();
+  });
+});
+
+describe('WebFsStorageRepository: concurrent writes', () => {
+  it('ifEmpty: a child added after the folder was found stops the delete, and the child is kept', async () => {
+    const root = new InMemoryWebFsDirectoryHandle();
+    const repo = makeRepo(root);
+    await repo.createFolder({ key: 'notes', type: 'folder' });
+    const namespace = (await root.getDirectoryHandle('contentia')) as InMemoryWebFsDirectoryHandle;
+    namespace.beforeRemoveEntry = async name => {
+      if (name !== 'notes') return;
+      namespace.beforeRemoveEntry = undefined;
+      const notes = await namespace.getDirectoryHandle('notes');
+      const writable = await (await notes.getFileHandle('late.json', { create: true })).createWritable();
+      await writable.write('{"late":true}');
+      await writable.close();
+    };
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+
+    expect(collected.done).toEqual({ removed: 0, skipped: 1 });
+    expect(collected.recoverableErrors).toHaveLength(1);
+    expect(collected.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect((await repo.getObject('notes/late')).content).toEqual({ late: true });
+  });
+});
+
+describe('WebFsStorageRepository: stored content that does not parse', () => {
+  it('getObject fails with InvalidData', async () => {
+    const root = new InMemoryWebFsDirectoryHandle();
+    const namespace = await root.getDirectoryHandle('contentia', { create: true });
+    const writable = await (await namespace.getFileHandle('broken.json', { create: true })).createWritable();
+    await writable.write('{ not json');
+    await writable.close();
+
+    const error = await makeRepo(root).getObject('broken').run().then(() => undefined, (e: unknown) => e);
+    expect((error as { code?: unknown }).code).toBe(InvalidData.CODE);
   });
 });

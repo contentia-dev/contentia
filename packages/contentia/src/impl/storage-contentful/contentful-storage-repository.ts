@@ -11,6 +11,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -84,7 +85,9 @@ const splitKey = (key: string): { contentTypeId: string, entryId: string, tooDee
  * Contentful's `sys.version` counter drives **real optimistic concurrency** —
  * surfaced as `metadata.revisionId`, round-tripped on `updateObject` and
  * `removeAtoms` so concurrent edits return `VersionMismatchError` instead
- * of silently overwriting.
+ * of silently overwriting. Creates are conditional too: a `PUT` to an entry
+ * id without `X-Contentful-Version` only creates, and Contentful answers 409
+ * when the entry exists.
  */
 export class ContentfulStorageRepository extends StorageRepository {
   private readonly dataSource: ContentfulDataSource;
@@ -232,7 +235,8 @@ export class ContentfulStorageRepository extends StorageRepository {
           );
         }
 
-        // Pre-flight duplicate check so the duplicate-create error message is friendlier.
+        // Pre-flight duplicate check so the duplicate-create error message is friendlier. The PUT
+        // below is conditional on its own: an entry created since this read makes it fail with 409.
         const existing = yield* liftResult(this.dataSource.getEntry(entryId));
         if (existing) {
           return yield* Effect.fail(
@@ -261,13 +265,20 @@ export class ContentfulStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
 
-        if (!update.content) return this.toStorageObject(existing);
+        const revisionId = update.metadata?.revisionId;
+        if (!update.content) {
+          // Nothing to write, so nothing for Contentful to check: compare the version here.
+          if (revisionId && revisionId !== String(existing.sys.version)) {
+            return yield* Effect.fail(
+              new VersionMismatchError(`Entry "${update.key}" is no longer at version ${revisionId}`),
+            );
+          }
+          return this.toStorageObject(existing);
+        }
 
-        // If the caller passed back a revisionId, enforce it — otherwise use the
-        // version we just fetched (last-writer-wins from this client's perspective).
-        const expectedVersion = update.metadata?.revisionId
-          ? Number(update.metadata.revisionId)
-          : existing.sys.version;
+        // With a revisionId, Contentful writes only if the entry is still at that version.
+        // Without one, use the version just read: the last writer wins.
+        const expectedVersion = revisionId ? Number(revisionId) : existing.sys.version;
         const merged: ContentfulEntry['fields'] = { ...existing.fields, ...this.contentToFields(update.content) };
         const updated = yield* liftResult(this.dataSource.updateEntry(entryId, expectedVersion, merged));
         return this.toStorageObject(updated);
@@ -364,7 +375,8 @@ export class ContentfulStorageRepository extends StorageRepository {
               continue;
             }
             // Deleting a content type is a separate (rare) admin operation —
-            // we intentionally don't expose it through removeAtoms.
+            // we intentionally don't expose it through removeAtoms. Contentful
+            // itself refuses to deactivate a content type that has entries.
             yield* emit.recoverableError(
               new ForbiddenError(
                 `Deleting content types is an admin operation; do it via the Contentful UI or CMA admin tools`,
@@ -503,6 +515,16 @@ export class ContentfulStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject PUTs the entry id without `X-Contentful-Version`, which Contentful '
+          + 'answers with 409 when the entry exists. updateObject with a revisionId sends it as '
+          + '`X-Contentful-Version`, which Contentful answers with 409 when the entry changed since. '
+          + 'removeAtoms never deletes a content type, and Contentful refuses to deactivate one that has '
+          + 'entries.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

@@ -77,24 +77,41 @@ creates or edits them.
   references, `a`, `;` and `,` continuations, with relative IRIs resolved against the container URL.
   Blank nodes, collections and typed or language-tagged literals are not supported. `parseTurtle`,
   `serializeTurtle`, `resolveIri` and `RDF_TYPE_IRI` are exported.
-- **Writes.** `createObject` sends `If-None-Match: *`, so a concurrent create of the same resource
-  fails with `EntryAlreadyExistsError` instead of overwriting it. Missing ancestor containers are
-  created explicitly, because LDP servers differ on creating them. `Content-Type` follows the
-  extension (`application/json`, `text/markdown`, `text/yaml`, …, otherwise
-  `application/octet-stream`).
+- **Writes.** Missing ancestor containers are created explicitly, because LDP servers differ on
+  creating them. `Content-Type` follows the extension (`application/json`, `text/markdown`,
+  `text/yaml`, …, otherwise `application/octet-stream`).
 - **Revisions.** `metadata.revisionId` is the resource's ETag, or `undefined` when the server sends
-  none. `updateObject` with a `metadata.revisionId` fails with `VersionMismatchError` when the
-  resource's current ETag differs. The repository compares it with the ETag from its `HEAD` probe,
-  because the Solid Protocol doesn't require servers to honour conditional requests, and also sends
-  it as `If-Match` to catch a write that lands between the probe and the `PUT`.
+  none.
 - **Metadata.** `createdAt` and `updatedAt` both come from `Last-Modified`.
 - **Removal.** LDP has no bulk delete, so `removeAtoms` sends one `DELETE` per key. An empty
-  container is deleted. A non-empty one is skipped with a recoverable `ForbiddenError`, including
-  one the server refuses with 409 because it gained a child before the `DELETE`. A missing key is
-  skipped with a recoverable `NotFoundError`, and any other failed request with its own error.
+  container is deleted. A non-empty one is skipped with a recoverable `ForbiddenError`. A missing
+  key is skipped with a recoverable `NotFoundError`, and any other failed request with its own
+  error.
+- **Stored content.** A resource whose content doesn't parse with its extension's serializer fails
+  `getObject` with `InvalidData`.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full container listing; LDP
   paging through `Link` headers is not used. Cursor pagination and `subscribeChanges` are not
   supported.
+
+## Concurrent writes
+
+The Solid Protocol requires servers to conform to HTTP Semantics (RFC 9110), and RFC 9110 has the
+origin server evaluate `If-Match` and `If-None-Match` before it writes. The repository relies on
+that.
+
+- **`ifAbsent`: `enforced` with one registered extension, otherwise `best-effort`.** `createObject`
+  sends its `PUT` with `If-None-Match: *`, so the server refuses it with 412 when the resource
+  exists, and the create fails with `EntryAlreadyExistsError`. The check is per URL: with several
+  extensions registered, a racing create of the same key under another extension goes to another
+  URL, and only the `HEAD` probes catch it.
+- **`ifVersion`: `enforced`.** `updateObject` with a `metadata.revisionId` sends it as `If-Match`,
+  so the server refuses the `PUT` with 412 when the ETag has changed, and the update fails with
+  `VersionMismatchError`. The repository also compares it with the ETag from its `HEAD` probe, so a
+  stale update fails without being sent. A server that sends no ETag gives no revision to check.
+- **`ifEmpty`: `enforced`.** The Solid Protocol requires a server to answer 409 to a `DELETE` on a
+  container that still contains resources. The repository lists the container first and skips it
+  when it has children; a 409 for a child added in the meantime is skipped the same way, with a
+  recoverable `ForbiddenError`.
 
 ## Errors
 

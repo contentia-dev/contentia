@@ -3,6 +3,7 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
+  ConflictError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -21,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -31,16 +31,20 @@ import {
   type Capabilities,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
 import { unsupportedChanges } from 'contentia/storage';
 import {
+  type FirestoreCommitResult,
   FirestoreDataSource,
   type FirestoreDataSourceOptions,
   type FirestoreDocument,
+  type FirestoreWrite,
   fromFirestoreFields,
   toFirestoreFields,
   validateSegments,
@@ -60,6 +64,15 @@ const trimSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 const TYPE_FIELD = '_type';
 const EXTENSION_FIELD = '_extension';
 const CONTENT_FIELD = '_content';
+
+/** How often a transaction Firestore aborts for contention is tried, as its client libraries do. */
+const MAX_TRANSACTION_ATTEMPTS = 5;
+
+/** The writes a transaction body wants committed, and the value to answer once they are. */
+interface TransactionPlan<A> {
+  readonly writes: readonly FirestoreWrite[];
+  readonly value: A;
+}
 
 /**
  * Strip the standard Firestore resource prefix off a document name to get
@@ -92,6 +105,12 @@ const pathFromDocumentName = (name: string): string => {
  * Path segments must match `^[A-Za-z0-9._-]+$` and must not be `.`, `..`
  * or `__*__`, so they're safe as Firestore document IDs. Anything outside
  * that surface area is rejected upfront with `BadRequestError`.
+ *
+ * Concurrent writers: `createObject`, `createFolder` and the folder case of
+ * `removeAtoms` read and write in one read-write transaction, which Firestore
+ * isolates serializably, and `updateObject` sends the caller's `revisionId`
+ * (the document's `updateTime`) as a `PATCH` precondition. Every write
+ * precondition is checked by Firestore as part of the write.
  *
  * Runtime-agnostic — only depends on `fetch`. Caller owns OAuth2 refresh via
  * the optional `tokenProvider` callback.
@@ -127,28 +146,90 @@ export class FirestoreStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
+  /** The object a file document holds, its stored content deserialized. */
+  private toStorageObject(
+    key: string,
+    doc: FirestoreDocument,
+    extension: string,
+  ): Effect.Effect<StorageObject, ContentiaError> {
+    return Effect.map(
+      deserializeStorageContent(this.serializerRegistry, {
+        key,
+        extension,
+        raw: String(fromFirestoreFields(doc.fields ?? {})[CONTENT_FIELD] ?? ''),
+      }),
+      (content): StorageObject => ({
+        type: 'object',
+        key: trimSlashes(key),
+        createdAt: doc.createTime,
+        updatedAt: doc.updateTime,
+        content,
+        metadata: { extension, revisionId: doc.updateTime },
+      }),
+    );
   }
 
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
+  /**
+   * Run `body` in a read-write transaction and commit the writes it plans. `body` reads with the
+   * transaction id it is given; Firestore treats those reads and the commit as happening at one
+   * commit time, so the commit lands only if nothing it read has changed. A body that fails, or
+   * plans no writes, rolls the transaction back. A transaction Firestore aborts for contention is
+   * retried from the start, with a fresh read.
+   */
+  private runTransaction<A>(
+    body: (transaction: string) => Effect.Effect<TransactionPlan<A>, ContentiaError>,
+  ): Effect.Effect<{ value: A, commit: FirestoreCommitResult | null }, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      let retryOf: string | undefined;
+      for (let attempt = 0; attempt < MAX_TRANSACTION_ATTEMPTS; attempt++) {
+        const transaction = yield* liftResult(this.dataSource.beginTransaction(retryOf));
+        retryOf = transaction;
+        const plan = yield* Effect.result(body(transaction));
+        if (Result.isFailure(plan) || plan.success.writes.length === 0) {
+          // Releases the locks the reads took; the transaction expires on its own if this fails.
+          yield* Effect.promise(() => this.dataSource.rollback(transaction));
+          if (Result.isSuccess(plan)) return { value: plan.success.value, commit: null };
+          if (plan.failure instanceof ConflictError) continue;
+          return yield* Effect.fail(plan.failure);
+        }
+        const committed = yield* Effect.promise(() => this.dataSource.commit(plan.success.writes, transaction));
+        if (Result.isSuccess(committed)) return { value: plan.success.value, commit: committed.success };
+        if (!(committed.failure instanceof ConflictError)) return yield* Effect.fail(committed.failure);
+      }
+      return yield* Effect.fail(
+        new ConflictError(
+          `Firestore aborted the transaction ${MAX_TRANSACTION_ATTEMPTS} times because of contention; try again`,
+        ),
       );
+    });
+  }
+
+  /**
+   * The writes that create the missing folders among `ancestors`, given their documents as read
+   * in a transaction. Fails when an ancestor holds a file.
+   */
+  private folderChainWrites(
+    ancestors: ReadonlyArray<readonly string[]>,
+    docs: ReadonlyArray<FirestoreDocument | null>,
+  ): ContentiaResult<FirestoreWrite[]> {
+    const writes: FirestoreWrite[] = [];
+    for (let i = 0; i < ancestors.length; i++) {
+      const doc = docs[i];
+      if (!doc) {
+        writes.push({
+          kind: 'set',
+          segments: ancestors[i],
+          fields: toFirestoreFields({ [TYPE_FIELD]: 'folder' }),
+          precondition: { exists: false },
+        });
+      } else if (fromFirestoreFields(doc.fields ?? {})[TYPE_FIELD] !== 'folder') {
+        // A file's document id is `<name>.<ext>`, so the folder `a.md` would be the file `a`.
+        return Result.fail(
+          new EntryAlreadyExistsError(`Cannot create folder "${ancestors[i].join('/')}": a file is stored there`),
+        );
+      }
     }
-    return serializer.deserializeDocumentFileContents(raw, {});
+    return Result.succeed(writes);
   }
 
   /**
@@ -201,18 +282,7 @@ export class FirestoreStorageRepository extends StorageRepository {
         if (!found) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         }
-        const fields = fromFirestoreFields(found.doc.fields ?? {});
-        const content = yield* Effect.promise(() =>
-          this.deserialize(found.extension, String(fields[CONTENT_FIELD] ?? ''))
-        );
-        return {
-          type: 'object',
-          key: trimSlashes(key),
-          createdAt: found.doc.createTime,
-          updatedAt: found.doc.updateTime,
-          content,
-          metadata: { extension: found.extension, revisionId: found.doc.updateTime },
-        } satisfies StorageObject;
+        return yield* this.toStorageObject(key, found.doc, found.extension);
       })
     );
   }
@@ -270,30 +340,14 @@ export class FirestoreStorageRepository extends StorageRepository {
     );
   }
 
-  /** Idempotently write a folder marker document for every ancestor of `folderKey`. */
-  private async ensureFolderChain(folderKey: string): Promise<ContentiaResult<void>> {
-    const segmentsResult = validateSegments(folderKey);
-    if (Result.isFailure(segmentsResult)) return Result.fail(segmentsResult.failure);
-    const segments = segmentsResult.success;
-    for (let i = 0; i < segments.length; i++) {
-      const prefix = segments.slice(0, i + 1);
-      const existing = await this.dataSource.getDocument(prefix);
-      if (Result.isFailure(existing)) return Result.fail(existing.failure);
-      if (existing.success) {
-        if (fromFirestoreFields(existing.success.fields ?? {})[TYPE_FIELD] === 'folder') continue;
-        // A file's document id is `<name>.<ext>`, so the folder `a.md` would be the file `a`.
-        return Result.fail(
-          new EntryAlreadyExistsError(`Cannot create folder "${prefix.join('/')}": a file is stored there`),
-        );
-      }
-      const put = await this.dataSource.putDocument(prefix, toFirestoreFields({ [TYPE_FIELD]: 'folder' }));
-      if (Result.isFailure(put)) return Result.fail(put.failure);
-    }
-    return Result.succeed(undefined);
-  }
-
+  /**
+   * Create an object. The key under every registered extension and each ancestor folder are read
+   * in one transaction, and the commit writes the file and any missing folders only if none of
+   * those documents changed since: a concurrent create of the key, under any extension, or a
+   * concurrent removal of an ancestor folder, makes one of the two writes fail or retry.
+   */
   createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(emit =>
+    return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
@@ -304,65 +358,106 @@ export class FirestoreStorageRepository extends StorageRepository {
         if (segments.length === 0) {
           return yield* Effect.fail(new BadRequestError('Cannot create the root as an object'));
         }
-        const existing = yield* liftResult(this.findExistingFile(create.key));
-        if (existing) {
-          return yield* Effect.fail(
-            new EntryAlreadyExistsError(
-              `An object with key "${create.key}" already exists with extension .${existing.extension}`,
-            ),
-          );
-        }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
 
         const parentSegments = segments.slice(0, -1);
-        if (parentSegments.length > 0) {
-          yield* liftResult(this.ensureFolderChain(parentSegments.join('/')));
-        }
-
         const baseName = segments[segments.length - 1];
-        const fullSegments = [...parentSegments, `${baseName}.${extension}`];
-        // Create-only, so a concurrent create of the same key fails instead of being overwritten.
-        yield* liftResult(this.dataSource.putDocument(
-          fullSegments,
-          toFirestoreFields({
-            [TYPE_FIELD]: 'file',
-            [EXTENSION_FIELD]: extension,
-            [CONTENT_FIELD]: serialized,
-          }),
-          { exists: false },
-        ));
-        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
+        const fileSegments = [...parentSegments, `${baseName}.${extension}`];
+        const otherExtensions = this.availableExtensions.filter(ext => ext !== extension);
+        const variants = otherExtensions.map(ext => [...parentSegments, `${baseName}.${ext}`]);
+        const ancestors = parentSegments.map((_, i) => parentSegments.slice(0, i + 1));
+
+        const { commit } = yield* this.runTransaction(transaction =>
+          Effect.gen({ self: this }, function*() {
+            const docs = yield* liftResult(
+              this.dataSource.batchGet([fileSegments, ...variants, ...ancestors], transaction),
+            );
+            if (docs[0]) {
+              const isFile = fromFirestoreFields(docs[0].fields ?? {})[TYPE_FIELD] === 'file';
+              return yield* Effect.fail(
+                new EntryAlreadyExistsError(
+                  isFile
+                    ? `An object with key "${create.key}" already exists with extension .${extension}`
+                    : `Cannot create "${create.key}" as .${extension}: a folder is stored at that document id`,
+                ),
+              );
+            }
+            const clash = otherExtensions.find((_, i) => {
+              const doc = docs[1 + i];
+              return doc !== null && fromFirestoreFields(doc.fields ?? {})[TYPE_FIELD] === 'file';
+            });
+            if (clash !== undefined) {
+              return yield* Effect.fail(
+                new EntryAlreadyExistsError(
+                  `An object with key "${create.key}" already exists with extension .${clash}`,
+                ),
+              );
+            }
+            const folderWrites = yield* Effect.fromResult(
+              this.folderChainWrites(ancestors, docs.slice(1 + variants.length)),
+            );
+            const fileWrite: FirestoreWrite = {
+              kind: 'set',
+              segments: fileSegments,
+              fields: toFirestoreFields({
+                [TYPE_FIELD]: 'file',
+                [EXTENSION_FIELD]: extension,
+                [CONTENT_FIELD]: serialized,
+              }),
+              precondition: { exists: false },
+            };
+            return { writes: [...folderWrites, fileWrite], value: undefined };
+          })
+        );
+        // The commit's own update time, rather than a read-back that could see a later write.
+        const updateTime = commit?.writeResults.at(-1)?.updateTime ?? commit?.commitTime;
+        return yield* this.toStorageObject(create.key, {
+          name: fileSegments.join('/'),
+          fields: toFirestoreFields({ [CONTENT_FIELD]: serialized }),
+          createTime: updateTime,
+          updateTime,
+        }, extension);
       })
     );
   }
 
+  /**
+   * Replace an object's content. The `PATCH` carries the caller's `revisionId` as the
+   * `currentDocument.updateTime` precondition, so Firestore refuses it when the document changed
+   * since; without one, it is conditional on the document still existing.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(emit =>
+    return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
         const found = yield* liftResult(this.findExistingFile(update.key));
         if (!found) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
+        if (!update.content) return yield* this.toStorageObject(update.key, found.doc, found.extension);
         const expected = update.metadata?.revisionId;
-        if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(found.extension, update.content!));
-          // Reuse the doc's existing segments — we know its path from `doc.name`.
-          const path = pathFromDocumentName(found.doc.name);
-          const segments = this.segmentsFromWirePath(path);
-          // Conditional on the caller's revision when given; otherwise only on the document still
-          // existing, so an update never recreates a document deleted since it was read.
-          yield* liftResult(this.dataSource.putDocument(
-            segments,
-            toFirestoreFields({
-              [TYPE_FIELD]: 'file',
-              [EXTENSION_FIELD]: found.extension,
-              [CONTENT_FIELD]: serialized,
-            }),
-            expected !== undefined ? { updateTime: expected } : { exists: true },
-          ));
-        }
-        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: update.key,
+          extension: found.extension,
+          content: update.content,
+        });
+        // Reuse the doc's existing segments — we know its path from `doc.name`.
+        const segments = this.segmentsFromWirePath(pathFromDocumentName(found.doc.name));
+        const written = yield* liftResult(this.dataSource.putDocument(
+          segments,
+          toFirestoreFields({
+            [TYPE_FIELD]: 'file',
+            [EXTENSION_FIELD]: found.extension,
+            [CONTENT_FIELD]: serialized,
+          }),
+          expected !== undefined ? { updateTime: expected } : { exists: true },
+        ));
+        // The PATCH answers with the document it wrote; a read-back could see a later write.
+        return yield* this.toStorageObject(update.key, written, found.extension);
       })
     );
   }
@@ -395,10 +490,22 @@ export class FirestoreStorageRepository extends StorageRepository {
     return out;
   }
 
+  /** Write a folder marker for the folder and each missing ancestor, in one transaction. */
   createFolder(folderCreate: FolderCreate): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(emit =>
       Effect.gen({ self: this }, function*() {
-        yield* liftResult(this.ensureFolderChain(folderCreate.key));
+        const segmentsResult = validateSegments(folderCreate.key);
+        if (Result.isFailure(segmentsResult)) return yield* Effect.fail(segmentsResult.failure);
+        const segments = segmentsResult.success;
+        if (segments.length > 0) {
+          const chain = segments.map((_, i) => segments.slice(0, i + 1));
+          yield* this.runTransaction(transaction =>
+            Effect.gen({ self: this }, function*() {
+              const docs = yield* liftResult(this.dataSource.batchGet(chain, transaction));
+              return { writes: yield* Effect.fromResult(this.folderChainWrites(chain, docs)), value: undefined };
+            })
+          );
+        }
         return yield* ContentiaTask.runValueForwarding(this.getFolder(folderCreate.key), emit);
       })
     );
@@ -432,18 +539,21 @@ export class FirestoreStorageRepository extends StorageRepository {
           }
           const fields = direct.success ? fromFirestoreFields(direct.success.fields ?? {}) : null;
           if (fields && fields[TYPE_FIELD] === 'folder') {
-            const children = yield* Effect.result(liftResult(this.dataSource.listCollection(segments)));
-            if (Result.isFailure(children)) {
-              yield* emit.recoverableError(children.failure);
-              skipped += 1;
-              continue;
-            }
-            if (children.success.length > 0) {
-              yield* emit.recoverableError(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
-              skipped += 1;
-              continue;
-            }
-            const deleted = yield* Effect.result(liftResult(this.dataSource.deleteDocument(segments)));
+            // The marker read and the check for items happen in the transaction that deletes the
+            // marker, so the delete commits only while the folder is still empty.
+            const deleted = yield* Effect.result(this.runTransaction(transaction =>
+              Effect.gen({ self: this }, function*() {
+                const [folder] = yield* liftResult(this.dataSource.batchGet([segments], transaction));
+                if (!folder || fromFirestoreFields(folder.fields ?? {})[TYPE_FIELD] !== 'folder') {
+                  return yield* Effect.fail(new NotFoundError(`No folder found at key "${key}"`));
+                }
+                if (yield* liftResult(this.dataSource.hasItems(segments, transaction))) {
+                  return yield* Effect.fail(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
+                }
+                const write: FirestoreWrite = { kind: 'delete', segments };
+                return { writes: [write], value: undefined };
+              })
+            ));
             if (Result.isFailure(deleted)) {
               yield* emit.recoverableError(deleted.failure);
               skipped += 1;
@@ -603,6 +713,16 @@ export class FirestoreStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject and createFolder read the key, under every registered extension, and its '
+          + 'ancestor folders in a Firestore transaction, and commit only if none of them changed. '
+          + 'updateObject sends the revisionId as the currentDocument.updateTime precondition of its PATCH. '
+          + 'removeAtoms reads a folder and queries it for one item in the transaction that deletes it, so '
+          + 'the delete commits only while the folder is empty.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

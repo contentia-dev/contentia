@@ -1,7 +1,16 @@
 import * as Cause from 'effect/Cause';
 import * as Result from 'effect/Result';
 
-import { ContentiaError, type ContentiaResult, InternalError, NotFoundError, QuotaExceededError } from 'contentia/core';
+import {
+  ContentiaError,
+  type ContentiaResult,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  QuotaExceededError,
+  VersionMismatchError,
+} from 'contentia/core';
 import type { Key } from 'contentia/storage';
 
 import type { WebStorageEntry } from '../../domain/entities/web-storage-entry.js';
@@ -23,6 +32,25 @@ interface WebStorageEnvelope {
 
 /** Marker file name used to represent an explicitly-created, possibly-empty folder. */
 const FOLDER_MARKER = '.keep';
+
+/**
+ * The revision of a stored entry: a cyrb53 hash of its raw stored string, which carries the body
+ * and the `updatedAt` of the write. Not cryptographic; it only has to tell two stored states apart.
+ */
+const revisionOf = (raw: string): string => {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
+  h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
+  h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+};
 
 const isQuotaError = (error: unknown): boolean => {
   if (typeof DOMException !== 'undefined' && error instanceof DOMException) {
@@ -61,6 +89,12 @@ const mapStorageError = (error: unknown, message: string): ContentiaError => {
  * observe each other's keys (or unrelated data already in that `Storage`) — see
  * {@link listPhysicalEntries}, the single point all reads/writes/listings funnel
  * through for the namespace-prefix filter.
+ *
+ * Each conditional write ({@link createIfAbsent}, {@link update}, {@link deleteAtoms})
+ * checks and writes in one synchronous step, with no `await` in between, so
+ * nothing else on the same page can interleave. Other tabs and windows of the
+ * same origin share `localStorage` without any locking (HTML Standard, Web
+ * storage), so their writes still can.
  */
 export class WebStorageDataSource {
   constructor(
@@ -105,19 +139,40 @@ export class WebStorageDataSource {
     return entries;
   }
 
-  private readEnvelope(physicalKey: string): WebStorageEnvelope | null {
+  /** The envelope at `physicalKey` and the raw string it was parsed from; `null` when absent or not an envelope. */
+  private readStored(physicalKey: string): { envelope: WebStorageEnvelope, raw: string } | null {
     const raw = this.storage.getItem(physicalKey);
     if (raw === null) return null;
     try {
-      return JSON.parse(raw) as WebStorageEnvelope;
+      return { envelope: JSON.parse(raw) as WebStorageEnvelope, raw };
     } catch {
       return null;
     }
   }
 
-  private async resolveKeyWithExtension(
+  private readEnvelope(physicalKey: string): WebStorageEnvelope | null {
+    return this.readStored(physicalKey)?.envelope ?? null;
+  }
+
+  private physicalKeyFor(key: Key, extension: string): { physicalKey: string, logicalKey: string } {
+    const keyWithoutExt = this.stripExtension(this.normalizeKey(key));
+    const logicalWithExt = extension ? `${keyWithoutExt}.${extension}` : keyWithoutExt;
+    return { physicalKey: this.toPhysicalKey(logicalWithExt), logicalKey: keyWithoutExt };
+  }
+
+  private writeEnvelope(physicalKey: string, content: string, existing: WebStorageEnvelope | null): void {
+    const now = new Date().toISOString();
+    const envelope: WebStorageEnvelope = {
+      body: content,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.storage.setItem(physicalKey, JSON.stringify(envelope));
+  }
+
+  private resolveKeyWithExtension(
     key: Key,
-  ): Promise<{ physicalKey: string, logicalKey: string, extension: string } | null> {
+  ): { physicalKey: string, logicalKey: string, extension: string } | null {
     const normalized = this.normalizeKey(key);
     const keyWithoutExt = this.stripExtension(normalized);
     for (const ext of this.availableExtensions) {
@@ -133,32 +188,33 @@ export class WebStorageDataSource {
   /** Check if an object exists with any of the available extensions. Returns the extension if found. */
   async findExistingObjectExtension(key: Key): Promise<string | null> {
     try {
-      const resolved = await this.resolveKeyWithExtension(key);
+      const resolved = this.resolveKeyWithExtension(key);
       return resolved?.extension ?? null;
     } catch {
       return null;
     }
   }
 
-  async getObjectContents(key: Key): Promise<ContentiaResult<{ content: string, key: string, extension: string }>> {
+  /** The stored body, and the revision of the same read. */
+  async getObjectContents(
+    key: Key,
+  ): Promise<ContentiaResult<{ content: string, key: string, extension: string, revision: string }>> {
     try {
-      const resolved = await this.resolveKeyWithExtension(key);
-      if (!resolved) {
+      const resolved = this.resolveKeyWithExtension(key);
+      const stored = resolved ? this.readStored(resolved.physicalKey) : null;
+      if (!resolved || !stored) {
         return Result.fail(
           new NotFoundError(`Object at ${key} does not exist`, {
             translation: { message: 'storage.web.fileNotFound' },
           }),
         );
       }
-      const envelope = this.readEnvelope(resolved.physicalKey);
-      if (!envelope) {
-        return Result.fail(
-          new NotFoundError(`Object at ${key} does not exist`, {
-            translation: { message: 'storage.web.fileNotFound' },
-          }),
-        );
-      }
-      return Result.succeed({ content: envelope.body, key: resolved.logicalKey, extension: resolved.extension });
+      return Result.succeed({
+        content: stored.envelope.body,
+        key: resolved.logicalKey,
+        extension: resolved.extension,
+        revision: revisionOf(stored.raw),
+      });
     } catch (error) {
       return Result.fail(mapStorageError(error, `Failed to read object at ${key}`));
     }
@@ -168,7 +224,7 @@ export class WebStorageDataSource {
     ContentiaResult<{ createdAt: Date, updatedAt: Date, key: string, extension: string }>
   > {
     try {
-      const resolved = await this.resolveKeyWithExtension(key);
+      const resolved = this.resolveKeyWithExtension(key);
       if (!resolved) {
         return Result.fail(
           new NotFoundError(`Object at ${key} does not exist`, {
@@ -262,45 +318,113 @@ export class WebStorageDataSource {
     }
   }
 
+  /** Write `content` unconditionally, creating the entry or overwriting it. */
   async createOrUpdate(key: Key, content: string, extension: string): Promise<ContentiaResult<{ key: string }>> {
     try {
-      const normalized = this.normalizeKey(key);
-      const keyWithoutExt = this.stripExtension(normalized);
-      const logicalWithExt = extension ? `${keyWithoutExt}.${extension}` : keyWithoutExt;
-      const physicalKey = this.toPhysicalKey(logicalWithExt);
-
-      const existing = this.readEnvelope(physicalKey);
-      const now = new Date().toISOString();
-      const envelope: WebStorageEnvelope = {
-        body: content,
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-      };
-      this.storage.setItem(physicalKey, JSON.stringify(envelope));
-      return Result.succeed({ key: keyWithoutExt });
+      const { physicalKey, logicalKey } = this.physicalKeyFor(key, extension);
+      this.writeEnvelope(physicalKey, content, this.readEnvelope(physicalKey));
+      return Result.succeed({ key: logicalKey });
     } catch (error) {
       return Result.fail(mapStorageError(error, `Failed to write object at ${key}`));
     }
   }
 
-  /** Delete objects by their logical key. Directories are not recursively removed (mirrors `storage-r2`). */
-  async *deleteObjects(keys: readonly Key[]): AsyncGenerator<ContentiaResult<Key>> {
+  /**
+   * Write `content` only when no object exists at `key` under any extension;
+   * otherwise fail with `EntryAlreadyExistsError`. The check and the write are
+   * one synchronous step.
+   */
+  async createIfAbsent(key: Key, content: string, extension: string): Promise<ContentiaResult<{ key: string }>> {
+    try {
+      const existing = this.resolveKeyWithExtension(key);
+      if (existing) {
+        return Result.fail(
+          new EntryAlreadyExistsError(
+            `An object with key "${existing.logicalKey}" already exists with extension .${existing.extension}`,
+          ),
+        );
+      }
+      const { physicalKey, logicalKey } = this.physicalKeyFor(key, extension);
+      this.writeEnvelope(physicalKey, content, null);
+      return Result.succeed({ key: logicalKey });
+    } catch (error) {
+      return Result.fail(mapStorageError(error, `Failed to write object at ${key}`));
+    }
+  }
+
+  /**
+   * Overwrite the existing object at `key`.`extension` with `content` (or, when
+   * `content` is `undefined`, only run the checks). Fails with `NotFoundError`
+   * when the object is gone and, when `expectedRevision` is given, with
+   * `VersionMismatchError` when the stored revision differs. The checks and the
+   * write are one synchronous step.
+   */
+  async update(
+    key: Key,
+    extension: string,
+    content: string | undefined,
+    expectedRevision: string | undefined,
+  ): Promise<ContentiaResult<{ key: string }>> {
+    try {
+      const { physicalKey, logicalKey } = this.physicalKeyFor(key, extension);
+      const stored = this.readStored(physicalKey);
+      if (!stored) {
+        return Result.fail(
+          new NotFoundError(`Object at ${key} does not exist`, {
+            translation: { message: 'storage.web.fileNotFound' },
+          }),
+        );
+      }
+      const current = revisionOf(stored.raw);
+      if (expectedRevision !== undefined && current !== expectedRevision) {
+        return Result.fail(
+          new VersionMismatchError(`Object "${logicalKey}" is at revision ${current}, not ${expectedRevision}`),
+        );
+      }
+      if (content !== undefined) this.writeEnvelope(physicalKey, content, stored.envelope);
+      return Result.succeed({ key: logicalKey });
+    } catch (error) {
+      return Result.fail(mapStorageError(error, `Failed to write object at ${key}`));
+    }
+  }
+
+  /**
+   * Delete atoms by their logical key: an object, or a folder that holds
+   * nothing but its `.keep` marker. A folder with anything else in it is
+   * refused with a `ForbiddenError` and left untouched. Each key is checked and
+   * deleted in one synchronous step.
+   */
+  async *deleteAtoms(keys: readonly Key[]): AsyncGenerator<ContentiaResult<Key>> {
     for (const key of keys) {
       try {
-        const resolved = await this.resolveKeyWithExtension(key);
-        if (!resolved) {
-          yield Result.fail(
-            new NotFoundError(`Object at ${key} does not exist`, {
-              translation: { message: 'storage.web.fileNotFound' },
-            }),
-          );
-          continue;
-        }
-        this.storage.removeItem(resolved.physicalKey);
-        yield Result.succeed(resolved.logicalKey);
+        yield this.deleteAtom(key);
       } catch (error) {
-        yield Result.fail(mapStorageError(error, `Failed to delete object at ${key}`));
+        yield Result.fail(mapStorageError(error, `Failed to delete atom at ${key}`));
       }
     }
+  }
+
+  private deleteAtom(key: Key): ContentiaResult<Key> {
+    const resolved = this.resolveKeyWithExtension(key);
+    if (resolved) {
+      this.storage.removeItem(resolved.physicalKey);
+      return Result.succeed(resolved.logicalKey);
+    }
+    const normalized = this.normalizeKey(key);
+    const prefix = normalized ? `${normalized}/` : '';
+    const marker = `${prefix}${FOLDER_MARKER}`;
+    const inFolder = this.listPhysicalEntries().filter(e => e.logicalKeyWithExtension.startsWith(prefix));
+    if (inFolder.length === 0) {
+      return Result.fail(
+        new NotFoundError(`Atom at ${key} does not exist`, {
+          translation: { message: 'storage.web.fileNotFound' },
+        }),
+      );
+    }
+    if (inFolder.some(e => e.logicalKeyWithExtension !== marker)) {
+      return Result.fail(new ForbiddenError(`Folder "${normalized}" is not empty`));
+    }
+    for (const entry of inFolder) this.storage.removeItem(entry.physicalKey);
+    return Result.succeed(normalized);
   }
 }

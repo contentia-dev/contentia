@@ -22,6 +22,25 @@ export interface S3PutObjectInput {
   ContentType?: string;
   /** User metadata, sent as `x-amz-meta-*` headers. */
   Metadata?: Record<string, string>;
+  /**
+   * `'*'` writes only when no object exists at `Key` (the `If-None-Match`
+   * header). S3 answers `412 PreconditionFailed` when one does, and
+   * `409 ConditionalRequestConflict` when a conflicting write or delete is in
+   * flight.
+   */
+  IfNoneMatch?: string;
+  /**
+   * Writes only when the stored object's ETag equals this value (the
+   * `If-Match` header). S3 answers `412 PreconditionFailed` on a mismatch,
+   * `404 NoSuchKey` when no object exists at `Key`, and
+   * `409 ConditionalRequestConflict` when a conflicting write is in flight.
+   */
+  IfMatch?: string;
+}
+
+export interface S3PutObjectOutput {
+  /** ETag of the object just written. */
+  ETag?: string;
 }
 
 export interface S3DeleteObjectInput {
@@ -86,4 +105,14 @@ export interface S3Config {
    * as `tenant-a/docs/x.json`. Leading/trailing slashes are normalised.
    */
   keyPrefix?: string;
+  /**
+   * Send `If-None-Match` on `createObject` and `If-Match` on `updateObject`
+   * with a `revisionId`, so the store rejects a conflicting write. Defaults to
+   * `true`. Set it to `false` for a store that does not support conditional
+   * `PutObject`: one that rejects the headers (some answer
+   * `501 NotImplemented`) or silently ignores them. The repository then checks
+   * before writing, in a separate request, and `getCapabilities()` reports
+   * `best-effort`.
+   */
+  conditionalWrites?: boolean;
 }

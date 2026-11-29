@@ -7,12 +7,15 @@ import {
   LdapDataSource,
   type LdapEntry,
   type LdapModifyChange,
+  type LdapModifyOptions,
   type LdapOps,
   type LdapSearchOptions,
 } from '../ldap-datasource.js';
 import { LdapStorageRepository } from '../ldap-storage-repository.js';
 
-export const BASE_DN = 'ou=cms,dc=example,dc=com';
+/** The fake's naming context: the one entry that may be added without a parent. */
+export const SUFFIX = 'dc=example,dc=com';
+export const BASE_DN = `ou=cms,${SUFFIX}`;
 
 export interface FakeLdapEntry {
   dn: string;
@@ -88,6 +91,12 @@ const parseFilter = (input: string): Filter => {
 
 const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/** User and operational values of `attr`: a filter matches both, as on a real server. */
+const valuesOf = (entry: FakeLdapEntry, attr: string): string[] | undefined => {
+  const operational = entry.operational[attr];
+  return operational === undefined ? entry.attributes[attr] : [operational];
+};
+
 const evalFilter = (entry: FakeLdapEntry, filter: Filter): boolean => {
   switch (filter.kind) {
     case 'and':
@@ -97,9 +106,9 @@ const evalFilter = (entry: FakeLdapEntry, filter: Filter): boolean => {
     case 'not':
       return !evalFilter(entry, filter.filter);
     case 'present':
-      return entry.attributes[filter.attr] !== undefined;
+      return valuesOf(entry, filter.attr) !== undefined;
     case 'eq': {
-      const values = entry.attributes[filter.attr] ?? [];
+      const values = valuesOf(entry, filter.attr) ?? [];
       if (filter.hasWildcard) {
         const re = new RegExp('^' + filter.value.split('*').map(escapeRegex).join('.*') + '$');
         return values.some(v => re.test(v));
@@ -162,7 +171,10 @@ const checkValues = (dn: string, name: string, values: ReadonlyArray<string>): v
 /**
  * An in-memory {@link LdapOps} that evaluates the repository's real filter
  * strings and maintains `entryCSN` / `createTimestamp` / `modifyTimestamp`
- * the way OpenLDAP does.
+ * the way OpenLDAP does. It refuses what a server refuses: an add on an
+ * existing DN or under a missing parent, a delete of an entry with children,
+ * and a modify whose RFC 4528 assertion the entry does not match. Each
+ * operation checks and applies in one synchronous step, as a server does.
  */
 export const createFakeLdapOps = (): { ops: LdapOps, entries: Map<string, FakeLdapEntry> } => {
   const entries = new Map<string, FakeLdapEntry>();
@@ -205,6 +217,9 @@ export const createFakeLdapOps = (): { ops: LdapOps, entries: Map<string, FakeLd
     async add(dn: string, attributes: Record<string, string | string[]>): Promise<void> {
       const norm = normaliseDn(dn);
       if (entries.has(norm)) throw ldapError('LdapEntryAlreadyExists', `Entry already exists: ${dn}`);
+      if (norm !== normaliseDn(SUFFIX) && !entries.has(normaliseDn(parentDnOf(dn)))) {
+        throw ldapError('LdapNoSuchObject', `Parent of ${dn} does not exist`);
+      }
       const normalised: Record<string, string[]> = {};
       for (const [k, v] of Object.entries(attributes)) {
         const values = Array.isArray(v) ? [...v] : [v];
@@ -223,9 +238,13 @@ export const createFakeLdapOps = (): { ops: LdapOps, entries: Map<string, FakeLd
       });
     },
 
-    async modify(dn: string, changes: ReadonlyArray<LdapModifyChange>): Promise<void> {
+    async modify(dn: string, changes: ReadonlyArray<LdapModifyChange>, options: LdapModifyOptions = {}): Promise<void> {
       const entry = entries.get(normaliseDn(dn));
       if (!entry) throw ldapError('LdapNoSuchObject', `No such object: ${dn}`);
+      // RFC 4528 §3: an assertion that is FALSE (or Undefined) stops the operation with assertionFailed.
+      if (options.assertion !== undefined && !evalFilter(entry, parseFilter(options.assertion))) {
+        throw ldapError('LdapAssertionFailed', `Assertion ${options.assertion} failed for ${dn}`);
+      }
       // A modify is atomic (RFC 4511 §4.6): apply to a copy, commit at the end.
       const next: Record<string, string[]> = { ...entry.attributes };
       for (const c of changes) {
@@ -268,7 +287,7 @@ export const createFakeLdapOps = (): { ops: LdapOps, entries: Map<string, FakeLd
           else await ops.del(op.dn);
           results.push({ status: 'OK' });
         } catch (e) {
-          results.push({ status: 'ERR', message: (e as Error).message });
+          results.push({ status: 'ERR', message: (e as Error).message, name: (e as Error).name });
         }
       }
       return results;
@@ -278,9 +297,11 @@ export const createFakeLdapOps = (): { ops: LdapOps, entries: Map<string, FakeLd
   return { ops, entries };
 };
 
-/** Adds the base entry; real LDAP requires the base DN to exist. */
-export const provisionBaseDn = (ops: LdapOps): Promise<void> =>
-  ops.add(BASE_DN, { objectClass: ['top', 'organizationalUnit'], ou: 'cms' });
+/** Adds the suffix and base entries; real LDAP requires the base DN to exist. */
+export const provisionBaseDn = async (ops: LdapOps): Promise<void> => {
+  await ops.add(SUFFIX, { objectClass: ['top', 'dcObject', 'organization'], dc: 'example', o: 'Example' });
+  await ops.add(BASE_DN, { objectClass: ['top', 'organizationalUnit'], ou: 'cms' });
+};
 
 const makeSerializerRegistry = () => ({
   json: {

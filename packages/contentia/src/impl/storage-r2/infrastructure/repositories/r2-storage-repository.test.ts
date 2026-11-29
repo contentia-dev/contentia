@@ -1,9 +1,38 @@
 import { describe, expect, it } from 'vitest';
 
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InvalidData,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
+import type { StorageSerializerRegistry } from 'contentia/storage';
 
 import { jsonSerializer } from '../../../../serializers/storage-serializers-json/index.js';
+import { InMemoryR2Bucket } from '../../testing.js';
 import { R2StorageRepository } from './r2-storage-repository.js';
+
+const setup = (serializers: StorageSerializerRegistry = { json: jsonSerializer }) => {
+  const bucket = new InMemoryR2Bucket();
+  return { bucket, repo: new R2StorageRepository(bucket as unknown as R2Bucket, serializers, 'json') };
+};
+
+/** The error a task fails with; fails the test when the task succeeds. */
+const failureOf = async (task: PromiseLike<unknown>): Promise<{ code?: unknown }> => {
+  try {
+    await task;
+  } catch (error) {
+    return error as { code?: unknown };
+  }
+  throw new Error('expected the task to fail, and it succeeded');
+};
+
+/** Another Worker's write, sent straight to the bucket. */
+const otherWriter = (bucket: InMemoryR2Bucket, key: string, content: object) => () =>
+  bucket.put(key, JSON.stringify(content));
 
 type Stored = { key: string, body: string, uploaded: Date, etag: string, customMetadata: Record<string, string> };
 
@@ -274,5 +303,101 @@ describe('R2StorageRepository — getCapabilities', () => {
     expect(caps.compatibilityDate.length).toBeGreaterThan(0);
     expect(caps.pagination).toBeDefined();
     expect(caps.pagination.supported).toBe(true);
+  });
+});
+
+describe('R2StorageRepository — concurrent writes', () => {
+  it('createObject: a create that lands between the check and the put wins, and this one fails', async () => {
+    const { bucket, repo } = setup();
+    bucket.beforeNext('put', otherWriter(bucket, 'race.json', { by: 'other' }));
+
+    expect((await failureOf(repo.createObject({ key: 'race', type: 'object', content: { by: 'repo' } }))).code)
+      .toBe(EntryAlreadyExistsError.CODE);
+    expect((await repo.getObject('race')).content).toEqual({ by: 'other' });
+  });
+
+  it('updateObject: a write that lands between the check and the put wins, and this one fails', async () => {
+    const { bucket, repo } = setup();
+    const created = await repo.createObject({ key: 'race', type: 'object', content: { v: 1 } });
+    bucket.beforeNext('put', otherWriter(bucket, 'race.json', { by: 'other' }));
+
+    const stale = repo.updateObject({ key: 'race', content: { by: 'repo' }, metadata: created.metadata });
+    expect((await failureOf(stale)).code).toBe(VersionMismatchError.CODE);
+    expect((await repo.getObject('race')).content).toEqual({ by: 'other' });
+  });
+
+  it('reports the unquoted etag as revisionId on every read and write', async () => {
+    const { bucket, repo } = setup();
+    const created = await repo.createObject({ key: 'a', type: 'object', content: { v: 1 } });
+    expect(created.metadata?.revisionId).toBe(bucket.store.get('a.json')!.etag);
+    const updated = await repo.updateObject({ key: 'a', content: { v: 2 }, metadata: created.metadata });
+    expect(updated.metadata?.revisionId).toBe(bucket.store.get('a.json')!.etag);
+    expect(updated.metadata?.revisionId).not.toMatch(/^"/);
+  });
+
+  it('an update without a revisionId is unconditional', async () => {
+    const { bucket, repo } = setup();
+    await repo.createObject({ key: 'a', type: 'object', content: { v: 1 } });
+    bucket.beforeNext('put', otherWriter(bucket, 'a.json', { by: 'other' }));
+
+    await repo.updateObject({ key: 'a', content: { by: 'repo' } });
+    expect((await repo.getObject('a')).content).toEqual({ by: 'repo' });
+  });
+
+  it('getObject takes the revisionId from the same read as the content', async () => {
+    const { bucket, repo } = setup();
+    await repo.createObject({ key: 'a', type: 'object', content: { v: 1 } });
+    // A write between two reads of one getObject must not pair old content with the new etag.
+    bucket.beforeNext('get', otherWriter(bucket, 'a.json', { v: 2 }));
+
+    const read = await repo.getObject('a');
+    expect(read.content).toEqual({ v: 2 });
+    expect(read.metadata?.revisionId).toBe(bucket.store.get('a.json')!.etag);
+  });
+
+  it('declares ifAbsent enforced only when one extension is registered', async () => {
+    expect((await setup().repo.getCapabilities()).writePreconditions)
+      .toMatchObject({ ifAbsent: 'enforced', ifVersion: 'enforced', ifEmpty: 'best-effort' });
+    expect((await setup({ json: jsonSerializer, txt: jsonSerializer }).repo.getCapabilities()).writePreconditions)
+      .toMatchObject({ ifAbsent: 'best-effort', ifVersion: 'enforced', ifEmpty: 'best-effort' });
+  });
+});
+
+describe('R2StorageRepository — removing folders', () => {
+  it('refuses a folder with an object in it and keeps the object', async () => {
+    const { repo } = setup();
+    await repo.createObject({ key: 'posts/a', type: 'object', content: { n: 1 } });
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['posts']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect((await repo.getObject('posts/a')).content).toEqual({ n: 1 });
+  });
+
+  it('removes an empty folder by deleting its .keep marker', async () => {
+    const { bucket, repo } = setup();
+    await repo.createFolder({ key: 'empty', type: 'folder' });
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty']));
+    expect(removed.data).toEqual(['empty']);
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(bucket.store.size).toBe(0);
+  });
+
+  it('never deletes an object written into the folder between the check and the delete', async () => {
+    const { bucket, repo } = setup();
+    await repo.createFolder({ key: 'empty', type: 'folder' });
+    bucket.beforeNext('delete', otherWriter(bucket, 'empty/late.json', { late: true }));
+
+    await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty']));
+    expect((await repo.getObject('empty/late')).content).toEqual({ late: true });
+  });
+});
+
+describe('R2StorageRepository — stored content', () => {
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const { bucket, repo } = setup();
+    await bucket.put('broken.json', '{ not json');
+    expect((await failureOf(repo.getObject('broken'))).code).toBe(InvalidData.CODE);
   });
 });

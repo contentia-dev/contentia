@@ -120,10 +120,11 @@ At least one is required. `headerProvider` replaces all the others when present.
   `_bulk_docs`; a conflict there means the folder already exists, and any other per-document error
   fails the call before the object is written. `getFolder` also finds a folder that has no document
   but has children.
-- **Revisions.** `updateObject` writes with the `_rev` it has just read, or with the caller's
-  `metadata.revisionId`. If the document moved on in between, CouchDB answers 409 and the update
-  fails with `VersionMismatchError`. A 409 on create means the key is taken:
-  `EntryAlreadyExistsError`.
+- **Revisions.** `updateObject` fails with `VersionMismatchError` when the caller's
+  `metadata.revisionId` isn't the `_rev` it reads, and otherwise writes with that `_rev`. If the
+  document moved on in between, CouchDB answers 409 and the update fails with
+  `VersionMismatchError`. A 409 on create means the key is taken: `EntryAlreadyExistsError`. See
+  [Concurrent writes](#concurrent-writes) for when CouchDB gives that 409.
 - **`_bulk_docs` is atomic per document, not per batch.** One document can be deleted while another
   conflicts. Conflicts are reported as recoverable errors and counted as skipped.
 - **Listing size.** Each folder level is one `_find` with `limit: 1000`; bookmarks are not followed.
@@ -134,3 +135,20 @@ At least one is required. `headerProvider` replaces all the others when present.
   → `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, anything else → `InternalError`. A 404
   from `_find` or `_bulk_docs` means the database doesn't exist, so it is an `InternalError`, and so
   is a response body that isn't JSON. A failed lookup is never reported as a missing key.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares `best-effort` for all three:
+
+- **`ifAbsent`: `best-effort`.** `createObject` looks the key up, then `PUT`s the document without a
+  `_rev`, and CouchDB answers 409 if the `_id` exists. The `_id` carries the extension, so a create
+  of the key in another extension that lands between the lookup and the `PUT` goes unnoticed. And
+  CouchDB only promises the 409 on a single node; see below.
+- **`ifVersion`: `best-effort`.** `updateObject` `PUT`s with the `_rev` it read, and a single node
+  answers 409 when the document has moved on. Across shard copies (IBM Cloudant, or a CouchDB
+  cluster with `n` above 1) or across replicas, two racing writes can both be accepted. CouchDB then
+  keeps one as the winner and the other as a conflict revision, so neither write fails.
+- **`ifEmpty`: `best-effort`.** `removeAtoms` checks a folder for children, then deletes its
+  document in a separate `_bulk_docs` request, so a child created in between goes unnoticed. CouchDB
+  has no multi-document transactions. The child is kept, and `getFolder` still finds the folder
+  through it.

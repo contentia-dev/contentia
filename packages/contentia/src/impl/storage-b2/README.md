@@ -107,6 +107,18 @@ that error; a failed probe never counts as a missing key.
 `b2_authorize_account` runs on the first call, and its token is cached for the lifetime of the data
 source.
 
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value         | Why                                                                                                                                                                                                                                                                                                          |
+| ------------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ifAbsent`   | `best-effort` | [`b2_upload_file`](https://www.backblaze.com/apidocs/b2-upload-file) takes no conditional header, and every upload adds a version. `createObject` probes for the key under every registered extension, then uploads, so a create that lands in between becomes an older version of the same name.            |
+| `ifVersion`  | `best-effort` | `metadata.revisionId` is the latest version's `fileId`. `updateObject` given one compares it with the `fileId` the probe finds and fails with `VersionMismatchError` when they differ, then uploads. A version uploaded between the probe and the upload is no longer the latest, but it is not overwritten. |
+| `ifEmpty`    | `best-effort` | B2 has no delete-if-prefix-empty. `removeAtoms` lists the folder, then deletes the versions of its `.keep`. Only the marker is deleted, so a file written in between survives.                                                                                                                               |
+
+An update without a `revisionId` is unconditional; the last upload wins.
+
 ## Caveats
 
 - **Deleting removes every version.** `removeAtoms` deletes all versions of a file, oldest first, so

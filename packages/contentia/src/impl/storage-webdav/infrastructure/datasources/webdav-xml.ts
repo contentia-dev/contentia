@@ -20,6 +20,8 @@ export interface WebDavEntry {
   readonly lastModified?: Date;
   /** `creationdate`, parsed; `undefined` when absent or unparseable. */
   readonly creationDate?: Date;
+  /** `getetag` exactly as the server reported it, quotes and any `W/` prefix included; `undefined` when absent. */
+  readonly etag?: string;
 }
 
 /** Request body for a `PROPFIND` that asks for exactly the props we consume. */
@@ -30,6 +32,7 @@ export const PROPFIND_BODY = `<?xml version="1.0" encoding="utf-8"?>
     <getcontentlength/>
     <getlastmodified/>
     <creationdate/>
+    <getetag/>
   </prop>
 </propfind>`;
 
@@ -86,6 +89,7 @@ export const parseMultiStatus = (xml: string): WebDavEntry[] => {
     }
 
     const resourceType = tagContent(block, 'resourcetype') ?? '';
+    const etag = decodeXmlEntities(tagContent(block, 'getetag') ?? '').trim();
     const lengthText = tagContent(block, 'getcontentlength')?.trim();
     const length = lengthText !== undefined && lengthText !== '' ? Number(lengthText) : undefined;
 
@@ -95,6 +99,7 @@ export const parseMultiStatus = (xml: string): WebDavEntry[] => {
       contentLength: length !== undefined && Number.isFinite(length) ? length : undefined,
       lastModified: parseDate(tagContent(block, 'getlastmodified')),
       creationDate: parseDate(tagContent(block, 'creationdate')),
+      etag: etag === '' ? undefined : etag,
     });
   }
 

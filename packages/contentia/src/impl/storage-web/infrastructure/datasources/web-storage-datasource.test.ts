@@ -185,7 +185,7 @@ describe('WebStorageDataSource.listDirectory', () => {
   });
 });
 
-describe('WebStorageDataSource.deleteObjects', () => {
+describe('WebStorageDataSource.deleteAtoms', () => {
   it('deletes existing objects and yields their logical keys', async () => {
     const storage = new InMemoryWebStorage();
     const ds = makeDataSource(storage);
@@ -193,7 +193,7 @@ describe('WebStorageDataSource.deleteObjects', () => {
     await ds.createOrUpdate('b', 'y', 'json');
 
     const results: Array<Result.Result<string, unknown>> = [];
-    for await (const r of ds.deleteObjects(['a', 'b'])) results.push(r);
+    for await (const r of ds.deleteAtoms(['a', 'b'])) results.push(r);
 
     expect(results).toHaveLength(2);
     expect(results.every(Result.isSuccess)).toBe(true);
@@ -207,7 +207,7 @@ describe('WebStorageDataSource.deleteObjects', () => {
     await ds.createOrUpdate('exists', 'x', 'json');
 
     const results: Array<Result.Result<string, { code: string }>> = [];
-    for await (const r of ds.deleteObjects(['missing', 'exists'])) {
+    for await (const r of ds.deleteAtoms(['missing', 'exists'])) {
       results.push(r as Result.Result<string, { code: string }>);
     }
 
@@ -226,13 +226,113 @@ describe('WebStorageDataSource.deleteObjects', () => {
     };
 
     const results: Array<Result.Result<string, { code: string }>> = [];
-    for await (const r of ds.deleteObjects(['doomed'])) {
+    for await (const r of ds.deleteAtoms(['doomed'])) {
       results.push(r as Result.Result<string, { code: string }>);
     }
 
     expect(results).toHaveLength(1);
     expect(Result.isFailure(results[0])).toBe(true);
     if (Result.isFailure(results[0])) expect(results[0].failure.code).toBe('internal_error');
+  });
+});
+
+describe('WebStorageDataSource.deleteAtoms on folders', () => {
+  const collect = async (ds: WebStorageDataSource, keys: string[]) => {
+    const results: Array<Result.Result<string, { code: string }>> = [];
+    for await (const r of ds.deleteAtoms(keys)) results.push(r as Result.Result<string, { code: string }>);
+    return results;
+  };
+
+  it('deletes a folder that holds only its .keep marker', async () => {
+    const storage = new InMemoryWebStorage();
+    const ds = makeDataSource(storage);
+    await ds.createOrUpdate('notes/.keep', '', '');
+
+    const [result] = await collect(ds, ['notes']);
+
+    expect(Result.isSuccess(result)).toBe(true);
+    if (Result.isSuccess(result)) expect(result.success).toBe('notes');
+    expect(storage.getItem('contentia:notes/.keep')).toBeNull();
+  });
+
+  it('refuses a folder with anything else in it, with a ForbiddenError, and deletes nothing', async () => {
+    const storage = new InMemoryWebStorage();
+    const ds = makeDataSource(storage);
+    await ds.createOrUpdate('notes/.keep', '', '');
+    await ds.createOrUpdate('notes/a', 'x', 'json');
+
+    const [result] = await collect(ds, ['notes']);
+
+    expect(Result.isFailure(result)).toBe(true);
+    if (Result.isFailure(result)) expect(result.failure.code).toBe('forbidden');
+    expect(storage.getItem('contentia:notes/.keep')).not.toBeNull();
+    expect(storage.getItem('contentia:notes/a.json')).not.toBeNull();
+  });
+});
+
+describe('WebStorageDataSource.createIfAbsent', () => {
+  it('writes when no object exists under any extension', async () => {
+    const storage = new InMemoryWebStorage();
+    const ds = makeDataSource(storage);
+
+    expect(Result.isSuccess(await ds.createIfAbsent('doc', 'x', 'json'))).toBe(true);
+    expect(storage.getItem('contentia:doc.json')).not.toBeNull();
+  });
+
+  it('fails with EntryAlreadyExistsError when the key exists under another extension, and writes nothing', async () => {
+    const storage = new InMemoryWebStorage();
+    const ds = makeDataSource(storage);
+    await ds.createOrUpdate('doc', 'first', 'md');
+
+    const result = await ds.createIfAbsent('doc', 'second', 'json');
+
+    expect(Result.isFailure(result)).toBe(true);
+    if (Result.isFailure(result)) expect(result.failure.code).toBe('entry_already_exists');
+    expect(storage.getItem('contentia:doc.json')).toBeNull();
+  });
+});
+
+describe('WebStorageDataSource.update', () => {
+  const revisionOf = async (ds: WebStorageDataSource, key: string): Promise<string> => {
+    const contents = await ds.getObjectContents(key);
+    if (!Result.isSuccess(contents)) throw new Error('expected the object to exist');
+    return contents.success.revision;
+  };
+
+  it('writes when the expected revision is current, and the revision changes', async () => {
+    const storage = new InMemoryWebStorage();
+    const ds = makeDataSource(storage);
+    await ds.createOrUpdate('doc', 'v1', 'json');
+    const before = await revisionOf(ds, 'doc');
+
+    expect(Result.isSuccess(await ds.update('doc', 'json', 'v2', before))).toBe(true);
+    expect(await revisionOf(ds, 'doc')).not.toBe(before);
+  });
+
+  it('fails with VersionMismatchError on a stale revision, and keeps the stored body', async () => {
+    const storage = new InMemoryWebStorage();
+    const ds = makeDataSource(storage);
+    await ds.createOrUpdate('doc', 'v1', 'json');
+    const stale = await revisionOf(ds, 'doc');
+    await ds.update('doc', 'json', 'v2', stale);
+
+    const result = await ds.update('doc', 'json', 'v3', stale);
+
+    expect(Result.isFailure(result)).toBe(true);
+    if (Result.isFailure(result)) expect(result.failure.code).toBe('version_mismatch');
+    const contents = await ds.getObjectContents('doc');
+    if (Result.isSuccess(contents)) expect(contents.success.content).toBe('v2');
+  });
+
+  it('fails with NotFoundError instead of recreating an object that is gone', async () => {
+    const storage = new InMemoryWebStorage();
+    const ds = makeDataSource(storage);
+
+    const result = await ds.update('gone', 'json', 'x', undefined);
+
+    expect(Result.isFailure(result)).toBe(true);
+    if (Result.isFailure(result)) expect(result.failure.code).toBe('not_found');
+    expect(storage.getItem('contentia:gone.json')).toBeNull();
   });
 });
 

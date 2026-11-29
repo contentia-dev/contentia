@@ -14,7 +14,7 @@ import {
 } from 'contentia/core';
 import type { StorageSerializerRegistry } from 'contentia/storage';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { bind, type LibSqlBatchStep, LibSqlDataSource } from './libsql-datasource.js';
 import { LibSqlStorageRepository } from './libsql-storage-repository.js';
@@ -52,6 +52,10 @@ beforeEach(() => {
   repo = makeLibSqlFakeRepository(fake, { serializerRegistry, defaultFileExtension: 'md' });
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 const create = (key: string, body = key) =>
   ContentiaTask.runPromise(repo.createObject({ type: 'object', key, content: { body } }));
 
@@ -67,6 +71,26 @@ const requests = (): Request[] => fake.pipelineBodies.flatMap(b => b.requests as
 const batches = () => requests().filter(r => r.type === 'batch').map(r => r.batch!.steps);
 const statementsSent = () =>
   requests().flatMap(r => r.type === 'execute' ? [r.stmt!.sql] : (r.batch?.steps ?? []).map(s => s.stmt.sql));
+
+/**
+ * Another writer commits `write` once, just before the first request that
+ * carries a statement starting with `sqlPrefix` runs: after the repository's
+ * lookup, before its write. SQLite runs one write transaction at a time, so a
+ * concurrent write lands before or after the repository's request, never inside it.
+ */
+const raceBefore = (sqlPrefix: string, write: () => void): void => {
+  let done = false;
+  fake.respond = body => {
+    const sqls = body.requests.flatMap(r =>
+      r.type === 'execute' ? [r.stmt.sql] : r.type === 'batch' ? r.batch.steps.map(s => s.stmt.sql) : []
+    );
+    if (!done && sqls.some(sql => sql.trim().startsWith(sqlPrefix))) {
+      done = true;
+      write();
+    }
+    return undefined;
+  };
+};
 
 describe('bind helper', () => {
   it('converts JS values to libSQL typed args', () => {
@@ -118,19 +142,6 @@ describe('LibSqlStorageRepository writes', () => {
       'COMMIT',
       'ROLLBACK',
     ]);
-  });
-
-  it('a create that loses a race leaves no ancestor folder rows behind', async () => {
-    // Another writer creates the key between the lookup and the insert.
-    fake.respond = body => {
-      if (body.requests.some(r => r.type === 'batch')) {
-        fake.rows.set('race/x.json', { Path: 'race/x.json', Parent: 'race', Name: 'x', Type: 'file' });
-      }
-      return undefined;
-    };
-    expect(await failureOf(repo.createObject({ type: 'object', key: 'race/x', content: { body: 'mine' } })))
-      .toBeInstanceOf(EntryAlreadyExistsError);
-    expect(fake.rows.has('race')).toBe(false);
   });
 
   it('createFolder writes the folder and every folder above it, idempotently', async () => {
@@ -199,21 +210,90 @@ describe('LibSqlStorageRepository revisions', () => {
     expect(updated.content).toEqual({ body: 'b' });
     expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
   });
+});
 
-  it('the UPDATE is conditional on the revision, so a write between read and update is caught', async () => {
+describe('LibSqlStorageRepository concurrent writers', () => {
+  it('ifAbsent: a create of the key with another extension, between lookup and insert, wins', async () => {
+    raceBefore('BEGIN', () => {
+      fake.rows.set('race/x.json', { Path: 'race/x.json', Parent: 'race', Name: 'x', Type: 'file', Content: 'theirs' });
+    });
+    expect(await failureOf(repo.createObject({ type: 'object', key: 'race/x', content: { body: 'mine' } })))
+      .toBeInstanceOf(EntryAlreadyExistsError);
+    expect(fake.rows.get('race/x.json')?.Content).toBe('theirs');
+    expect(fake.rows.has('race/x.md')).toBe(false);
+    // The folder rows were in the same transaction, so they are gone too.
+    expect(fake.rows.has('race')).toBe(false);
+  });
+
+  it('ifVersion: an update between the read and the UPDATE makes the stale update fail', async () => {
     const created = await create('notes/x', 'a');
-    fake.respond = body => {
-      const sql = body.requests.map(r => r.type === 'execute' ? r.stmt.sql : '').join(' ');
-      if (sql.startsWith('UPDATE')) fake.rows.set('notes/x.md', { ...fake.rows.get('notes/x.md')!, Revision: 'other' });
-      return undefined;
-    };
+    raceBefore('UPDATE', () => {
+      fake.rows.set('notes/x.md', { ...fake.rows.get('notes/x.md')!, Content: 'theirs', Revision: 'other' });
+    });
     const error = await failureOf(repo.updateObject({
       key: 'notes/x',
       content: { body: 'mine' },
       metadata: { revisionId: created.metadata!.revisionId! },
     }));
     expect(error).toBeInstanceOf(VersionMismatchError);
-    expect(fake.rows.get('notes/x.md')?.Content).toBe('a');
+    expect(fake.rows.get('notes/x.md')?.Content).toBe('theirs');
+  });
+
+  it('ifEmpty: an object created in a folder between the lookup and the DELETE keeps the folder', async () => {
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'box' }));
+    raceBefore('BEGIN', () => {
+      fake.rows.set('box/late.md', { Path: 'box/late.md', Parent: 'box', Name: 'late', Type: 'file', Content: 'x' });
+    });
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['box']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(fake.rows.get('box')?.Type).toBe('folder');
+    expect(fake.rows.has('box/late.md')).toBe(true);
+  });
+});
+
+describe('LibSqlStorageRepository timestamps', () => {
+  const at = (iso: string) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(iso));
+  };
+
+  it("createdAt and updatedAt are the row's, not the time of the read", async () => {
+    at('2026-01-01T00:00:00.000Z');
+    await create('notes/x', 'a');
+    at('2026-02-01T00:00:00.000Z');
+    const fetched = await ContentiaTask.runPromise(repo.getObject('notes/x'));
+    expect(fetched.createdAt).toBe('2026-01-01T00:00:00.000Z');
+    expect(fetched.updatedAt).toBe('2026-01-01T00:00:00.000Z');
+  });
+
+  it('updateObject and createOrUpdateObject move updatedAt and keep createdAt', async () => {
+    at('2026-01-01T00:00:00.000Z');
+    await create('notes/x', 'a');
+    at('2026-02-01T00:00:00.000Z');
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(updated.createdAt).toBe('2026-01-01T00:00:00.000Z');
+    expect(updated.updatedAt).toBe('2026-02-01T00:00:00.000Z');
+    at('2026-03-01T00:00:00.000Z');
+    const upserted = await ContentiaTask.runPromise(
+      repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'c' } }),
+    );
+    expect(upserted.createdAt).toBe('2026-01-01T00:00:00.000Z');
+    expect(upserted.updatedAt).toBe('2026-03-01T00:00:00.000Z');
+  });
+
+  it("getFolder reports a folder row's timestamps, and none for a folder without a row", async () => {
+    at('2026-01-01T00:00:00.000Z');
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'dir' }));
+    fake.rows.set('ext/x.md', { Path: 'ext/x.md', Parent: 'ext', Name: 'x', Type: 'file', Extension: 'md' });
+    at('2026-02-01T00:00:00.000Z');
+    expect(await ContentiaTask.runPromise(repo.getFolder('dir'))).toEqual({
+      type: 'folder',
+      key: 'dir',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+    expect(await ContentiaTask.runPromise(repo.getFolder('ext'))).toEqual({ type: 'folder', key: 'ext' });
   });
 });
 

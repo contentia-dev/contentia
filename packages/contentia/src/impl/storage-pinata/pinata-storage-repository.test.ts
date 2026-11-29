@@ -1,4 +1,4 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import { ContentiaStream, ContentiaTask, InvalidData, NotFoundError, VersionMismatchError } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -25,12 +25,12 @@ afterEach(() => {
   mock.pins.clear();
 });
 
-const makeRepo = () =>
+const makeRepo = (fetchImpl: typeof fetch = mock.fetch) =>
   new PinataStorageRepository({
     auth: { token: 'pinata-jwt' },
     apiUrl: API_URL,
     gatewayUrl: GATEWAY_URL,
-    fetch: mock.fetch,
+    fetch: fetchImpl,
     serializerRegistry: {
       md: {
         format: { mediaType: 'text/markdown' } as never,
@@ -40,6 +40,14 @@ const makeRepo = () =>
     },
     defaultFileExtension: 'md',
   });
+
+const create = (repo: PinataStorageRepository, key: string, body: string) =>
+  ContentiaTask.runPromise(repo.createObject({ type: 'object', key, content: { body } }));
+
+const read = (repo: PinataStorageRepository, key: string) => ContentiaTask.runPromise(repo.getObject(key));
+
+const filePinOf = (name: string) =>
+  [...mock.pins.values()].find(p => p.metadata.keyvalues.type === 'file' && p.metadata.name === name);
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -155,32 +163,140 @@ describe('PinataStorageRepository listing', () => {
 });
 
 describe('PinataStorageRepository copy-on-write window', () => {
-  it('returns the newest CID when the search index shows both old and new (simulating eventual consistency)', async () => {
+  it('returns the newest CID while the old record is still pinned', async () => {
     const repo = makeRepo();
-    const created = await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'hello', content: { body: 'v1' } }),
+    const created = await create(repo, 'hello', 'v1');
+
+    // An update whose unpin never lands leaves both records pinned: what
+    // readers see between the update's pin and its unpin.
+    const keepOld: typeof fetch = async (input, init) =>
+      (init?.method ?? 'GET').toUpperCase() === 'DELETE' ? new Response('OK') : mock.fetch(input, init);
+    const updated = await ContentiaTask.runPromise(
+      makeRepo(keepOld).updateObject({ key: 'hello', content: { body: 'v2' } }),
     );
+    expect(mock.hasCid(created.metadata!.revisionId!)).toBe(true);
 
-    // Manually simulate the post-update window by adding a second pin with
-    // the same `metadata.name` and a later `date_pinned`. The mock's unpin
-    // doesn't fire here — we're modeling what readers see between (1) and (2).
-    const newCid = 'bafyNEW00000000000000000000000000000000000000000000000000';
-    mock.pins.set(`id-${newCid}`, {
-      id: `id-${newCid}`,
-      cid: newCid,
-      content: 'v2',
-      size: 2,
-      date_pinned: new Date(Date.now() + 5_000).toISOString(),
-      metadata: {
-        name: 'hello.md',
-        keyvalues: { type: 'file', parent: '', extension: 'md', path: 'hello' },
-      },
-    });
-
-    const fetched = await ContentiaTask.runPromise(repo.getObject('hello'));
+    const fetched = await read(repo, 'hello');
     expect(fetched.content).toEqual({ body: 'v2' });
-    expect(fetched.metadata?.revisionId).toBe(newCid);
+    expect(fetched.metadata?.revisionId).toBe(updated.metadata?.revisionId);
     expect(fetched.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+
+    // Removing the key unpins both.
+    await ContentiaStream.runPromiseCollect(repo.removeAtoms(['hello']));
+    expect(mock.pins.size).toBe(0);
+  });
+});
+
+describe('PinataStorageRepository shared content', () => {
+  it('pins each object as a folder of its own, so equal bytes at two keys get two CIDs', async () => {
+    const repo = makeRepo();
+    const a = await create(repo, 'a', 'same');
+    const b = await create(repo, 'notes/b', 'same');
+    expect(a.metadata?.revisionId).not.toBe(b.metadata?.revisionId);
+    expect(filePinOf('a.md')?.content).toBeInstanceOf(Map);
+    expect(filePinOf('notes/b.md')?.cid).toBe(b.metadata?.revisionId);
+  });
+
+  it('names upload parts so only objects make folders: markers by their last segment, objects `contentia/<hash>.<ext>`', async () => {
+    const parts: string[] = [];
+    const sniff: typeof fetch = async (input, init) => {
+      if (String(input).endsWith('/pinning/pinFileToIPFS')) {
+        for (const part of (init?.body as FormData).getAll('file')) parts.push((part as File).name);
+      }
+      return mock.fetch(input, init);
+    };
+    await create(makeRepo(sniff), 'notes/sub/hello', 'hi');
+
+    expect(parts.slice(0, 2)).toEqual(['notes', 'sub']);
+    expect(parts[2]).toMatch(/^contentia\/[0-9a-f]{64}\.md$/);
+    const marker = [...mock.pins.values()].find(p => p.metadata.name === 'notes/sub');
+    expect(typeof marker?.content).toBe('string');
+  });
+
+  it('two keys with identical content: deleting one leaves the other readable', async () => {
+    const repo = makeRepo();
+    await create(repo, 'a', 'same');
+    await create(repo, 'b', 'same');
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['a']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    await expect(read(repo, 'a')).rejects.toMatchObject({ code: NotFoundError.CODE });
+    await expect(read(repo, 'b')).resolves.toMatchObject({ content: { body: 'same' } });
+  });
+
+  it('two keys with identical content: updating one leaves the other readable', async () => {
+    const repo = makeRepo();
+    await create(repo, 'a', 'same');
+    await create(repo, 'b', 'same');
+
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'a', content: { body: 'changed' } }));
+    await expect(read(repo, 'a')).resolves.toMatchObject({ content: { body: 'changed' } });
+    await expect(read(repo, 'b')).resolves.toMatchObject({ content: { body: 'same' } });
+  });
+
+  it('a key whose name contains another key keeps to its own records', async () => {
+    // pinList's `metadata[name]` matches substrings: `a.md` also finds `ba.md` and `notes/a.md`.
+    const repo = makeRepo();
+    await create(repo, 'ba', 'ba');
+    await create(repo, 'notes/a', 'nested');
+    await expect(read(repo, 'a')).rejects.toMatchObject({ code: NotFoundError.CODE });
+
+    await create(repo, 'a', 'top');
+    await ContentiaStream.runPromiseCollect(repo.removeAtoms(['a']));
+    await expect(read(repo, 'ba')).resolves.toMatchObject({ content: { body: 'ba' } });
+    await expect(read(repo, 'notes/a')).resolves.toMatchObject({ content: { body: 'nested' } });
+  });
+});
+
+describe('PinataStorageRepository write preconditions', () => {
+  it('declares every precondition best-effort: pins take no precondition', async () => {
+    const { writePreconditions } = await ContentiaTask.runPromise(makeRepo().getCapabilities());
+    expect(writePreconditions).toMatchObject({
+      ifAbsent: 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'best-effort',
+    });
+  });
+
+  it('updateObject with a stale revisionId fails before pinning', async () => {
+    const repo = makeRepo();
+    const created = await create(repo, 'hello', 'v1');
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'v2' } }));
+    const pinned = mock.pins.size;
+
+    await expect(
+      ContentiaTask.runPromise(
+        repo.updateObject({
+          key: 'hello',
+          content: { body: 'v3' },
+          metadata: { revisionId: created.metadata?.revisionId },
+        }),
+      ),
+    ).rejects.toMatchObject({ code: VersionMismatchError.CODE });
+    expect(mock.pins.size).toBe(pinned);
+    await expect(read(repo, 'hello')).resolves.toMatchObject({ content: { body: 'v2' } });
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const repo = new PinataStorageRepository({
+      auth: { token: 'pinata-jwt' },
+      apiUrl: API_URL,
+      gatewayUrl: GATEWAY_URL,
+      fetch: mock.fetch,
+      serializerRegistry: {
+        json: {
+          format: { mediaType: 'application/json' } as never,
+          serializeDocumentFileContents: async content => JSON.stringify(content),
+          deserializeDocumentFileContents: async raw => JSON.parse(raw),
+        },
+      },
+      defaultFileExtension: 'json',
+    });
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'broken', content: { ok: true } }));
+    const files = filePinOf('broken.json')!.content as Map<string, string>;
+    for (const name of files.keys()) files.set(name, '{not json');
+
+    await expect(read(repo, 'broken')).rejects.toMatchObject({ code: InvalidData.CODE });
   });
 });
 

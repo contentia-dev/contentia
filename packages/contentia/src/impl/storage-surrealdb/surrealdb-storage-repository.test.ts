@@ -5,6 +5,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
@@ -89,10 +90,10 @@ describe('SurrealDbStorageRepository', () => {
     );
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
-    expect(created.metadata?.revisionId).toBe('1');
+    expect(created.metadata?.revisionId).toEqual(expect.any(String));
 
-    // Verify the on-wire record id and stored value.
-    const stored = surreal.store.get('contentia_file:notes/hello.md');
+    // Verify the on-wire record id and stored value: the id carries no extension.
+    const stored = surreal.store.get('contentia_file:notes/hello');
     expect(stored).toMatchObject({
       path: 'notes/hello.md',
       parent: 'notes',
@@ -100,7 +101,7 @@ describe('SurrealDbStorageRepository', () => {
       extension: 'md',
       content: 'hi',
       type: 'file',
-      revision: 1,
+      revision: created.metadata?.revisionId,
     });
 
     const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
@@ -123,7 +124,8 @@ describe('SurrealDbStorageRepository', () => {
   it('variables travel as typed JSON, so a record value arrives as an object', async () => {
     await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'x', content: { body: 'x' } }));
     const create = surreal.requests.find(r => r.surql.startsWith('CREATE') && r.vars['table'] === 'contentia_file');
-    expect(create?.vars['value']).toMatchObject({ path: 'x.md', revision: 1 });
+    expect(create?.vars['id']).toBe('x');
+    expect(create?.vars['value']).toMatchObject({ path: 'x.md', revision: expect.any(String) });
   });
 
   it('the data source requires a namespace and a database', () => {
@@ -178,7 +180,7 @@ describe('SurrealDbStorageRepository', () => {
       makeRepo(refusing).createObject({ type: 'object', key: 'locked/x', content: { body: 'x' } }),
     ));
     expect(error).toBeInstanceOf(InternalError);
-    expect(surreal.store.has('contentia_file:locked/x.md')).toBe(false);
+    expect(surreal.store.has('contentia_file:locked/x')).toBe(false);
   });
 
   it('updateObject uses UPDATE MERGE — partial patch keeps unchanged fields', async () => {
@@ -186,15 +188,16 @@ describe('SurrealDbStorageRepository', () => {
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    const originalCreatedAt = surreal.store.get('contentia_file:notes/x.md')?.createdAt;
+    const original = surreal.store.get('contentia_file:notes/x')!;
     const updated = await ContentiaTask.runPromise(
       repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
     );
-    const stored = surreal.store.get('contentia_file:notes/x.md');
+    const stored = surreal.store.get('contentia_file:notes/x');
     expect(stored?.content).toBe('b');
     // createdAt preserved across the MERGE.
-    expect(stored?.createdAt).toBe(originalCreatedAt);
-    expect(updated.metadata?.revisionId).toBe('2');
+    expect(stored?.createdAt).toBe(original.createdAt);
+    expect(stored?.revision).not.toBe(original.revision);
+    expect(updated.metadata?.revisionId).toBe(stored?.revision);
   });
 
   it('updateObject with a stale metadata.revisionId fails with VersionMismatchError', async () => {
@@ -208,29 +211,99 @@ describe('SurrealDbStorageRepository', () => {
       repo.updateObject({ key: 'notes/x', content: { body: 'c' }, metadata: created.metadata }),
     ));
     expect(error).toBeInstanceOf(VersionMismatchError);
-    expect(surreal.store.get('contentia_file:notes/x.md')?.content).toBe('b');
+    expect(surreal.store.get('contentia_file:notes/x')?.content).toBe('b');
   });
 
-  it('updateObject fails with VersionMismatchError when a write lands between its read and its UPDATE', async () => {
-    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
-    const racing: typeof fetch = async (input, init) => {
-      const response = await surreal.fetch(input, init);
-      if (surqlOf(init).startsWith('SELECT *')) {
-        const current = surreal.store.get('contentia_file:notes/x.md')!;
-        surreal.store.set('contentia_file:notes/x.md', { ...current, content: 'theirs', revision: 7 });
-      }
-      return response;
-    };
+  it('ifAbsent race: createObject fails when the key is created in another extension between its check and its CREATE', async () => {
+    surreal.onceBeforeStatement(
+      (statement, vars) => statement.startsWith('CREATE') && vars['table'] === 'contentia_file',
+      () => {
+        surreal.store.set('contentia_file:race', {
+          id: 'contentia_file:race',
+          path: 'race.json',
+          parent: '',
+          name: 'race',
+          extension: 'json',
+          content: '{"theirs":true}',
+          type: 'file',
+          revision: 'theirs',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        });
+      },
+    );
     const error = await failureOf(ContentiaTask.runPromise(
-      makeRepo(racing).updateObject({ key: 'notes/x', content: { body: 'mine' } }),
+      makeRepo().createObject({ type: 'object', key: 'race', content: { body: 'mine' } }),
+    ));
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+    expect([...surreal.store.keys()].filter(id => id.startsWith('contentia_file:'))).toEqual(['contentia_file:race']);
+    expect((await ContentiaTask.runPromise(makeRepo().getObject('race'))).content).toEqual({ theirs: true });
+  });
+
+  it('ifVersion race: updateObject fails when a write lands between its revision check and its UPDATE', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    surreal.onceBeforeStatement(statement => statement.startsWith('UPDATE'), () => {
+      const current = surreal.store.get('contentia_file:notes/x')!;
+      surreal.store.set('contentia_file:notes/x', { ...current, content: 'theirs', revision: 'theirs' });
+    });
+    const error = await failureOf(ContentiaTask.runPromise(
+      repo.updateObject({ key: 'notes/x', content: { body: 'mine' }, metadata: created.metadata }),
     ));
     expect(error).toBeInstanceOf(VersionMismatchError);
-    expect(surreal.store.get('contentia_file:notes/x.md')?.content).toBe('theirs');
+    expect(surreal.store.get('contentia_file:notes/x')?.content).toBe('theirs');
   });
 
-  it('updateObject updates a file record that has no revision field and starts its counter', async () => {
-    surreal.store.set('contentia_file:legacy.md', {
-      id: 'contentia_file:legacy.md',
+  it('updateObject without a revisionId still fails when a write lands between its read and its UPDATE', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    surreal.onceBeforeStatement(statement => statement.startsWith('UPDATE'), () => {
+      const current = surreal.store.get('contentia_file:notes/x')!;
+      surreal.store.set('contentia_file:notes/x', { ...current, content: 'theirs', revision: 'theirs' });
+    });
+    const error = await failureOf(ContentiaTask.runPromise(
+      repo.updateObject({ key: 'notes/x', content: { body: 'mine' } }),
+    ));
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(surreal.store.get('contentia_file:notes/x')?.content).toBe('theirs');
+  });
+
+  it('a revisionId from before a delete and re-create does not match the re-created object', async () => {
+    const repo = makeRepo();
+    const first = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/x']));
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'again' } }));
+
+    const error = await failureOf(ContentiaTask.runPromise(
+      repo.updateObject({ key: 'notes/x', content: { body: 'stale' }, metadata: first.metadata }),
+    ));
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(surreal.store.get('contentia_file:notes/x')?.content).toBe('again');
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    surreal.store.set('contentia_file:broken', {
+      id: 'contentia_file:broken',
+      path: 'broken.json',
+      parent: '',
+      name: 'broken',
+      extension: 'json',
+      content: '{not json',
+      type: 'file',
+      revision: 'r',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    });
+    expect(await failureOf(ContentiaTask.runPromise(makeRepo().getObject('broken')))).toBeInstanceOf(InvalidData);
+  });
+
+  it('updateObject updates a file record that has no revision field and gives it one', async () => {
+    surreal.store.set('contentia_file:legacy', {
+      id: 'contentia_file:legacy',
       path: 'legacy.md',
       parent: '',
       name: 'legacy',
@@ -242,10 +315,10 @@ describe('SurrealDbStorageRepository', () => {
     });
     const updated = await ContentiaTask.runPromise(makeRepo().updateObject({ key: 'legacy', content: { body: 'b' } }));
     expect(updated.content).toEqual({ body: 'b' });
-    expect(updated.metadata?.revisionId).toBe('1');
+    expect(updated.metadata?.revisionId).toEqual(expect.any(String));
   });
 
-  it('createOrUpdateObject bumps the revision of an existing object', async () => {
+  it('createOrUpdateObject gives an existing object a new revision', async () => {
     const repo = makeRepo();
     const first = await ContentiaTask.runPromise(
       repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
@@ -253,8 +326,8 @@ describe('SurrealDbStorageRepository', () => {
     const second = await ContentiaTask.runPromise(
       repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
     );
-    expect(first.metadata?.revisionId).toBe('1');
-    expect(second.metadata?.revisionId).toBe('2');
+    expect(first.metadata?.revisionId).toEqual(expect.any(String));
+    expect(second.metadata?.revisionId).not.toBe(first.metadata?.revisionId);
     expect(second.content).toEqual({ body: 'b' });
   });
 
@@ -324,8 +397,8 @@ describe('SurrealDbStorageRepository', () => {
     };
     const error = await failureOf(ContentiaStream.runPromiseCollect(makeRepo(breaking).removeAtoms(['a', 'b'])));
     expect(error).toBeInstanceOf(InternalError);
-    expect(surreal.store.has('contentia_file:a.md')).toBe(true);
-    expect(surreal.store.has('contentia_file:b.md')).toBe(true);
+    expect(surreal.store.has('contentia_file:a')).toBe(true);
+    expect(surreal.store.has('contentia_file:b')).toBe(true);
   });
 
   it('transaction renames vars to avoid collision between statements', async () => {
@@ -342,9 +415,9 @@ describe('SurrealDbStorageRepository', () => {
     await ContentiaStream.runPromiseCollect(repo.removeAtoms(['a', 'b']));
     const last = surreal.requests.at(-1)!.surql;
     expect(last).toContain('$table_0');
-    expect(last).toContain('$path_0');
+    expect(last).toContain('$id_0');
     expect(last).toContain('$table_1');
-    expect(last).toContain('$path_1');
+    expect(last).toContain('$id_1');
     expect(surreal.store.size).toBe(0);
   });
 
@@ -399,8 +472,8 @@ describe('SurrealDbStorageRepository', () => {
   });
 
   it('removeAtoms returns ForbiddenError for a folder that has children but no record', async () => {
-    surreal.store.set('contentia_file:bare/child.md', {
-      id: 'contentia_file:bare/child.md',
+    surreal.store.set('contentia_file:bare/child', {
+      id: 'contentia_file:bare/child',
       path: 'bare/child.md',
       parent: 'bare',
       name: 'child',
@@ -493,8 +566,8 @@ describe('SurrealDbStorageRepository', () => {
   });
 
   it('getFolder recognises a folder that has children but no record', async () => {
-    surreal.store.set('contentia_file:notes/x.md', {
-      id: 'contentia_file:notes/x.md',
+    surreal.store.set('contentia_file:notes/x', {
+      id: 'contentia_file:notes/x',
       path: 'notes/x.md',
       parent: 'notes',
       name: 'x',
@@ -518,7 +591,7 @@ describe('SurrealDbStorageRepository', () => {
     const writes = surreal.requests.filter(r => /^(CREATE|UPDATE|DELETE)/.test(r.surql));
     expect(writes.length).toBeGreaterThan(0);
     for (const write of writes) expect(write.surql).toContain('type::record(');
-    expect(surreal.store.has('contentia_file:notes/hello.md')).toBe(true);
+    expect(surreal.store.has('contentia_file:notes/hello')).toBe(true);
   });
 
   it('table name option is validated against an injection-safe regex', async () => {

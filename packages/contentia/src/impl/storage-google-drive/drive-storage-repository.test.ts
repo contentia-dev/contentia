@@ -1,204 +1,12 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import { ContentiaStream, ContentiaTask, InvalidData, NotFoundError, VersionMismatchError } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { FOLDER_MIME_TYPE } from './drive-datasource.js';
 import { GoogleDriveStorageRepository } from './drive-storage-repository.js';
-import { googleDriveContractCase } from './testing/index.js';
+import { createMockDrive, googleDriveContractCase, ROOT_ID } from './testing/index.js';
 
 runStorageRepositoryContract(googleDriveContractCase);
-
-// ---------------------------------------------------------------------------
-// Tiny in-memory Drive — just enough of the REST v3 surface to drive the
-// repository: file get (meta + media), search by `q=`, multipart upload,
-// media-only PATCH, metadata POST (for folders), and DELETE.
-// ---------------------------------------------------------------------------
-
-interface DriveItem {
-  id: string;
-  name: string;
-  mimeType: string;
-  parents: string[];
-  content: string;
-  createdTime: string;
-  modifiedTime: string;
-  version: string;
-}
-
-const ROOT_ID = 'root';
-
-const createMockDrive = () => {
-  const files = new Map<string, DriveItem>();
-  let idCounter = 0;
-  let versionCounter = 0;
-
-  const newId = (): string => {
-    idCounter += 1;
-    return `id-${idCounter}`;
-  };
-  const newVersion = (): string => {
-    versionCounter += 1;
-    return String(versionCounter);
-  };
-
-  /** Parse the subset of Drive's `q=` syntax we emit. */
-  const matchesQuery = (item: DriveItem, q: string): boolean => {
-    if (/trashed\s*=\s*false/i.test(q) === false) return true; // unsupported in tests
-    const nameMatch = q.match(/name\s*=\s*'((?:[^'\\]|\\.)*)'/);
-    if (nameMatch) {
-      const wanted = nameMatch[1].replace(/\\'/g, "'").replace(/\\\\/g, '\\');
-      if (item.name !== wanted) return false;
-    }
-    const parentMatch = q.match(/'([^']+)'\s+in\s+parents/);
-    if (parentMatch) {
-      const wantedParent = parentMatch[1];
-      if (!item.parents.includes(wantedParent)) return false;
-    }
-    return true;
-  };
-
-  const toResponse = (item: DriveItem) => ({
-    id: item.id,
-    name: item.name,
-    mimeType: item.mimeType,
-    parents: item.parents,
-    createdTime: item.createdTime,
-    modifiedTime: item.modifiedTime,
-    size: String(item.content.length),
-    version: item.version,
-  });
-
-  const parseMultipartRelated = (body: string): { metadata: Record<string, unknown>, content: string } => {
-    const boundaryMatch = body.match(/^--([^\r\n]+)\r?\n/);
-    if (!boundaryMatch) throw new Error('not multipart');
-    const boundary = boundaryMatch[1];
-    const parts = body.split(`--${boundary}`).filter(p => p.trim() !== '' && p.trim() !== '--');
-    let metadata: Record<string, unknown> = {};
-    let content = '';
-    for (const part of parts) {
-      const split = part.indexOf('\r\n\r\n');
-      if (split === -1) continue;
-      const headers = part.slice(0, split);
-      const value = part.slice(split + 4).replace(/\r\n$/, '');
-      if (/Content-Type:\s*application\/json/i.test(headers)) {
-        metadata = JSON.parse(value) as Record<string, unknown>;
-      } else {
-        content = value;
-      }
-    }
-    return { metadata, content };
-  };
-
-  const fetchImpl: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input.toString());
-    const method = (init?.method ?? 'GET').toUpperCase();
-    const path = url.pathname;
-
-    // --- Single-file metadata or media GET ----------------------------------
-    const fileMatch = path.match(/^\/drive\/v3\/files\/([^/]+)$/);
-    if (fileMatch && method === 'GET') {
-      const id = decodeURIComponent(fileMatch[1]);
-      const item = files.get(id);
-      if (!item) return new Response('{"error":"not found"}', { status: 404 });
-      if (url.searchParams.get('alt') === 'media') {
-        return new Response(item.content, { status: 200 });
-      }
-      return new Response(JSON.stringify(toResponse(item)), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-    if (fileMatch && method === 'DELETE') {
-      const id = decodeURIComponent(fileMatch[1]);
-      if (!files.has(id)) return new Response(null, { status: 404 });
-      files.delete(id);
-      return new Response(null, { status: 204 });
-    }
-
-    // --- Search / list ------------------------------------------------------
-    if (path === '/drive/v3/files' && method === 'GET') {
-      const q = url.searchParams.get('q') ?? '';
-      const matched = [...files.values()].filter(item => matchesQuery(item, q));
-      return new Response(
-        JSON.stringify({ files: matched.map(toResponse) }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      );
-    }
-
-    // --- Create folder (or other metadata-only file) ------------------------
-    if (path === '/drive/v3/files' && method === 'POST') {
-      const metadata = JSON.parse((init?.body as string) ?? '{}') as {
-        name: string,
-        mimeType: string,
-        parents?: string[],
-      };
-      const id = newId();
-      const now = new Date().toISOString();
-      const item: DriveItem = {
-        id,
-        name: metadata.name,
-        mimeType: metadata.mimeType,
-        parents: metadata.parents ?? [ROOT_ID],
-        content: '',
-        createdTime: now,
-        modifiedTime: now,
-        version: newVersion(),
-      };
-      files.set(id, item);
-      return new Response(JSON.stringify(toResponse(item)), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-
-    // --- Multipart upload (POST) -------------------------------------------
-    const uploadCreateMatch = path.match(/^\/upload\/drive\/v3\/files$/);
-    if (uploadCreateMatch && method === 'POST') {
-      const { metadata, content } = parseMultipartRelated((init?.body as string) ?? '');
-      const id = newId();
-      const now = new Date().toISOString();
-      const item: DriveItem = {
-        id,
-        name: String(metadata.name),
-        mimeType: (metadata.mimeType as string) ?? 'application/octet-stream',
-        parents: (metadata.parents as string[] | undefined) ?? [ROOT_ID],
-        content,
-        createdTime: now,
-        modifiedTime: now,
-        version: newVersion(),
-      };
-      files.set(id, item);
-      return new Response(JSON.stringify(toResponse(item)), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-
-    // --- Media PATCH (replace content) -------------------------------------
-    const uploadPatchMatch = path.match(/^\/upload\/drive\/v3\/files\/([^/]+)$/);
-    if (uploadPatchMatch && method === 'PATCH') {
-      const id = decodeURIComponent(uploadPatchMatch[1]);
-      const item = files.get(id);
-      if (!item) return new Response('{"error":"not found"}', { status: 404 });
-      const body = typeof init?.body === 'string' ? init.body : '';
-      const updated: DriveItem = {
-        ...item,
-        content: body,
-        modifiedTime: new Date().toISOString(),
-        version: newVersion(),
-      };
-      files.set(id, updated);
-      return new Response(JSON.stringify(toResponse(updated)), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-
-    return new Response(`{"unhandled":"${method} ${path}"}`, { status: 501 });
-  };
-
-  return { files, fetch: fetchImpl, newId, newVersion };
-};
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -222,6 +30,11 @@ const makeRepo = () =>
         format: { mediaType: 'text/markdown' } as never,
         serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
         deserializeDocumentFileContents: async raw => ({ body: raw }),
+      },
+      json: {
+        format: { mediaType: 'application/json' } as never,
+        serializeDocumentFileContents: async content => JSON.stringify(content),
+        deserializeDocumentFileContents: async raw => JSON.parse(raw),
       },
     },
     defaultFileExtension: 'md',
@@ -373,6 +186,35 @@ describe('GoogleDriveStorageRepository CRUD', () => {
     expect(attempt.done.skipped).toBe(1);
     expect(attempt.recoverableErrors).toHaveLength(1);
     expect([...drive.files.values()].some(f => f.name === 'notes')).toBe(true);
+  });
+});
+
+describe('GoogleDriveStorageRepository concurrent writes', () => {
+  it('declares every write precondition best-effort', async () => {
+    expect((await makeRepo().getCapabilities()).writePreconditions).toMatchObject({
+      ifAbsent: 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'best-effort',
+    });
+  });
+
+  it('updateObject with a stale metadata.revisionId fails with VersionMismatchError and writes nothing', async () => {
+    const repo = makeRepo();
+    const v1 = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'b' } }));
+    const error = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'hello', content: { body: 'c' }, metadata: { revisionId: v1.metadata?.revisionId } }),
+    ).then(() => undefined, (e: unknown) => e);
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect([...drive.files.values()].find(f => f.name === 'hello.md')?.content).toBe('b');
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    seedFile('data.json', '{not json', ROOT_ID, 'application/json');
+    const error = await ContentiaTask.runPromise(makeRepo().getObject('data')).then(() => undefined, (e: unknown) => e);
+    expect(error).toBeInstanceOf(InvalidData);
   });
 });
 

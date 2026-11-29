@@ -82,9 +82,6 @@ A folder also exists when a list's name starts with its path and a slash: a list
 - **`revisionId`** is a SHA-256 digest of the card's `dateLastActivity` and `desc`, so it changes
   with the content even when two changes land in the same millisecond. `dateLastActivity` also fills
   `createdAt` and `updatedAt`.
-- **Concurrency.** `updateObject` with `metadata.revisionId` fails with `VersionMismatchError` when
-  the card's current revision differs. Trello takes no precondition on a card update, so the check
-  and the write are two requests, and a change that lands between them is not detected.
 - **Deletes.** Trello has no bulk delete, so `removeAtoms` resolves and deletes each key in
   parallel. Cards are deleted with `DELETE /1/cards/:id`; lists can only be archived
   (`closed=true`). A folder whose list still has cards, or that still has a sub-folder list, is
@@ -96,6 +93,23 @@ A folder also exists when a list's name starts with its path and a slash: a list
   token. The repository doesn't back off; wrap `fetch` if you need pacing.
 - **Capabilities.** Pagination is in-memory offset/page slicing. Cursor pagination and
   `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares all three preconditions `best-effort`. Trello's REST
+API takes no precondition on any write (no `If-Match`, no version parameter), so the repository
+checks, then writes, in separate requests:
+
+| Precondition | Value         | How                                                                                                                                |
+| ------------ | ------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `best-effort` | `createObject` looks for a card of the key under every registered extension, then creates one. Card names in a list aren't unique. |
+| `ifVersion`  | `best-effort` | `updateObject` compares a `metadata.revisionId` you pass with the card's current revision, then updates it.                        |
+| `ifEmpty`    | `best-effort` | `removeAtoms` reads a folder's cards and looks for sub-folder lists, then archives the list.                                       |
+
+A write that lands between the check and the write goes undetected: a racing create leaves two cards
+with the same name (reads then use the first match), an update overwrites it, and a card added to a
+list that is being archived stays in the archived list, out of sight of every listing.
+`createOrUpdateObject` is last write wins.
 
 ## Errors
 
@@ -113,3 +127,5 @@ A folder also exists when a list's name starts with its path and a slash: a list
 
 Only a missing list or card is `NotFoundError`. Any other failed request during a key lookup fails
 the operation with the error above, and `createObject` does not write.
+
+Stored content that doesn't parse fails `getObject` with `InvalidData`.

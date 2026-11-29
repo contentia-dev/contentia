@@ -5,6 +5,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
@@ -254,6 +255,29 @@ describe('CouchDbStorageRepository', () => {
     ));
     expect(error).toBeInstanceOf(VersionMismatchError);
     expect(couch.docs.get('notes/x.md')?.content).toBe('b');
+  });
+
+  it('updateObject with a stale metadata.revisionId and no content fails too', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(await failureOf(ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', metadata: created.metadata }))))
+      .toBeInstanceOf(VersionMismatchError);
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    couch.docs.set('broken.json', {
+      _id: 'broken.json',
+      _rev: '1-a',
+      type: 'file',
+      parent: '',
+      name: 'broken',
+      extension: 'json',
+      content: '{not json',
+    });
+    expect(await failureOf(ContentiaTask.runPromise(makeRepo().getObject('broken')))).toBeInstanceOf(InvalidData);
   });
 
   it('a failed _find is never reported as a missing key', async () => {

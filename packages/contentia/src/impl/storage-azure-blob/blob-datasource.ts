@@ -3,6 +3,8 @@ import * as Result from 'effect/Result';
 import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
+  type ContentiaError,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
   NotFoundError,
@@ -19,6 +21,24 @@ export interface BlobProperties {
   readonly contentType?: string;
 }
 
+/** A downloaded blob: its content and the properties of that same version. */
+export interface BlobDownload {
+  readonly content: string;
+  readonly properties: BlobProperties;
+}
+
+/**
+ * Conditions Azure checks as part of an upload, named as in the SDK's
+ * `conditions` option. An unmet `ifMatch` fails with 412 `ConditionNotMet`;
+ * `ifNoneMatch: '*'` on an existing blob fails with 409 `BlobAlreadyExists`.
+ */
+export interface BlobWriteConditions {
+  /** Upload only if the blob's ETag is this one. */
+  readonly ifMatch?: string;
+  /** Upload only if the blob's ETag is not this one; `'*'` means only if no blob exists. */
+  readonly ifNoneMatch?: string;
+}
+
 /** A single entry yielded by hierarchy listing — either a blob or a `<prefix>/` common prefix. */
 export interface BlobEntry {
   readonly kind: 'blob' | 'prefix';
@@ -33,9 +53,10 @@ export interface BlobEntry {
  */
 export interface BlobOps {
   exists(name: string): Promise<boolean>;
-  getProperties(name: string): Promise<BlobProperties | null>;
-  download(name: string): Promise<string>;
-  upload(name: string, content: string, contentType: string): Promise<BlobProperties>;
+  /** The blob's content and the properties of the version downloaded, from one Get Blob request. */
+  download(name: string): Promise<BlobDownload>;
+  /** Upload the blob; Azure checks `conditions` as part of the write. */
+  upload(name: string, content: string, contentType: string, conditions?: BlobWriteConditions): Promise<BlobProperties>;
   delete(name: string): Promise<void>;
   listByHierarchy(prefix: string, delimiter: string): AsyncIterable<BlobEntry>;
 }
@@ -58,7 +79,7 @@ const isAzureNotFound = (error: unknown): boolean => {
 };
 
 /** Map an Azure SDK error onto a Contentia error, preserving the cause. */
-const mapAzureError = (error: unknown, context: string) => {
+const mapAzureError = (error: unknown, context: string): ContentiaError => {
   if (isAzureNotFound(error)) {
     return new NotFoundError(`Azure blob not found: ${context}`, { cause: error });
   }
@@ -66,6 +87,11 @@ const mapAzureError = (error: unknown, context: string) => {
     const e = error as { statusCode?: number, code?: string };
     if (e.statusCode === 401) return new AuthenticationError(`Azure auth failed for ${context}`, { cause: error });
     if (e.statusCode === 403) return new ForbiddenError(`Azure access denied for ${context}`, { cause: error });
+    // `If-None-Match: *` on an existing blob: the service answers 409, not
+    // the 412 its conditional-headers page lists.
+    if (e.statusCode === 409 && e.code === 'BlobAlreadyExists') {
+      return new EntryAlreadyExistsError(`Azure blob already exists: ${context}`, { cause: error });
+    }
     if (e.statusCode === 412 || e.code === 'ConditionNotMet') {
       return new VersionMismatchError(`Azure precondition failed for ${context}`, { cause: error });
     }
@@ -86,25 +112,35 @@ const mapAzureError = (error: unknown, context: string) => {
 export interface AzureContainerClientLike {
   getBlobClient(name: string): {
     exists(): Promise<boolean>,
-    getProperties(): Promise<{ contentLength?: number, lastModified?: Date, etag?: string, contentType?: string }>,
-    /** Node yields `readableStreamBody`; browsers yield `blobBody`. */
-    download(): Promise<{ readableStreamBody?: AsyncIterable<string | Uint8Array>, blobBody?: Promise<Blob> }>,
+    download(): Promise<AzureDownloadResponseLike>,
     deleteIfExists(): Promise<unknown>,
   };
   getBlockBlobClient(name: string): {
     upload(
       body: Uint8Array,
       contentLength: number,
-      options: { blobHTTPHeaders: { blobContentType: string } },
+      options: { blobHTTPHeaders: { blobContentType: string }, conditions?: BlobWriteConditions },
     ): Promise<{ lastModified?: Date, etag?: string }>,
   };
   listBlobsByHierarchy(delimiter: string, options: { prefix: string }): AsyncIterable<{ kind: string, name: string }>;
 }
 
+/**
+ * The slice of the SDK's `BlobDownloadResponseParsed` that {@link azureContainerOps} reads. The
+ * properties describe the version whose body this response carries.
+ */
+export interface AzureDownloadResponseLike {
+  /** Node yields `readableStreamBody`; browsers yield `blobBody`. */
+  readableStreamBody?: AsyncIterable<string | Uint8Array>;
+  blobBody?: Promise<Blob>;
+  contentLength?: number;
+  lastModified?: Date;
+  etag?: string;
+  contentType?: string;
+}
+
 /** Drain a download response body (a Node stream or a browser `Blob`) into a UTF-8 string. */
-const bodyToText = async (
-  response: { readableStreamBody?: AsyncIterable<string | Uint8Array>, blobBody?: Promise<Blob> },
-): Promise<string> => {
+const bodyToText = async (response: AzureDownloadResponseLike): Promise<string> => {
   if (response.blobBody) return (await response.blobBody).text();
   if (!response.readableStreamBody) return '';
   const decoder = new TextDecoder();
@@ -128,28 +164,25 @@ export const azureContainerOps = (containerClient: AzureContainerClientLike): Bl
       throw error;
     }
   },
-  async getProperties(name) {
-    try {
-      const props = await containerClient.getBlobClient(name).getProperties();
-      return {
-        contentLength: props.contentLength ?? 0,
-        lastModified: props.lastModified ?? new Date(0),
-        etag: props.etag ?? '',
-        contentType: props.contentType,
-      };
-    } catch (error) {
-      if (isAzureNotFound(error)) return null;
-      throw error;
-    }
-  },
   async download(name) {
-    return bodyToText(await containerClient.getBlobClient(name).download());
+    const response = await containerClient.getBlobClient(name).download();
+    const content = await bodyToText(response);
+    return {
+      content,
+      properties: {
+        contentLength: response.contentLength ?? new TextEncoder().encode(content).byteLength,
+        lastModified: response.lastModified ?? new Date(0),
+        etag: response.etag ?? '',
+        contentType: response.contentType,
+      },
+    };
   },
-  async upload(name, content, contentType) {
+  async upload(name, content, contentType, conditions) {
     const blockBlob = containerClient.getBlockBlobClient(name);
     const data = new TextEncoder().encode(content);
     const result = await blockBlob.upload(data, data.byteLength, {
       blobHTTPHeaders: { blobContentType: contentType },
+      ...(conditions ? { conditions } : {}),
     });
     return {
       contentLength: data.byteLength,
@@ -237,54 +270,21 @@ export class AzureBlobDataSource {
     return Result.succeed(found.success?.extension ?? null);
   }
 
-  async getObjectContents(
+  /**
+   * The blob stored for `key`: its raw content and the properties of the
+   * version downloaded. Both come from one Get Blob request, so the ETag
+   * always belongs to the content, even under concurrent writes.
+   */
+  async getObject(
     key: string,
-  ): Promise<ContentiaResult<{ content: string, key: string, extension: string }>> {
-    const found = await this.resolveKeyWithExtension(key);
+  ): Promise<ContentiaResult<{ key: string, extension: string, content: string, properties: BlobProperties }>> {
+    const found = await this.findBlob(key);
     if (Result.isFailure(found)) return Result.fail(found.failure);
-    const resolved = found.success;
-    if (!resolved) return Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
+    if (!found.success) return Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
+    const { name, extension } = found.success;
     try {
-      const content = await this.ops.download(resolved);
-      const lastDot = resolved.lastIndexOf('.');
-      const extension = lastDot > 0 ? resolved.slice(lastDot + 1) : '';
-      const callerKey = this.stripExtension(this.relativeKey(resolved));
-      return Result.succeed({ content, key: callerKey, extension });
-    } catch (error) {
-      return Result.fail(mapAzureError(error, key));
-    }
-  }
-
-  async getObjectMeta(
-    key: string,
-  ): Promise<
-    ContentiaResult<{
-      size: number,
-      createdAt: Date,
-      updatedAt: Date,
-      key: string,
-      extension: string,
-      etag: string,
-    }>
-  > {
-    const found = await this.resolveKeyWithExtension(key);
-    if (Result.isFailure(found)) return Result.fail(found.failure);
-    const resolved = found.success;
-    if (!resolved) return Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
-    try {
-      const props = await this.ops.getProperties(resolved);
-      if (!props) return Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
-      const lastDot = resolved.lastIndexOf('.');
-      const extension = lastDot > 0 ? resolved.slice(lastDot + 1) : '';
-      const callerKey = this.stripExtension(this.relativeKey(resolved));
-      return Result.succeed({
-        size: props.contentLength,
-        createdAt: props.lastModified,
-        updatedAt: props.lastModified,
-        key: callerKey,
-        extension,
-        etag: props.etag,
-      });
+      const { content, properties } = await this.ops.download(name);
+      return Result.succeed({ key: this.stripExtension(this.relativeKey(name)), extension, content, properties });
     } catch (error) {
       return Result.fail(mapAzureError(error, key));
     }
@@ -326,22 +326,38 @@ export class AzureBlobDataSource {
     }
   }
 
+  /**
+   * Upload `content` as the blob for `key` under `conditions`. A create-only
+   * upload (`ifNoneMatch: '*'`) that finds a blob fails with
+   * `EntryAlreadyExistsError`; an unmet `ifMatch` fails with
+   * `VersionMismatchError`.
+   */
   async createOrUpdate(
     key: string,
     content: string,
     extension: string,
+    conditions?: BlobWriteConditions,
   ): Promise<ContentiaResult<{ key: string, etag: string }>> {
     const base = this.stripExtension(trimSlashes(key));
     const withExt = extension ? `${base}.${extension}` : base;
     const fullKey = this.fullKey(withExt);
     try {
-      const result = await this.ops.upload(fullKey, content, contentTypeFor(extension));
+      const result = await this.ops.upload(fullKey, content, contentTypeFor(extension), conditions);
       return Result.succeed({ key: base, etag: result.etag });
     } catch (error) {
-      return Result.fail(mapAzureError(error, key));
+      const mapped = mapAzureError(error, key);
+      if (conditions?.ifNoneMatch === '*' && mapped instanceof VersionMismatchError) {
+        return Result.fail(new EntryAlreadyExistsError(`Azure blob already exists: ${key}`, { cause: error }));
+      }
+      return Result.fail(mapped);
     }
   }
 
+  /**
+   * Delete each key's blob. A key with no blob is a folder: one holding only
+   * its `.keep` marker is removed with it, one holding anything else is
+   * refused with `ForbiddenError`, and an absent one is `NotFoundError`.
+   */
   async *deleteObjects(keys: readonly string[]): AsyncGenerator<ContentiaResult<string>> {
     for (const key of keys) {
       const found = await this.resolveKeyWithExtension(key);
@@ -350,16 +366,37 @@ export class AzureBlobDataSource {
         continue;
       }
       const resolved = found.success;
-      if (!resolved) {
-        yield Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
+      if (resolved) {
+        try {
+          await this.ops.delete(resolved);
+          yield Result.succeed(this.stripExtension(this.relativeKey(resolved)));
+        } catch (error) {
+          yield Result.fail(mapAzureError(error, key));
+        }
         continue;
       }
-      try {
-        await this.ops.delete(resolved);
-        yield Result.succeed(this.stripExtension(this.relativeKey(resolved)));
-      } catch (error) {
-        yield Result.fail(mapAzureError(error, key));
+      yield await this.deleteEmptyFolder(key);
+    }
+  }
+
+  private async deleteEmptyFolder(key: string): Promise<ContentiaResult<string>> {
+    const prefix = this.fullKey(key);
+    const search = prefix === '' ? '' : `${prefix}/`;
+    const marker = `${search}.keep`;
+    try {
+      let hasMarker = false;
+      for await (const entry of this.ops.listByHierarchy(search, '/')) {
+        if (entry.kind === 'blob' && entry.name === marker) {
+          hasMarker = true;
+          continue;
+        }
+        return Result.fail(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
       }
+      if (!hasMarker) return Result.fail(new NotFoundError(`Azure blob not found: ${key}`));
+      await this.ops.delete(marker);
+      return Result.succeed(trimSlashes(key));
+    } catch (error) {
+      return Result.fail(mapAzureError(error, key || '<root>'));
     }
   }
 

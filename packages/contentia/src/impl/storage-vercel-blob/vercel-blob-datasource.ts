@@ -3,13 +3,13 @@ import * as Result from 'effect/Result';
 import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
-  ConflictError,
   EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
   NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
+  VersionMismatchError,
 } from 'contentia/core';
 
 /**
@@ -20,10 +20,12 @@ import {
  * official `@vercel/blob` SDK (2.9) sends:
  *
  *   1. **Upload options are headers.** `PUT /?pathname=<pathname>` takes
- *      `x-add-random-suffix`, `x-allow-overwrite`, `x-content-type` and
- *      `x-vercel-blob-access`. We always send `x-add-random-suffix: 0`, since
- *      Contentia owns the key, and choose `x-allow-overwrite` per call: a
- *      create must not replace an existing blob, an update must.
+ *      `x-add-random-suffix`, `x-allow-overwrite`, `x-if-match`,
+ *      `x-content-type` and `x-vercel-blob-access`. We always send
+ *      `x-add-random-suffix: 0`, since Contentia owns the key, and choose
+ *      `x-allow-overwrite` per call: a create must not replace an existing
+ *      blob, an update must. `x-if-match` makes the overwrite conditional on
+ *      the blob's ETag.
  *
  *   2. **Deletes go through `POST /delete` with URLs in the body.** Not a
  *      `DELETE /<pathname>` like every other blob store. The single endpoint
@@ -115,7 +117,8 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
     case 'forbidden':
       return Result.fail(new ForbiddenError(`Vercel Blob access denied for ${context}${detail}`));
     case 'precondition_failed':
-      return Result.fail(new ConflictError(`Vercel Blob changed concurrently: ${context}${detail}`));
+      // Only an `x-if-match` whose ETag no longer matches the blob answers this.
+      return Result.fail(new VersionMismatchError(`Vercel Blob changed since it was read: ${context}${detail}`));
     case 'rate_limited':
       return Result.fail(new TooManyRequestsError(`Vercel Blob rate-limited request for ${context}`));
     case 'service_unavailable':
@@ -186,23 +189,33 @@ export class VercelBlobDataSource {
   /**
    * Upload binary content at `pathname` as a public blob. The random suffix
    * is always off — the caller (i.e. the repository) owns the key. With
-   * `allowOverwrite: false` (the default) an existing blob is not replaced
-   * and the upload fails with `EntryAlreadyExistsError`.
+   * `allowOverwrite: false` (the default) the Blob API refuses a pathname
+   * that exists, and the upload fails with `EntryAlreadyExistsError`. With
+   * `ifMatch`, which implies `allowOverwrite`, it replaces the blob only while
+   * the blob's ETag is that value, and fails with `VersionMismatchError`
+   * otherwise.
    */
   async put(
     pathname: string,
     content: Uint8Array | ArrayBuffer | string,
-    options: { contentType?: string, allowOverwrite?: boolean } = {},
+    options: { contentType?: string, allowOverwrite?: boolean, ifMatch?: string } = {},
   ): Promise<ContentiaResult<VercelBlobUploadResult>> {
+    if (options.ifMatch !== undefined && options.allowOverwrite === false) {
+      return Result.fail(
+        new InternalError('`ifMatch` overwrites conditionally, so it cannot be combined with allowOverwrite: false'),
+      );
+    }
     const url = `${this.apiUrl}/?${new URLSearchParams({ pathname })}`;
+    const overwrite = options.allowOverwrite ?? options.ifMatch !== undefined;
     const headers: Record<string, string> = {
       'x-vercel-blob-access': 'public',
       'x-add-random-suffix': '0',
-      'x-allow-overwrite': options.allowOverwrite ? '1' : '0',
+      'x-allow-overwrite': overwrite ? '1' : '0',
       // x-content-type is the Vercel-specific header — Content-Type alone
       // gets stripped by Vercel's upload proxy.
       'x-content-type': options.contentType ?? 'application/octet-stream',
     };
+    if (options.ifMatch !== undefined) headers['x-if-match'] = options.ifMatch;
     let response: Response;
     try {
       response = await this.request('PUT', url, {

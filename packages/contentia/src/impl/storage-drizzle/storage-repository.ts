@@ -10,6 +10,7 @@ import {
   InternalError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -28,12 +29,17 @@ import { Capabilities, CompatibilityDate, StorageRepository, unsupportedChanges 
 
 /**
  * Model type for storage objects — defines the shape of database rows.
+ *
+ * `key` must be the table's primary key, or carry a unique constraint: that is
+ * what makes a racing duplicate `createObject` fail.
  */
 export type StorageModel = {
   key: string,
   type: string,
   content: string,
   depth: number,
+  /** Opaque token the repository replaces on every write; exposed as `metadata.revisionId`. */
+  revision: string,
   createdAt: string,
   updatedAt: string,
 };
@@ -44,6 +50,8 @@ export type StorageModel = {
  */
 export type DrizzleStorageQueryBuilders = {
   keyEquals: (value: string) => unknown,
+  /** Exact match on the `revision` column; guards an `updateObject` given a `metadata.revisionId`. */
+  revisionEquals: (value: string) => unknown,
   keyStartsWith: (prefix: string) => unknown,
   depthGt: (value: number) => unknown,
   depthLte: (value: number) => unknown,
@@ -55,6 +63,14 @@ const FOLDER_MARKER = 'keep-file';
 
 /** Key of the marker row for `folderKey`. */
 const markerKey = (folderKey: string): string => `${folderKey}/.keep`;
+
+/** A fresh revision token for a row being written. */
+const newRevision = (): string => {
+  if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+};
+
+const messageOf = (cause: unknown): string => cause instanceof Error ? cause.message : String(cause);
 
 export type DrizzleStorageCallbacks = {
   insert: (query: { values: StorageModel }) => Promise<StorageModel[]>,
@@ -99,7 +115,7 @@ export class DrizzleStorageRepository extends StorageRepository {
    * Markers are written deepest first and the walk stops at the first one that exists:
    * every folder that has a marker has markers above it too.
    */
-  private ensureFolderMarkers(folderKey: string): Effect.Effect<void> {
+  private ensureFolderMarkers(folderKey: string): Effect.Effect<void, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const segments = folderKey.split('/').filter(Boolean);
       for (let i = segments.length; i > 0; i--) {
@@ -109,19 +125,59 @@ export class DrizzleStorageRepository extends StorageRepository {
         );
         if (existing.length > 0) return;
         const now = new Date().toISOString();
-        yield* Effect.promise(() =>
-          this.options.callbacks.insert({
-            values: {
-              key: markerKey(folder),
-              type: FOLDER_MARKER,
-              content: 'null',
-              depth: i,
-              createdAt: now,
-              updatedAt: now,
-            },
-          })
+        const inserted = yield* Effect.result(this.insertRow({
+          key: markerKey(folder),
+          type: FOLDER_MARKER,
+          content: 'null',
+          depth: i,
+          revision: newRevision(),
+          createdAt: now,
+          updatedAt: now,
+        }));
+        // A concurrent writer inserted this marker after the check; go on with the folders above it.
+        if (Result.isFailure(inserted) && !(inserted.failure instanceof EntryAlreadyExistsError)) {
+          return yield* Effect.fail(inserted.failure);
+        }
+      }
+    });
+  }
+
+  /**
+   * Insert one row. The unique `key` column makes a duplicate insert fail, so a
+   * failed insert whose key exists afterwards fails with
+   * `EntryAlreadyExistsError`; any other failure is an `InternalError`.
+   */
+  private insertRow(values: StorageModel): Effect.Effect<void, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const attempt = yield* Effect.result(
+        Effect.tryPromise({ try: () => this.options.callbacks.insert({ values }), catch: cause => cause }),
+      );
+      if (Result.isSuccess(attempt)) return;
+      const existing = yield* Effect.promise(() =>
+        this.options.callbacks.select({ where: this.options.queryBuilders.keyEquals(values.key), limit: 1 })
+      );
+      if (existing.length > 0) {
+        return yield* Effect.fail(
+          new EntryAlreadyExistsError(`An object with key "${values.key}" already exists`, {
+            cause: attempt.failure,
+            translation: { message: 'storage.drizzle.entryAlreadyExists' },
+          }),
         );
       }
+      return yield* Effect.fail(
+        new InternalError(`Failed to insert "${values.key}": ${messageOf(attempt.failure)}`, {
+          cause: attempt.failure,
+        }),
+      );
+    });
+  }
+
+  /** JSON-encode content for the `content` column; content JSON cannot represent fails with `InvalidData`. */
+  private encodeContent(key: string, content: StorageObjectContent): Effect.Effect<string, ContentiaError> {
+    return Effect.try({
+      try: () => JSON.stringify(content),
+      catch: cause =>
+        new InvalidData(`Could not encode the content of "${key}" as JSON: ${messageOf(cause)}`, { cause }),
     });
   }
 
@@ -146,6 +202,7 @@ export class DrizzleStorageRepository extends StorageRepository {
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
         content,
+        metadata: { revisionId: row.revision },
       } satisfies StorageObject;
     });
   }
@@ -269,18 +326,50 @@ export class DrizzleStorageRepository extends StorageRepository {
     );
   }
 
+  /**
+   * Update an object's content. Given `metadata.revisionId`, the UPDATE matches
+   * the key and that revision in one statement, so of two racing updates from
+   * the same revision one matches no row and fails with `VersionMismatchError`.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         this.debug('updateObject', update.key);
-        if (update.content !== undefined) {
-          const now = new Date().toISOString();
-          yield* Effect.promise(() =>
-            this.options.callbacks.update({
-              where: this.options.queryBuilders.keyEquals(update.key),
-              values: { content: JSON.stringify(update.content), updatedAt: now },
-            })
+        const expected = update.metadata?.revisionId;
+        const mismatch = () =>
+          Effect.fail(new VersionMismatchError(`Object "${update.key}" changed since revision ${expected}`));
+
+        if (update.content === undefined) {
+          const current = yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
+          if (expected !== undefined && current.metadata?.revisionId !== expected) return yield* mismatch();
+          return current;
+        }
+
+        const content = yield* this.encodeContent(update.key, update.content);
+        const revision = newRevision();
+        const qb = this.options.queryBuilders;
+        const changed = yield* Effect.promise(() =>
+          this.options.callbacks.update({
+            where: expected === undefined
+              ? qb.keyEquals(update.key)
+              : qb.and(qb.keyEquals(update.key), qb.revisionEquals(expected)),
+            values: { content, revision, updatedAt: new Date().toISOString() },
+          })
+        );
+        if (expected !== undefined && changed.length === 0) {
+          // No row matched. Unless the row now carries the revision just written (an update
+          // callback that returns no rows), it moved past `expected` or is gone.
+          const [current] = yield* Effect.promise(() =>
+            this.options.callbacks.select({ where: qb.keyEquals(update.key), limit: 1 })
           );
+          if (current === undefined || current.type === FOLDER_MARKER) {
+            return yield* Effect.fail(
+              new NotFoundError(`Object not found: ${update.key}`, {
+                translation: { message: 'storage.drizzle.fileNotFound' },
+              }),
+            );
+          }
+          if (current.revision !== revision) return yield* mismatch();
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -310,21 +399,20 @@ export class DrizzleStorageRepository extends StorageRepository {
             }),
           );
         }
+        const content = yield* this.encodeContent(create.key, create.content);
         const parent = create.key.split('/').slice(0, -1).join('/');
         if (parent) yield* this.ensureFolderMarkers(parent);
         const now = new Date().toISOString();
-        yield* Effect.promise(() =>
-          this.options.callbacks.insert({
-            values: {
-              key: create.key,
-              type: create.type ?? 'object',
-              content: JSON.stringify(create.content),
-              depth: this.calculateDepth(create.key),
-              createdAt: now,
-              updatedAt: now,
-            },
-          })
-        );
+        // The check above is only a fast path: the unique key decides a race.
+        yield* this.insertRow({
+          key: create.key,
+          type: create.type ?? 'object',
+          content,
+          depth: this.calculateDepth(create.key),
+          revision: newRevision(),
+          createdAt: now,
+          updatedAt: now,
+        });
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -345,13 +433,14 @@ export class DrizzleStorageRepository extends StorageRepository {
             where: this.options.queryBuilders.keyEquals(create.key),
           })
         );
-        if (exists.length > 0) {
-          return yield* ContentiaTask.runValueForwarding(
-            this.updateObject({ key: create.key, content: create.content }),
-            emit,
-          );
-        }
-        return yield* ContentiaTask.runValueForwarding(this.createObject(create), emit);
+        const update = () =>
+          ContentiaTask.runValueForwarding(this.updateObject({ key: create.key, content: create.content }), emit);
+        if (exists.length > 0) return yield* update();
+        const created = yield* Effect.result(ContentiaTask.runValueForwarding(this.createObject(create), emit));
+        if (Result.isSuccess(created)) return created.success;
+        // Another writer created the key after the check: update it instead.
+        if (created.failure instanceof EntryAlreadyExistsError) return yield* update();
+        return yield* Effect.fail(created.failure);
       })
     );
   }
@@ -456,6 +545,15 @@ export class DrizzleStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject inserts the row, and the unique key column makes a duplicate insert fail. '
+          + 'updateObject given metadata.revisionId updates WHERE key = ? AND revision = ?, a compare-and-set in '
+          + 'one statement. removeAtoms checks a folder for rows under it, then deletes its marker row, in separate '
+          + 'statements.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

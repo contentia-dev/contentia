@@ -14,6 +14,11 @@ import { HygraphStorageRepository } from '../hygraph-storage-repository.js';
 //   - A list query without `first` returns at most 10 entries; `first` is
 //     capped at 100. Relay connections page with `after` = `endCursor`.
 //   - `updatedAt` comes from `clock`, so tests can make two writes share one.
+//   - `ContentiaObject.path` is set as unique: the singular `contentiaObject`
+//     query takes it as its `where`, and an entry whose path another entry in
+//     the stage holds can't be saved. (Hygraph's wording of that error isn't
+//     documented; the repository doesn't read it.) `uniquePath: false` stands in
+//     for a schema without the validation.
 // ---------------------------------------------------------------------------
 
 export const ENDPOINT = 'https://mock.hygraph.test/graphql';
@@ -50,10 +55,13 @@ interface StagedStore<T> {
 export interface MockHygraphOptions {
   /** Source of `createdAt` / `updatedAt`. Default: the current time. */
   readonly clock?: () => string;
+  /** Whether `ContentiaObject.path` is set as unique. Default `true`, as the README requires. */
+  readonly uniquePath?: boolean;
 }
 
 export const createMockHygraph = (options: MockHygraphOptions = {}) => {
   const clock = options.clock ?? ((): string => new Date().toISOString());
+  const uniquePath = options.uniquePath ?? true;
   const files: StagedStore<MockFileNode> = { DRAFT: new Map(), PUBLISHED: new Map() };
   const folders: StagedStore<MockFolderNode> = { DRAFT: new Map(), PUBLISHED: new Map() };
   const operations: string[] = [];
@@ -102,10 +110,11 @@ export const createMockHygraph = (options: MockHygraphOptions = {}) => {
       case 'FindContentiaObject': {
         const stage = stageOf(vars);
         if (!stage) return graphqlError('stage is required');
-        const names = (vars['names'] as string[]) ?? [];
-        const hits = [...files[stage].values()].filter(f => f.parent === vars['parent'] && names.includes(f.name));
-        const page = take(hits, 1);
-        return typeof page === 'string' ? graphqlError(page) : data({ contentiaObjects: page });
+        if (!uniquePath) {
+          return graphqlError('Field "path" is not defined by type "ContentiaObjectWhereUniqueInput".');
+        }
+        const hit = [...files[stage].values()].find(f => f.path === vars['path']);
+        return data({ contentiaObject: hit ?? null });
       }
       case 'GetContentiaFolder':
       case 'FindContentiaFolderByParentName': {
@@ -150,6 +159,9 @@ export const createMockHygraph = (options: MockHygraphOptions = {}) => {
       }
       case 'CreateContentiaObject': {
         const input = vars['data'] as Omit<MockFileNode, 'id' | 'createdAt' | 'updatedAt'>;
+        if (uniquePath && [...files.DRAFT.values()].some(f => f.path === input.path)) {
+          return graphqlError(`ContentiaObject.path must be unique: "${input.path}" is taken`);
+        }
         const ts = clock();
         const node: MockFileNode = { id: newId('file'), ...input, createdAt: ts, updatedAt: ts };
         files.DRAFT.set(node.id, node);

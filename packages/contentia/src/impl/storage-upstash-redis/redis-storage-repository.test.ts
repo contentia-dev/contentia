@@ -1,115 +1,42 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  InvalidData,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
+import type { StorageObjectContent } from 'contentia/storage';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
+import { UpstashRedisDataSource } from './redis-datasource.js';
+import { REMOVE_FOLDER_SCRIPT } from './redis-scripts.js';
 import { UpstashRedisStorageRepository } from './redis-storage-repository.js';
-import { upstashRedisContractCase } from './testing/index.js';
+import {
+  createFakeUpstashRedis,
+  FAKE_UPSTASH_URL,
+  type FakeUpstashRedis,
+  upstashRedisContractCase,
+} from './testing/index.js';
 
 runStorageRepositoryContract(upstashRedisContractCase);
-
-// ---------------------------------------------------------------------------
-// Tiny in-memory Redis-over-HTTPS mock — handles the subset of commands the
-// repository uses (GET / SET / DEL / EXISTS / SCAN) plus the `/pipeline`
-// endpoint. Cursor handling is intentionally trivial: a single SCAN call
-// returns every match, then signals completion with cursor `"0"`.
-// ---------------------------------------------------------------------------
-
-const URL_BASE = 'https://test.upstash.io';
-
-/** Translate Redis glob (`*`, `?`, `[set]`) into a RegExp. */
-const globToRegex = (glob: string): RegExp => {
-  let pattern = '^';
-  for (let i = 0; i < glob.length; i++) {
-    const ch = glob[i];
-    if (ch === '*') pattern += '.*';
-    else if (ch === '?') pattern += '.';
-    else if ('[]^$.|()+\\'.includes(ch)) pattern += '\\' + ch;
-    else pattern += ch;
-  }
-  pattern += '$';
-  return new RegExp(pattern);
-};
-
-const createMockRedis = () => {
-  const store = new Map<string, string>();
-
-  const runCommand = (cmd: ReadonlyArray<string | number>): { result?: unknown, error?: string } => {
-    const op = String(cmd[0]).toUpperCase();
-    switch (op) {
-      case 'GET': {
-        const k = String(cmd[1]);
-        const v = store.get(k);
-        return { result: v === undefined ? null : v };
-      }
-      case 'SET': {
-        store.set(String(cmd[1]), String(cmd[2]));
-        return { result: 'OK' };
-      }
-      case 'DEL': {
-        let count = 0;
-        for (let i = 1; i < cmd.length; i++) {
-          if (store.delete(String(cmd[i]))) count += 1;
-        }
-        return { result: count };
-      }
-      case 'EXISTS': {
-        let count = 0;
-        for (let i = 1; i < cmd.length; i++) {
-          if (store.has(String(cmd[i]))) count += 1;
-        }
-        return { result: count };
-      }
-      case 'SCAN': {
-        // SCAN cursor MATCH pattern COUNT count
-        const matchIdx = cmd.findIndex(x => String(x).toUpperCase() === 'MATCH');
-        const pattern = matchIdx >= 0 ? String(cmd[matchIdx + 1]) : '*';
-        const re = globToRegex(pattern);
-        const keys = [...store.keys()].filter(k => re.test(k));
-        return { result: ['0', keys] };
-      }
-      default:
-        return { error: `unsupported command: ${op}` };
-    }
-  };
-
-  const fetchImpl: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input.toString());
-    const body = init?.body ? JSON.parse(init.body as string) : [];
-
-    if (url.pathname === '/pipeline') {
-      const commands = body as ReadonlyArray<readonly (string | number)[]>;
-      const results = commands.map(runCommand);
-      return new Response(JSON.stringify(results), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-    const result = runCommand(body as readonly (string | number)[]);
-    return new Response(JSON.stringify(result), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
-  };
-
-  return { store, fetch: fetchImpl };
-};
 
 // ---------------------------------------------------------------------------
 // Test fixtures
 // ---------------------------------------------------------------------------
 
-let redis: ReturnType<typeof createMockRedis>;
+let redis: FakeUpstashRedis;
 
 beforeEach(() => {
-  redis = createMockRedis();
-});
-afterEach(() => {
-  redis.store.clear();
+  redis = createFakeUpstashRedis();
 });
 
 const makeRepo = (namespace = 'contentia:storage') =>
   new UpstashRedisStorageRepository({
-    url: URL_BASE,
+    url: FAKE_UPSTASH_URL,
     token: 'fake-token',
     fetch: redis.fetch,
     namespace,
@@ -119,16 +46,49 @@ const makeRepo = (namespace = 'contentia:storage') =>
         serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
         deserializeDocumentFileContents: async raw => ({ body: raw }),
       },
+      json: {
+        format: { mediaType: 'application/json' } as never,
+        serializeDocumentFileContents: async content => JSON.stringify(content),
+        deserializeDocumentFileContents: async raw => JSON.parse(raw) as StorageObjectContent,
+      },
     },
     defaultFileExtension: 'md',
   });
 
-const seedFile = (path: string, body: string, ext = 'md', namespace = 'contentia:storage') => {
-  redis.store.set(`${namespace}:file:${path}.${ext}`, body);
+/** `a/b` → `['a', 'b']`; `b` → `['', 'b']`. */
+const parentAndName = (path: string): [string, string] => {
+  const slash = path.lastIndexOf('/');
+  return slash === -1 ? ['', path] : [path.slice(0, slash), path.slice(slash + 1)];
 };
 
+/** Write an object as the repository's scripts do: its hash, and its entry in its folder's child index. */
+const seedFile = (path: string, content: string, ext = 'md', namespace = 'contentia:storage') => {
+  const [parent, name] = parentAndName(path);
+  redis.run(['HSET', `${namespace}:file:${path}.${ext}`, 'content', content, 'revision', 1]);
+  redis.run(['SADD', `${namespace}:children:${parent}`, `f:${name}.${ext}`]);
+};
+
+/** Write a folder as the repository's scripts do: its marker, and its entry in its parent's child index. */
 const seedFolder = (path: string, namespace = 'contentia:storage') => {
-  redis.store.set(`${namespace}:folder:${path}`, '');
+  const [parent, name] = parentAndName(path);
+  redis.run(['SET', `${namespace}:folder:${path}`, '']);
+  redis.run(['SADD', `${namespace}:children:${parent}`, `d:${name}`]);
+};
+
+/** The `content` field of the object hash at `key`, or `undefined` when there is none. */
+const contentAt = (key: string): string | undefined => {
+  const value = redis.store.get(key);
+  return value instanceof Map ? value.get('content') : undefined;
+};
+
+/** The error a promise rejects with; fails the test when it resolves. */
+const failureOf = async (promise: PromiseLike<unknown>): Promise<unknown> => {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected a failure');
 };
 
 // ---------------------------------------------------------------------------
@@ -169,16 +129,20 @@ describe('UpstashRedisStorageRepository listing', () => {
     expect(collected.recoverableErrors[0]).toBeInstanceOf(NotFoundError);
   });
 
-  it('surfaces implicit subfolders when only nested files exist under them', async () => {
-    seedFolder('nested');
-    seedFile('nested/sub/deep', 'x');
-    // No explicit folder marker for `nested/sub` — should still appear.
+  it('lists a folder from its child index with one SMEMBERS and no SCAN', async () => {
+    seedFolder('notes');
+    seedFile('notes/a', 'x');
+    seedFolder('notes/sub');
+    redis.executed.length = 0;
 
     const collected = await ContentiaStream.runPromiseCollect(
-      makeRepo().listAtomSummaries('nested', { depth: 1, pagination: { offset: 0, limit: 100 } }),
+      makeRepo().listAtomSummaries('notes', { depth: 1, pagination: { offset: 0, limit: 100 } }),
     );
-    expect(collected.data.map(s => s.key)).toEqual(['nested/sub']);
-    expect(collected.data[0].type).toBe('folder-summary');
+    expect(Object.fromEntries(collected.data.map(s => [s.key, s.type] as const))).toEqual({
+      'notes/a': 'object-summary',
+      'notes/sub': 'folder-summary',
+    });
+    expect(redis.executed.map(c => c[0])).toEqual(['EXISTS', 'SMEMBERS']);
   });
 });
 
@@ -190,22 +154,25 @@ describe('UpstashRedisStorageRepository CRUD', () => {
     );
     expect(created.key).toBe('hello');
     expect(created.content).toEqual({ body: 'hi' });
-    expect(created.metadata?.extension).toBe('md');
-    expect(redis.store.get('contentia:storage:file:hello.md')).toBe('hi');
+    expect(created.metadata).toEqual({ extension: 'md', revisionId: '1' });
+    expect(redis.store.get('contentia:storage:file:hello.md')).toEqual(
+      new Map([['content', 'hi'], ['revision', '1']]),
+    );
 
     const updated = await ContentiaTask.runPromise(
       repo.updateObject({ key: 'hello', content: { body: 'updated' } }),
     );
     expect(updated.content).toEqual({ body: 'updated' });
-    expect(redis.store.get('contentia:storage:file:hello.md')).toBe('updated');
+    expect(updated.metadata?.revisionId).toBe('2');
+    expect(contentAt('contentia:storage:file:hello.md')).toBe('updated');
 
     const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['hello']));
     expect(removed.data).toEqual(['hello']);
     expect(removed.done).toEqual({ removed: 1, skipped: 0 });
-    expect(redis.store.get('contentia:storage:file:hello.md')).toBeUndefined();
+    expect(redis.store.has('contentia:storage:file:hello.md')).toBe(false);
   });
 
-  it('createObject ensures folder markers for deep keys via a single pipeline call', async () => {
+  it('createObject writes the object and the folder markers above it in one EVAL', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'a/b/c', content: { body: 'deep' } }),
@@ -214,6 +181,33 @@ describe('UpstashRedisStorageRepository CRUD', () => {
     expect(redis.store.has('contentia:storage:folder:a')).toBe(true);
     expect(redis.store.has('contentia:storage:folder:a/b')).toBe(true);
     expect(redis.store.has('contentia:storage:file:a/b/c.md')).toBe(true);
+    expect(redis.store.get('contentia:storage:children:')).toEqual(new Set(['d:a']));
+    expect(redis.store.get('contentia:storage:children:a')).toEqual(new Set(['d:b']));
+    expect(redis.store.get('contentia:storage:children:a/b')).toEqual(new Set(['f:c.md']));
+    const writes = redis.commands.filter(c => ['SET', 'HSET', 'SADD', 'EVAL'].includes(String(c[0])));
+    expect(writes.map(c => c[0])).toEqual(['EVAL']);
+  });
+
+  it('createFolder writes the markers and child index entries of the folder and the folders above it', async () => {
+    await ContentiaTask.runPromise(makeRepo().createFolder({ type: 'folder', key: 'p/q' }));
+    expect(redis.store.get('contentia:storage:folder:p')).toBe('');
+    expect(redis.store.get('contentia:storage:folder:p/q')).toBe('');
+    expect(redis.store.get('contentia:storage:children:')).toEqual(new Set(['d:p']));
+    expect(redis.store.get('contentia:storage:children:p')).toEqual(new Set(['d:q']));
+    expect(redis.commands.map(c => c[0])).toEqual(['EVAL', 'EXISTS']);
+  });
+
+  it('removing the last object empties the child index, and the folder can then be removed', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'x' } }));
+    const first = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes/a']));
+    expect(first.done).toEqual({ removed: 1, skipped: 0 });
+    expect(redis.store.has('contentia:storage:children:notes')).toBe(false);
+
+    const second = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(second.done).toEqual({ removed: 1, skipped: 0 });
+    expect(redis.store.has('contentia:storage:folder:notes')).toBe(false);
+    expect(redis.store.has('contentia:storage:children:')).toBe(false);
   });
 
   it('rejects a second createObject for the same key', async () => {
@@ -297,12 +291,117 @@ describe('UpstashRedisStorageRepository multi-tenant', () => {
       b.createObject({ type: 'object', key: 'shared', content: { body: 'b' } }),
     );
 
-    expect(redis.store.get('tenant-a:storage:file:shared.md')).toBe('a');
-    expect(redis.store.get('tenant-b:storage:file:shared.md')).toBe('b');
+    expect(contentAt('tenant-a:storage:file:shared.md')).toBe('a');
+    expect(contentAt('tenant-b:storage:file:shared.md')).toBe('b');
 
     const fromA = await ContentiaTask.runPromise(a.getObject('shared'));
     const fromB = await ContentiaTask.runPromise(b.getObject('shared'));
     expect(fromA.content).toEqual({ body: 'a' });
     expect(fromB.content).toEqual({ body: 'b' });
+  });
+});
+
+describe('UpstashRedisStorageRepository concurrent writes', () => {
+  it('ifAbsent race: a create of the same key with another extension, committed first, fails ours', async () => {
+    const repo = makeRepo();
+    redis.raceBeforeWrite(other => {
+      other.run(['HSET', 'contentia:storage:file:notes/x.json', 'content', '{"theirs":true}', 'revision', 1]);
+    });
+    expect(
+      await failureOf(ContentiaTask.runPromise(
+        repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'ours' } }),
+      )),
+    ).toBeInstanceOf(EntryAlreadyExistsError);
+    expect(redis.store.has('contentia:storage:file:notes/x.md')).toBe(false);
+    expect(contentAt('contentia:storage:file:notes/x.json')).toBe('{"theirs":true}');
+  });
+
+  it('updateObject with a stale revisionId fails with VersionMismatchError and writes nothing', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(
+      await failureOf(ContentiaTask.runPromise(
+        repo.updateObject({ key: 'notes/x', content: { body: 'c' }, metadata: created.metadata }),
+      )),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(contentAt('contentia:storage:file:notes/x.md')).toBe('b');
+  });
+
+  it('ifVersion race: an update committed between the read and our EVAL fails ours', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    redis.raceBeforeWrite(other => {
+      other.run(['HSET', 'contentia:storage:file:notes/x.md', 'content', 'theirs']);
+      other.run(['HINCRBY', 'contentia:storage:file:notes/x.md', 'revision', 1]);
+    });
+    expect(
+      await failureOf(ContentiaTask.runPromise(
+        repo.updateObject({ key: 'notes/x', content: { body: 'ours' }, metadata: created.metadata }),
+      )),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(redis.store.get('contentia:storage:file:notes/x.md')).toEqual(
+      new Map([['content', 'theirs'], ['revision', '2']]),
+    );
+  });
+
+  it('updateObject of an object deleted since the read fails with NotFoundError and writes nothing', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    redis.raceBeforeWrite(other => other.run(['DEL', 'contentia:storage:file:notes/x.md']));
+    expect(
+      await failureOf(ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'ours' } }))),
+    ).toBeInstanceOf(NotFoundError);
+    expect(redis.store.has('contentia:storage:file:notes/x.md')).toBe(false);
+  });
+
+  it('ifEmpty race: a file committed into the folder after the lookup keeps the folder', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    // The other client's createObject script: the object and its entry in the folder's child index.
+    redis.raceBeforeWrite(other => {
+      other.run(['HSET', 'contentia:storage:file:notes/late.md', 'content', 'theirs', 'revision', 1]);
+      other.run(['SADD', 'contentia:storage:children:notes', 'f:late.md']);
+    });
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors.map(e => e.constructor)).toEqual([ForbiddenError]);
+    expect(redis.store.has('contentia:storage:folder:notes')).toBe(true);
+    expect(contentAt('contentia:storage:file:notes/late.md')).toBe('theirs');
+  });
+
+  it('removeAtoms never issues SCAN: the folder check is SCARD on its child index', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'empty' }));
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'full/a', content: { body: 'x' } }));
+    redis.executed.length = 0;
+
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty', 'full', 'full/a']));
+    expect(result.done).toEqual({ removed: 2, skipped: 1 });
+    const ran = redis.executed.map(c => String(c[0]));
+    expect(ran).toContain('SCARD');
+    expect(ran).not.toContain('SCAN');
+    expect(REMOVE_FOLDER_SCRIPT).not.toMatch(/SCAN/);
+  });
+});
+
+describe('UpstashRedisStorageRepository content and errors', () => {
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    seedFile('notes/x', '{not json', 'json');
+    expect(await failureOf(ContentiaTask.runPromise(makeRepo().getObject('notes/x')))).toBeInstanceOf(InvalidData);
+  });
+
+  it('a command Upstash rejects with HTTP 400 is InternalError carrying its message', async () => {
+    redis.run(['SET', 'plain', 'string']);
+    const dataSource = new UpstashRedisDataSource({ url: FAKE_UPSTASH_URL, token: 't', fetch: redis.fetch });
+    const result = await dataSource.run(['HGET', 'plain', 'content']);
+    expect(result._tag).toBe('Failure');
+    const error = (result as { failure: unknown }).failure;
+    expect(error).toBeInstanceOf(InternalError);
+    expect((error as Error).message).toContain('WRONGTYPE');
   });
 });

@@ -1,5 +1,12 @@
-import type { ContentiaResult } from 'contentia/core';
-import { InternalError, NotFoundError } from 'contentia/core';
+import type { ContentiaError, ContentiaResult } from 'contentia/core';
+import {
+  ConflictError,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
 import type { TranslationKey } from 'contentia/i18n';
 import type { Key } from 'contentia/storage';
 import * as Cause from 'effect/Cause';
@@ -13,6 +20,7 @@ import type {
   S3GetObjectOutput,
   S3HeadObjectOutput,
   S3ListObjectsV2Output,
+  S3PutObjectOutput,
 } from './s3-client.js';
 
 /**
@@ -38,6 +46,13 @@ export interface S3ObjectWithContent extends S3ObjectInfo {
 }
 
 /**
+ * What a conditional `PutObject` checks: that no object exists at the key
+ * (`If-None-Match: *`), or that the stored object's ETag is `etag`
+ * (`If-Match`).
+ */
+export type S3WriteCondition = { readonly kind: 'absent' } | { readonly kind: 'version', readonly etag: string };
+
+/**
  * Whether an SDK error means "no such object". HEAD reports `NotFound`, GET
  * reports `NoSuchKey`; S3-compatible stores don't always set `name`, so the
  * HTTP status is checked too. A 403 is deliberately *not* treated as missing:
@@ -47,6 +62,12 @@ export interface S3ObjectWithContent extends S3ObjectInfo {
 const isNotFound = (error: unknown): boolean => {
   const e = error as { name?: string, $metadata?: { httpStatusCode?: number } } | undefined;
   return e?.name === 'NotFound' || e?.name === 'NoSuchKey' || e?.$metadata?.httpStatusCode === 404;
+};
+
+/** The HTTP status and error code of an SDK error, where it has them. */
+const statusOf = (error: unknown): { status?: number, name?: string } => {
+  const e = error as { name?: string, $metadata?: { httpStatusCode?: number } } | undefined;
+  return { status: e?.$metadata?.httpStatusCode, name: e?.name };
 };
 
 const trimSlashes = (key: string): string => key.replace(/^\/+|\/+$/g, '');
@@ -163,22 +184,71 @@ export class S3DataSource {
     return Result.fail(this.notFound(key));
   }
 
-  /** PUT `<key>.<extension>`, recording `createdAt` in user metadata. */
-  async putObject(key: Key, extension: string, content: string, createdAt: Date): Promise<ContentiaResult<void>> {
+  /**
+   * PUT `<key>.<extension>`, recording `createdAt` in user metadata, and
+   * resolve to the new ETag. With a `condition`, the store checks it as part
+   * of the write: a failed `absent` check is an `EntryAlreadyExistsError`, a
+   * failed `version` check a `VersionMismatchError`.
+   */
+  async putObject(
+    key: Key,
+    extension: string,
+    content: string,
+    createdAt: Date,
+    condition?: S3WriteCondition,
+  ): Promise<ContentiaResult<string>> {
     try {
-      await this.client.send(
+      const out = (await this.client.send(
         new this.commands.PutObjectCommand({
           Bucket: this.bucket,
           Key: `${this.keyPrefix}${this.baseKey(key)}.${extension}`,
           Body: content,
           ContentType: contentTypeFor(extension),
           Metadata: { [CREATED_AT_METADATA_KEY]: createdAt.toISOString() },
+          ...(condition?.kind === 'absent' ? { IfNoneMatch: '*' } : {}),
+          ...(condition?.kind === 'version' ? { IfMatch: condition.etag } : {}),
         }),
-      );
-      return Result.succeed(undefined);
+      )) as S3PutObjectOutput | undefined;
+      return Result.succeed(out?.ETag ?? '');
     } catch (error) {
+      const refused = condition ? this.conditionFailure(key, condition, error) : undefined;
+      if (refused) return Result.fail(refused);
       return internal(`Failed to write object ${key}`, 'storage.s3.failedToWriteObject', error);
     }
+  }
+
+  /**
+   * Map the store's answer to a conditional PUT. `412` means the condition
+   * did not hold. `409 ConditionalRequestConflict` means a conflicting write
+   * or delete was in flight: for a create the caller can retry, for an update
+   * it has to read the object again first. `404` on `If-Match` means the
+   * object was deleted. `501` means the store does not support the headers.
+   */
+  private conditionFailure(key: Key, condition: S3WriteCondition, error: unknown): ContentiaError | undefined {
+    const { status, name } = statusOf(error);
+    const cause = Cause.fail(error);
+    if (status === 412 || name === 'PreconditionFailed') {
+      return condition.kind === 'absent'
+        ? new EntryAlreadyExistsError(`An object with key "${key}" already exists`, {
+          cause,
+          translation: { message: 'storage.s3.entryAlreadyExists' },
+        })
+        : new VersionMismatchError(`Object "${key}" changed since revision ${condition.etag}`, { cause });
+    }
+    if (status === 409 || name === 'ConditionalRequestConflict') {
+      return condition.kind === 'absent'
+        ? new ConflictError(`A concurrent write to "${key}" conflicted with this create; retry it`, { cause })
+        : new VersionMismatchError(`A concurrent write to "${key}" conflicted with this update`, { cause });
+    }
+    if (condition.kind === 'version' && isNotFound(error)) return this.notFound(key);
+    if (status === 501 || name === 'NotImplemented') {
+      return new InternalError(
+        `The store rejected a conditional write to ${key}: it does not support If-None-Match / If-Match on `
+          + 'PutObject. Set conditionalWrites: false in the S3 config.',
+        { cause, translation: { message: 'storage.s3.failedToWriteObject' } },
+      );
+    }
+    return undefined;
   }
 
   /** PUT an empty `.keep` marker so an otherwise-empty folder is listable. */
@@ -199,22 +269,54 @@ export class S3DataSource {
   }
 
   /**
-   * Delete the object behind `key`. S3's DELETE succeeds for missing keys too,
-   * so the object is resolved first to report a `NotFoundError` for keys that
-   * don't exist. Resolves to the key without extension.
+   * Remove what is at `key` and resolve to the key without extension. An
+   * object is deleted. A folder is removed only when nothing but its markers
+   * (a `.keep` object, a console-created `folder/` placeholder) is in it; a
+   * folder with anything else in it is refused with a `ForbiddenError`. S3's
+   * DELETE succeeds for missing keys too, so the key is resolved first and a
+   * missing one is a `NotFoundError`.
+   *
+   * The check and the delete are separate requests. Only marker objects are
+   * ever deleted, so an object written into the folder in between survives,
+   * and keeps the folder in existence.
    */
-  async deleteObject(key: Key): Promise<ContentiaResult<Key>> {
+  async removeAtom(key: Key): Promise<ContentiaResult<Key>> {
     const found = await this.findObject(key);
     if (Result.isFailure(found)) return Result.fail(found.failure);
-    if (!found.success) return Result.fail(this.notFound(key));
-    const { key: base, extension } = found.success;
+    if (found.success) {
+      const { key: base, extension } = found.success;
+      const deleted = await this.deleteKeys(key, [`${this.keyPrefix}${base}.${extension}`]);
+      return Result.isFailure(deleted) ? Result.fail(deleted.failure) : Result.succeed(base);
+    }
+
+    const prefix = this.folderPrefix(key);
+    let listed: S3ListObjectsV2Output;
     try {
-      await this.client.send(
-        new this.commands.DeleteObjectCommand({ Bucket: this.bucket, Key: `${this.keyPrefix}${base}.${extension}` }),
-      );
-      return Result.succeed(base);
+      // Two marker keys exist at most, so a third key proves the folder has content.
+      listed = (await this.client.send(
+        new this.commands.ListObjectsV2Command({ Bucket: this.bucket, Prefix: prefix || undefined, MaxKeys: 3 }),
+      )) as S3ListObjectsV2Output;
     } catch (error) {
-      return internal(`Failed to delete object ${key}`, 'storage.s3.failedToDeleteObject', error);
+      return internal(`Failed to check folder ${key}`, 'storage.s3.failedToListDirectory', error);
+    }
+    const keys = (listed.Contents ?? []).flatMap(object => object.Key === undefined ? [] : [object.Key]);
+    const markers = keys.filter(k => k === prefix || k === `${prefix}${FOLDER_MARKER}`);
+    if (listed.IsTruncated || markers.length < keys.length) {
+      return Result.fail(new ForbiddenError(`Folder "${key}" is not empty`));
+    }
+    if (markers.length === 0) return Result.fail(this.notFound(key));
+    const deleted = await this.deleteKeys(key, markers);
+    return Result.isFailure(deleted) ? Result.fail(deleted.failure) : Result.succeed(trimSlashes(key));
+  }
+
+  private async deleteKeys(key: Key, fullKeys: readonly string[]): Promise<ContentiaResult<void>> {
+    try {
+      for (const fullKey of fullKeys) {
+        await this.client.send(new this.commands.DeleteObjectCommand({ Bucket: this.bucket, Key: fullKey }));
+      }
+      return Result.succeed(undefined);
+    } catch (error) {
+      return internal(`Failed to delete ${key}`, 'storage.s3.failedToDeleteObject', error);
     }
   }
 

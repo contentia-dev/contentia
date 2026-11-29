@@ -9,7 +9,6 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
-  InternalError,
   NotFoundError,
   VersionMismatchError,
 } from 'contentia/core';
@@ -22,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -33,20 +31,21 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
 
 import {
-  andFilter,
   buildDn,
   eqFilter,
   type LdapBulkOp,
   type LdapDataSource,
   type LdapEntry,
-  orFilter,
+  type LdapModifyOptions,
   readAttribute,
 } from './ldap-datasource.js';
 
@@ -75,6 +74,12 @@ export interface LdapStorageRepositoryOptions {
    * `revisionId`.
    */
   readonly revisionAttribute?: string;
+  /**
+   * Whether `updateObject` sends its revision check to the server as the RFC 4528 Assertion
+   * Control. Default `true`. Set `false` for a server without the control (Active Directory):
+   * the revision is then compared before the modify, in a separate request.
+   */
+  readonly assertionControl?: boolean;
   readonly serializerRegistry: StorageSerializerRegistry;
   readonly defaultFileExtension: string;
   readonly ignoreList?: readonly string[];
@@ -116,8 +121,12 @@ const splitPath = (key: string): { parent: string, name: string } => {
  *
  * DN structure for a key `notes/hello`:
  *
- *     cn=hello.md,ou=notes,ou=cms,dc=example,dc=com
- *     └ leaf RDN              └ ancestor OUs    └ baseDn
+ *     cn=hello,ou=notes,ou=cms,dc=example,dc=com
+ *     └ leaf RDN └ ancestor OUs └ baseDn
+ *
+ * The key alone determines the DN; the extension lives in the
+ * `contentiaExtension` attribute. So the directory itself guarantees one
+ * object per key: an add on a taken DN fails, whatever the extensions.
  *
  * Folders are `organizationalUnit`s (the canonical container objectClass
  * in LDAP), augmented with the auxiliary `contentiaFolder` class so the
@@ -130,12 +139,13 @@ const splitPath = (key: string): { parent: string, name: string } => {
  *  - **DN-based addressing.** Right-to-left RDN ordering.
  *  - **`objectClass` schema model.** Entries carry their type as a
  *    multi-valued attribute.
- *  - **LDAP filter DSL.** Extension-free key resolution issues an
- *    OR'd filter — `(&(objectClass=contentiaFile)(|(cn=k.md)(cn=k.json)…))`
- *    — resolving any registered extension in **one** search call.
+ *  - **`base`-scope reads.** A key resolves with one search on its DN.
  *  - **`one`-scope subtree searches** for listings.
  *  - **`bulkOps` for multi-entry deletes.** `removeAtoms(N)` ships as one
  *    bulkOps call with N `del` actions.
+ *  - **Server-side write preconditions.** Duplicate adds, deletes of
+ *    non-leaf entries and, through the Assertion Control, modifies of an
+ *    entry that changed are all refused by the server.
  */
 export class LdapStorageRepository extends StorageRepository {
   private readonly dataSource: LdapDataSource;
@@ -146,6 +156,7 @@ export class LdapStorageRepository extends StorageRepository {
   private readonly parentAttribute: string;
   private readonly extensionAttribute: string;
   private readonly revisionAttribute: string;
+  private readonly assertionControl: boolean;
   private readonly serializerRegistry: StorageSerializerRegistry;
   private readonly defaultFileExtension: string;
   private readonly availableExtensions: readonly string[];
@@ -163,6 +174,7 @@ export class LdapStorageRepository extends StorageRepository {
       parentAttribute = DEFAULT_PARENT_ATTRIBUTE,
       extensionAttribute = DEFAULT_EXTENSION_ATTRIBUTE,
       revisionAttribute = DEFAULT_REVISION_ATTRIBUTE,
+      assertionControl = true,
       serializerRegistry,
       defaultFileExtension,
       ignoreList = DEFAULT_IGNORE_LIST,
@@ -178,6 +190,7 @@ export class LdapStorageRepository extends StorageRepository {
     this.parentAttribute = parentAttribute;
     this.extensionAttribute = extensionAttribute;
     this.revisionAttribute = revisionAttribute;
+    this.assertionControl = assertionControl;
     this.serializerRegistry = serializerRegistry;
     this.defaultFileExtension = defaultFileExtension.startsWith('.')
       ? defaultFileExtension.slice(1)
@@ -196,23 +209,15 @@ export class LdapStorageRepository extends StorageRepository {
     return buildDn(this.baseDn, rdns);
   }
 
-  /** Build the DN of a file at `key` with a given extension. */
-  private fileDn(key: string, extension: string): string {
-    const stripped = stripSlashes(this.stripExtension(key));
-    const segments = stripped.split('/').filter(s => s !== '');
+  /** Build the DN of the object at `key`. The key alone determines it, not the extension. */
+  private fileDn(key: string): string {
+    const segments = stripSlashes(this.stripExtension(key)).split('/').filter(s => s !== '');
     const fileName = segments[segments.length - 1] ?? '';
-    const ancestorOus = segments.slice(0, -1);
     const rdns: Array<readonly [string, string]> = [
-      ...ancestorOus.map(s => ['ou', s] as const),
-      ['cn', `${fileName}.${extension}`],
+      ...segments.slice(0, -1).map(s => ['ou', s] as const),
+      ['cn', fileName],
     ];
     return buildDn(this.baseDn, rdns);
-  }
-
-  /** Build the DN of the parent OU (or `baseDn` for root-level keys). */
-  private parentDn(key: string): string {
-    const { parent } = splitPath(stripSlashes(this.stripExtension(key)));
-    return parent === '' ? this.baseDn : this.folderDn(parent);
   }
 
   // ───────────────────────── content helpers ─────────────────────────
@@ -233,68 +238,36 @@ export class LdapStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
+  /**
+   * The content attribute for `serialized`. Omitted when empty: an empty value
+   * is invalid for the directory-string syntax, and a missing one reads as `''`.
+   */
+  private contentAttributes(serialized: string): Record<string, string> {
+    return serialized === '' ? {} : { [this.contentAttribute]: serialized };
   }
 
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
-  // ───────────────────────── extension-free resolution ─────────────────────────
+  // ───────────────────────── key resolution ─────────────────────────
 
   /**
-   * Resolve an extension-free key to its `(entry, extension)` pair via
-   * a **single** LDAP search using an OR'd filter on `cn`:
-   *
-   *     (&(objectClass=contentiaFile)(|(cn=hello.md)(cn=hello.json)(cn=hello.txt)))
-   *
-   * Scope `one` against the parent OU — looks at immediate children only.
+   * Read the object entry at `key` with one `base`-scope search on its DN,
+   * whatever its extension; the extension is the entry's extension attribute.
    */
   private resolveFile(key: string): Effect.Effect<{ entry: LdapEntry, extension: string } | null, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
-      const stripped = stripSlashes(this.stripExtension(key));
-      const { name } = splitPath(stripped);
-      const parentDn = this.parentDn(stripped);
-
-      const nameFilter = orFilter(
-        ...this.availableExtensions.map(ext => eqFilter('cn', `${name}.${ext}`)),
-      );
-      const filter = andFilter(eqFilter('objectClass', this.fileObjectClass), nameFilter);
-
+      if (stripSlashes(this.stripExtension(key)) === '') return null;
       // A search error is not a missing entry: it propagates, so a caller
-      // like `createObject` never proceeds as if the key were free.
+      // like `removeAtoms` never proceeds as if the key were free.
       const entries = yield* liftResult(this.dataSource.search({
-        base: parentDn,
-        scope: 'one',
-        filter,
+        base: this.fileDn(key),
+        scope: 'base',
+        filter: eqFilter('objectClass', this.fileObjectClass),
         // Operational attributes only come back when named (RFC 4511 §4.5.1.8).
         attributes: ['*', this.revisionAttribute],
         sizeLimit: 1,
       }));
       const entry = entries[0];
       if (!entry) return null;
-      const cn = readAttribute(entry, 'cn');
-      if (!cn) return null;
-      const extension = cn.includes('.') ? cn.slice(cn.lastIndexOf('.') + 1) : '';
-      if (!this.availableExtensions.includes(extension)) return null;
-      return { entry, extension };
+      return { entry, extension: readAttribute(entry, this.extensionAttribute) ?? '' };
     });
   }
 
@@ -366,9 +339,13 @@ export class LdapStorageRepository extends StorageRepository {
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`LDAP entry not found: ${key}`));
         }
-        const content = readAttribute(resolved.entry, this.contentAttribute) ?? '';
+        const raw = readAttribute(resolved.entry, this.contentAttribute) ?? '';
         const parent = readAttribute(resolved.entry, this.parentAttribute) ?? '';
-        const deserialized = yield* Effect.promise(() => this.deserialize(resolved.extension, content));
+        const deserialized = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw,
+        });
         const callerKey = parent === '' ? this.stripExtension(splitPath(stripSlashes(key)).name) : key;
         const revisionId = this.readRevision(resolved.entry);
         return {
@@ -413,39 +390,50 @@ export class LdapStorageRepository extends StorageRepository {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
         }
-        const existing = yield* this.resolveFile(create.key);
-        if (existing) {
-          return yield* Effect.fail(
-            new EntryAlreadyExistsError(
-              `An object with key "${create.key}" already exists with extension .${existing.extension}`,
-            ),
-          );
-        }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         // LDAP needs parent OUs to exist — bootstrap them first.
         yield* this.ensureAncestorOus(create.key);
 
+        // The DN depends on the key alone, so the add itself refuses a taken
+        // key (entryAlreadyExists), whatever the extension of the object there.
+        // There is no separate existence check for another writer to race.
         const { parent, name } = splitPath(this.stripExtension(create.key));
-        const dn = this.fileDn(create.key, extension);
-        yield* liftResult(this.dataSource.add(dn, {
-          objectClass: ['top', this.fileObjectClass],
-          cn: `${name}.${extension}`,
-          ...this.parentAttributes(parent),
-          [this.extensionAttribute]: extension,
-          [this.contentAttribute]: serialized,
-        }));
+        const added = yield* Effect.promise(() =>
+          this.dataSource.add(this.fileDn(create.key), {
+            objectClass: ['top', this.fileObjectClass],
+            cn: name,
+            ...this.parentAttributes(parent),
+            [this.extensionAttribute]: extension,
+            ...this.contentAttributes(serialized),
+          })
+        );
+        if (Result.isFailure(added)) {
+          return yield* Effect.fail(
+            added.failure instanceof EntryAlreadyExistsError
+              ? new EntryAlreadyExistsError(`An object with key "${create.key}" already exists`, {
+                cause: added.failure,
+              })
+              : added.failure,
+          );
+        }
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
   /**
-   * Replaces the content attribute with an LDAP `modify`. A
-   * `metadata.revisionId` is compared with the entry's revision attribute
-   * first and a different one fails with `VersionMismatchError`. The check
-   * and the modify are two operations, so a write landing between them is
-   * not detected.
+   * Replaces the content attribute with one LDAP `modify`. Given a
+   * `metadata.revisionId`, the modify carries the assertion
+   * `(<revisionAttribute>=<revisionId>)` as the RFC 4528 Assertion Control:
+   * the server applies it only while the entry is at that revision, and its
+   * refusal fails with `VersionMismatchError`. With `assertionControl: false`
+   * the revision is only compared before the modify, so a write landing
+   * between the two goes undetected.
    */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
@@ -464,14 +452,33 @@ export class LdapStorageRepository extends StorageRepository {
           );
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
-          // LDAP `modify` with `replace` mutates the attribute in place.
-          yield* liftResult(this.dataSource.modify(existing.entry.dn, [
-            {
-              operation: 'replace',
-              modification: { type: this.contentAttribute, values: [serialized] },
-            },
-          ]));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension,
+            content: update.content,
+          });
+          const options: LdapModifyOptions = expected !== undefined && this.assertionControl
+            ? { assertion: eqFilter(this.revisionAttribute, expected) }
+            : {};
+          // LDAP `modify` with `replace` mutates the attribute in place; no
+          // values removes it, as `contentAttributes` leaves it out when empty.
+          const modified = yield* Effect.promise(() =>
+            this.dataSource.modify(existing.entry.dn, [
+              {
+                operation: 'replace',
+                modification: { type: this.contentAttribute, values: serialized === '' ? [] : [serialized] },
+              },
+            ], options)
+          );
+          if (Result.isFailure(modified)) {
+            return yield* Effect.fail(
+              modified.failure instanceof VersionMismatchError
+                ? new VersionMismatchError(`LDAP entry ${update.key} changed since revision ${expected}`, {
+                  cause: modified.failure,
+                })
+                : modified.failure,
+            );
+          }
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -520,74 +527,57 @@ export class LdapStorageRepository extends StorageRepository {
           return { removed: 0, skipped: skipped0 };
         }
 
-        // ── Round-trip 1: resolve every key → DN via parallel filter
-        //    searches. For keys that don't resolve to a file, check whether
-        //    they are folder OUs (and whether they're empty). A failed search
-        //    fails the whole call before anything is deleted.
+        // ── Round-trip 1: resolve every key to the DN of its object or
+        //    folder OU, in parallel. A failed search fails the whole call
+        //    before anything is deleted.
         type ResolvedEntry =
-          | { kind: 'file', key: string, dn: string }
-          | { kind: 'empty-folder', key: string, dn: string }
-          | { kind: 'non-empty-folder', key: string }
-          | { kind: 'missing', key: string };
+          | { readonly kind: 'object' | 'folder', readonly key: string, readonly dn: string }
+          | { readonly kind: 'missing', readonly key: string };
 
         const resolveKey = (k: string): Effect.Effect<ResolvedEntry, ContentiaError> =>
           Effect.gen({ self: this }, function*() {
             const r = yield* this.resolveFile(k);
-            if (r) return { kind: 'file', key: k, dn: r.entry.dn } as const;
-            // Not a file — probe for folder OU.
-            if (!(yield* this.hasFolder(k))) return { kind: 'missing', key: k } as const;
-            // Folder exists — check for children.
-            const children = yield* liftResult(this.dataSource.search({
-              base: this.folderDn(k),
-              scope: 'one',
-              filter: '(objectClass=*)',
-              sizeLimit: 1,
-            }));
-            if (children.length > 0) return { kind: 'non-empty-folder', key: k } as const;
-            return { kind: 'empty-folder', key: k, dn: this.folderDn(k) } as const;
+            if (r) return { kind: 'object', key: k, dn: r.entry.dn } as const;
+            if (yield* this.hasFolder(k)) return { kind: 'folder', key: k, dn: this.folderDn(k) } as const;
+            return { kind: 'missing', key: k } as const;
           });
 
         const resolved = yield* Effect.all(cleanKeys.map(resolveKey), { concurrency: 'unbounded' });
-
-        const fileEntries = resolved.filter((r): r is Extract<ResolvedEntry, { kind: 'file' }> => r.kind === 'file');
-        const emptyFolders = resolved.filter(
-          (r): r is Extract<ResolvedEntry, { kind: 'empty-folder' }> => r.kind === 'empty-folder',
+        const deletable = resolved.filter(
+          (r): r is Extract<ResolvedEntry, { kind: 'object' | 'folder' }> => r.kind !== 'missing',
         );
-        const nonEmptyFolders = resolved.filter(r => r.kind === 'non-empty-folder');
         const missingEntries = resolved.filter(r => r.kind === 'missing');
 
-        // ── Round-trip 2: ONE bulkOps call with N `del` actions for files
-        //    and empty folder OUs.
+        // ── Round-trip 2: ONE bulkOps call with a `del` per object and
+        //    folder, in key order. The server deletes only leaf entries
+        //    (notAllowedOnNonLeaf otherwise), so the delete itself refuses a
+        //    folder that is not empty, also one that gained a child after
+        //    round-trip 1.
         let removed = 0;
-        const deletable = [...fileEntries, ...emptyFolders];
+        let failed = 0;
         if (deletable.length > 0) {
-          const ops: LdapBulkOp[] = deletable.map(f => ({ kind: 'del', dn: f.dn }));
-          const bulkResult = yield* liftResult(this.dataSource.bulkOps(ops));
+          const ops: LdapBulkOp[] = deletable.map(d => ({ kind: 'del', dn: d.dn }));
+          const outcomes = yield* liftResult(this.dataSource.bulkOps(ops));
           for (let i = 0; i < deletable.length; i += 1) {
-            const r = bulkResult[i];
-            const f = deletable[i]!;
-            if (r && r.status === 'OK') {
-              yield* emit.data(f.key);
+            const outcome = outcomes[i]!;
+            const d = deletable[i]!;
+            if (Result.isSuccess(outcome)) {
+              yield* emit.data(d.key);
               removed += 1;
-            } else {
-              // A per-op result carries no LDAP result code, so the cause is
-              // unknown; the key was just resolved, so it isn't "not found".
-              yield* emit.recoverableError(
-                new InternalError(`LDAP bulk-delete failed for ${f.key}: ${r?.message ?? 'unknown'}`),
-              );
+              continue;
             }
+            failed += 1;
+            yield* emit.recoverableError(
+              outcome.failure instanceof ForbiddenError
+                ? new ForbiddenError(`Refusing to delete non-empty folder "${d.key}"`, { cause: outcome.failure })
+                : outcome.failure,
+            );
           }
-        }
-        for (const f of nonEmptyFolders) {
-          yield* emit.recoverableError(new ForbiddenError(`Refusing to delete non-empty folder "${f.key}"`));
         }
         for (const m of missingEntries) {
           yield* emit.recoverableError(new NotFoundError(`LDAP entry not found: ${m.key}`));
         }
-        return {
-          removed,
-          skipped: skipped0 + nonEmptyFolders.length + missingEntries.length + (deletable.length - removed),
-        };
+        return { removed, skipped: skipped0 + missingEntries.length + failed };
       })
     );
   }
@@ -666,14 +656,7 @@ export class LdapStorageRepository extends StorageRepository {
         const classList = Array.isArray(classes) ? classes : classes ? [classes] : [];
         if (classList.includes(this.fileObjectClass)) {
           const cn = readAttribute(entry, 'cn') ?? '';
-          let name = cn;
-          for (const ext of this.availableExtensions) {
-            if (name.endsWith(`.${ext}`)) {
-              name = name.slice(0, -(ext.length + 1));
-              break;
-            }
-          }
-          summaries.push({ type: 'object-summary', key: callerPrefix + name });
+          summaries.push({ type: 'object-summary', key: callerPrefix + cn });
         } else if (classList.includes('organizationalUnit') || classList.includes(this.folderObjectClass)) {
           const ou = readAttribute(entry, 'ou') ?? '';
           summaries.push({ type: 'folder-summary', key: callerPrefix + ou });
@@ -691,7 +674,7 @@ export class LdapStorageRepository extends StorageRepository {
       fileExtensions: {
         supported: true,
         description:
-          'Each object is one LDAP entry; the extension is encoded into the cn RDN and stored separately in contentiaExtension.',
+          "Each object is one LDAP entry whose cn RDN is the key's last segment; the extension is stored in contentiaExtension.",
         supportedExtensions: this.serializerRegistry,
       },
       pagination: {
@@ -701,6 +684,19 @@ export class LdapStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'ifAbsent: the key alone determines the DN, and the server refuses an add on an existing DN '
+          + '(entryAlreadyExists). '
+          + (this.assertionControl
+            ? `ifVersion: the modify carries (${this.revisionAttribute}=<revisionId>) as the RFC 4528 Assertion `
+              + 'Control, which the server evaluates and refuses with assertionFailed. '
+            : 'ifVersion: the revision is compared before the modify, in a separate request (assertionControl is '
+              + 'off). ')
+          + 'ifEmpty: the server deletes only leaf entries (notAllowedOnNonLeaf).',
+        ifAbsent: 'enforced',
+        ifVersion: this.assertionControl ? 'enforced' : 'best-effort',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

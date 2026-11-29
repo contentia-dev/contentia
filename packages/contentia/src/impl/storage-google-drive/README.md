@@ -66,7 +66,6 @@ The constructor throws if neither `auth.accessToken` nor `auth.tokenProvider` is
   It refuses to delete a non-empty folder (recoverable `ForbiddenError`) and reports missing keys as
   skipped with a recoverable `NotFoundError`.
 - **`revisionId`** is the file's `version`, or its `md5Checksum` when Drive returns no `version`.
-  Updates don't send it back, so there is no optimistic concurrency.
 - **Shared drives.** Every request sets `supportsAllDrives=true`.
 - **Uploads.** New files are a single `multipart/related` request and updates a single
   `uploadType=media` request. There are no resumable uploads, so this suits content files rather
@@ -74,6 +73,22 @@ The constructor throws if neither `auth.accessToken` nor `auth.tokenProvider` is
 - **Google-native formats** (Docs, Sheets and so on) are not exported or converted.
 - **Capabilities.** `files.list` is paged through `nextPageToken` to completion, then offset/page
   slicing is applied in memory. Cursor pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares all three preconditions `best-effort`. Drive v3
+documents no precondition on any write: `files.create`, `files.update` and `files.delete` list no
+`If-Match` or other conditional parameter. The repository checks, then writes, in separate requests:
+
+| Precondition | Value         | How                                                                                                                                                                     |
+| ------------ | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `best-effort` | `createObject` looks the key up under every registered extension, then creates the file. Names in a Drive folder aren't unique, so a racing create makes a second file. |
+| `ifVersion`  | `best-effort` | `updateObject` compares a `metadata.revisionId` you pass with the file's `version`, then uploads.                                                                       |
+| `ifEmpty`    | `best-effort` | `removeAtoms` lists a folder's children, then deletes the folder. Drive deletes a folder with every descendant you own.                                                 |
+
+A write that lands between the check and the write goes undetected: a racing create leaves two files
+with the same name (reads then use the first match), an update overwrites it, and a folder delete
+removes the new child permanently. `createOrUpdateObject` is last write wins.
 
 ## Errors
 
@@ -88,3 +103,5 @@ The constructor throws if neither `auth.accessToken` nor `auth.tokenProvider` is
 | 429             | `TooManyRequestsError`    |
 | 5xx             | `ServiceUnavailableError` |
 | other non-2xx   | `InternalError`           |
+
+Stored content that doesn't parse fails `getObject` with `InvalidData`.

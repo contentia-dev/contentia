@@ -18,6 +18,7 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   compileIgnoreList,
+  deserializeStorageContent,
   type Folder,
   type FolderCreate,
   type IgnoreMatcher,
@@ -25,7 +26,6 @@ import {
   type ListAtomsOptions,
   type RemoveAtomsDone,
   type StorageObject,
-  type StorageObjectContent,
   type StorageObjectCreate,
   type StorageObjectUpdate,
   StorageRepository,
@@ -100,18 +100,6 @@ export class GithubCdnStorageRepository extends StorageRepository {
     return null;
   }
 
-  private async deserialize(ext: string, content: string): Promise<StorageObjectContent> {
-    const cleanExt = ext.startsWith('.') ? ext.slice(1) : ext;
-    const serializer = this.serializerRegistry[cleanExt];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${cleanExt}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(content, {});
-  }
-
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
@@ -126,7 +114,11 @@ export class GithubCdnStorageRepository extends StorageRepository {
           ],
           { concurrency: 2 },
         );
-        const deserialized = yield* Effect.promise(() => this.deserialize(resolved.extension, content.content));
+        const deserialized = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw: content.content,
+        });
         return {
           type: 'object',
           key: this.stripExtension(resolved.path),
@@ -261,6 +253,13 @@ export class GithubCdnStorageRepository extends StorageRepository {
       },
       changes: unsupportedChanges,
       compatibilityDate: CompatibilityDate.make('2024-06-01'),
+      // Nothing here writes, so no write can break a precondition.
+      writePreconditions: {
+        description: `${READ_ONLY} Every write fails with NotImplementedError, so no write can break a precondition.`,
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 

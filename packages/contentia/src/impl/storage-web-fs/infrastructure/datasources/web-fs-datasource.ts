@@ -5,6 +5,7 @@ import {
   ContentiaError,
   type ContentiaResult,
   DirInsteadOfFile,
+  EntryAlreadyExistsError,
   FileInsteadOfDir,
   ForbiddenError,
   IllegalStateException,
@@ -15,6 +16,7 @@ import {
   PermissionPromptRequiredError,
   QuotaExceededError,
   StaleHandleError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type { Key } from 'contentia/storage';
 
@@ -91,6 +93,16 @@ const mapWebFsError = (error: unknown, message: string): ContentiaError => {
   }
 };
 
+/**
+ * The revision of a file: the first 16 bytes of the SHA-256 of its content, as hex. The File
+ * System API offers no version or ETag, and `lastModified` has millisecond resolution, so two
+ * writes in the same millisecond would share it.
+ */
+const revisionOf = async (content: string): Promise<string> => {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content)));
+  return [...digest.slice(0, 16)].map(b => b.toString(16).padStart(2, '0')).join('');
+};
+
 /** An object resolved to its physical file-system location. */
 interface ResolvedObject {
   /** The directory containing the file — kept so callers can `removeEntry` without re-walking. */
@@ -119,6 +131,12 @@ interface ResolvedObject {
  * namespaces never observe each other's entries (or unrelated data already in
  * the same tree). File extensions are handled transparently and encoded in
  * the physical file name, mirroring the other storage implementations.
+ *
+ * The File System API has no conditional write: `getFileHandle({ create: true })`
+ * returns an existing file, and `createWritable()` overwrites whatever is
+ * there. {@link createIfAbsent} and {@link update} check, then write, in
+ * separate steps. Only folder deletes are enforced by the browser:
+ * `removeEntry()` without `recursive` rejects a non-empty directory.
  */
 export class WebFsDataSource {
   private readonly namespaceSegments: string[];
@@ -275,13 +293,21 @@ export class WebFsDataSource {
     }
   }
 
-  async getObjectContents(key: Key): Promise<ContentiaResult<{ content: string, key: string, extension: string }>> {
+  /** The file's content, and the revision of the same read. */
+  async getObjectContents(
+    key: Key,
+  ): Promise<ContentiaResult<{ content: string, key: string, extension: string, revision: string }>> {
     try {
       const resolved = await this.resolveObject(key);
       if (!resolved) return Result.fail(new NotFoundError(`Object at ${key} does not exist`));
       const file = await resolved.handle.getFile();
       const content = await file.text();
-      return Result.succeed({ content, key: resolved.logicalKey, extension: resolved.extension });
+      return Result.succeed({
+        content,
+        key: resolved.logicalKey,
+        extension: resolved.extension,
+        revision: await revisionOf(content),
+      });
     } catch (error) {
       return Result.fail(mapWebFsError(error, `Failed to read object at ${key}`));
     }
@@ -366,37 +392,101 @@ export class WebFsDataSource {
     }
   }
 
+  /** Write `content` unconditionally, creating the file or overwriting it. */
   async createOrUpdate(key: Key, content: string, extension: string): Promise<ContentiaResult<{ key: string }>> {
     try {
-      const segments = keyToSegments(key);
-      if (segments.length === 0) {
-        return Result.fail(new InvalidData('Object key must not be empty'));
-      }
-      const parentSegments = segments.slice(0, -1);
-      const base = this.stripExtension(segments[segments.length - 1]);
-      const physicalName = extension ? `${base}.${extension}` : base;
-
-      // With `create: true` the walk cannot resolve to null.
-      const parent = (await this.resolveDirectory(parentSegments, true))!;
-      let handle: WebFsFileHandle;
-      try {
-        handle = await parent.getFileHandle(physicalName, { create: true });
-      } catch (error) {
-        if (domExceptionName(error) === 'TypeMismatchError') {
-          throw new DirInsteadOfFile(`The path ${key} is a directory`, {
-            cause: error,
-            translation: { message: 'storage.webfs.directoryInsteadOfFile' },
-          });
-        }
-        throw error;
-      }
-      const writable = await handle.createWritable();
-      await writable.write(content);
-      await writable.close();
-      return Result.succeed({ key: [...parentSegments, base].join('/') });
+      return Result.succeed(await this.writeObject(key, content, extension));
     } catch (error) {
       return Result.fail(mapWebFsError(error, `Failed to write object at ${key}`));
     }
+  }
+
+  /**
+   * Write `content` only when no object exists at `key` under any extension;
+   * otherwise fail with `EntryAlreadyExistsError`. The check and the write are
+   * separate steps: a file created in between is overwritten.
+   */
+  async createIfAbsent(key: Key, content: string, extension: string): Promise<ContentiaResult<{ key: string }>> {
+    try {
+      const existing = await this.resolveObject(key);
+      if (existing) {
+        return Result.fail(
+          new EntryAlreadyExistsError(
+            `An object with key "${existing.logicalKey}" already exists with extension .${existing.extension}`,
+          ),
+        );
+      }
+      return Result.succeed(await this.writeObject(key, content, extension));
+    } catch (error) {
+      return Result.fail(mapWebFsError(error, `Failed to write object at ${key}`));
+    }
+  }
+
+  /**
+   * Overwrite the existing file for `key`.`extension` with `content` (or, when
+   * `content` is `undefined`, only run the checks). Fails with `NotFoundError`
+   * when the file is gone and, when `expectedRevision` is given, with
+   * `VersionMismatchError` when the file's revision differs. The check and the
+   * write are separate steps: a write that lands in between is overwritten.
+   */
+  async update(
+    key: Key,
+    extension: string,
+    content: string | undefined,
+    expectedRevision: string | undefined,
+  ): Promise<ContentiaResult<{ key: string }>> {
+    try {
+      const resolved = await this.resolveObject(key);
+      if (!resolved || resolved.extension !== extension) {
+        return Result.fail(new NotFoundError(`Object at ${key} does not exist`));
+      }
+      if (expectedRevision !== undefined) {
+        const current = await revisionOf(await (await resolved.handle.getFile()).text());
+        if (current !== expectedRevision) {
+          return Result.fail(
+            new VersionMismatchError(
+              `Object "${resolved.logicalKey}" is at revision ${current}, not ${expectedRevision}`,
+            ),
+          );
+        }
+      }
+      if (content !== undefined) await this.writeFile(resolved.handle, content);
+      return Result.succeed({ key: resolved.logicalKey });
+    } catch (error) {
+      return Result.fail(mapWebFsError(error, `Failed to write object at ${key}`));
+    }
+  }
+
+  /** Create or overwrite the file for `key`.`extension`, creating missing parent directories. Throws on failure. */
+  private async writeObject(key: Key, content: string, extension: string): Promise<{ key: string }> {
+    const segments = keyToSegments(key);
+    if (segments.length === 0) throw new InvalidData('Object key must not be empty');
+    const parentSegments = segments.slice(0, -1);
+    const base = this.stripExtension(segments[segments.length - 1]);
+    const physicalName = extension ? `${base}.${extension}` : base;
+
+    // With `create: true` the walk cannot resolve to null.
+    const parent = (await this.resolveDirectory(parentSegments, true))!;
+    let handle: WebFsFileHandle;
+    try {
+      handle = await parent.getFileHandle(physicalName, { create: true });
+    } catch (error) {
+      if (domExceptionName(error) === 'TypeMismatchError') {
+        throw new DirInsteadOfFile(`The path ${key} is a directory`, {
+          cause: error,
+          translation: { message: 'storage.webfs.directoryInsteadOfFile' },
+        });
+      }
+      throw error;
+    }
+    await this.writeFile(handle, content);
+    return { key: [...parentSegments, base].join('/') };
+  }
+
+  private async writeFile(handle: WebFsFileHandle, content: string): Promise<void> {
+    const writable = await handle.createWritable();
+    await writable.write(content);
+    await writable.close();
   }
 
   /** Create a real (possibly empty) directory chain — no `.keep` marker involved. */
@@ -412,7 +502,9 @@ export class WebFsDataSource {
   /**
    * Delete atoms by their logical key: objects first, then folders. Folders
    * must be empty — recursive deletion is refused (mirrors `storage-fs`'s
-   * security stance).
+   * security stance). The browser enforces it: `removeEntry()` without
+   * `recursive` rejects a non-empty directory with `InvalidModificationError`,
+   * so a child added after the folder was found still stops the delete.
    */
   async *deleteAtoms(keys: readonly Key[]): AsyncGenerator<ContentiaResult<Key>> {
     for (const key of keys) {
@@ -447,14 +539,17 @@ export class WebFsDataSource {
         new NotFoundError(`Atom at ${key} does not exist`, { translation: { message: 'storage.webfs.fileNotFound' } }),
       );
     }
-    for await (const _ of dir.entries()) {
+    try {
+      await parent.removeEntry(name, { recursive: false });
+    } catch (error) {
+      if (domExceptionName(error) !== 'InvalidModificationError') throw error;
       return Result.fail(
-        new ForbiddenError('Due to security concerns, deleting directories with content is not allowed', {
+        new ForbiddenError(`Folder "${segments.join('/')}" is not empty`, {
+          cause: error,
           translation: { message: 'storage.webfs.directoryNotEmpty' },
         }),
       );
     }
-    await parent.removeEntry(name);
     return Result.succeed(segments.join('/'));
   }
 }

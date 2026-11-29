@@ -1,10 +1,11 @@
 import { runAssetsRepositoryContract } from 'contentia/assets/testing';
 import {
+  BadRequestError,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  InternalError,
   NotFoundError,
-  NotImplementedError,
   ServiceUnavailableError,
 } from 'contentia/core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -16,7 +17,12 @@ import { type CloudflareImageResource } from './cf-images-datasource.js';
 // In-memory Cloudflare Images mock. Cloudflare's API wraps every response
 // in `{result, success, errors, messages}` — the mock honours that envelope.
 // An upload with an id that is already taken is refused with 409 (code
-// 5409), and GET / DELETE of a missing id answer 404.
+// 5409), and GET / PATCH / DELETE of a missing id answer 404. Metadata over
+// 1024 bytes (measured as JSON) is refused with 400, per Cloudflare's schema.
+//
+// Cloudflare's schema doesn't say whether `PATCH` `metadata` replaces the
+// stored metadata or merges into it, so the mock does either: `merge` by
+// default, the reading under which an update can leave old keys behind.
 // ---------------------------------------------------------------------------
 
 const ACCOUNT_ID = 'acct';
@@ -32,9 +38,12 @@ interface StoredImage {
   metadata: Record<string, string>;
 }
 
-const createMockCfImages = () => {
+const createMockCfImages = (options: { patchMetadata?: 'merge' | 'replace' } = {}) => {
+  const patchMetadata = options.patchMetadata ?? 'merge';
   const images = new Map<string, StoredImage>();
-  const requests: Array<{ method: string, url: URL }> = [];
+  const requests: Array<{ method: string, url: URL, body?: string }> = [];
+  const tooLarge = (metadata: Record<string, string>) =>
+    new TextEncoder().encode(JSON.stringify(metadata)).byteLength > 1024;
 
   const okEnvelope = (result: unknown) => ({
     success: true,
@@ -68,7 +77,7 @@ const createMockCfImages = () => {
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
     const method = (init?.method ?? 'GET').toUpperCase();
-    requests.push({ method, url });
+    requests.push({ method, url, body: typeof init?.body === 'string' ? init.body : undefined });
     const prefix = `/client/v4/accounts/${ACCOUNT_ID}/images/v1`;
     if (!url.pathname.startsWith(prefix)) return new Response('not found', { status: 404 });
     const tail = url.pathname.slice(prefix.length);
@@ -86,13 +95,15 @@ const createMockCfImages = () => {
       const body = fileBlob ? await fileBlob.text() : '';
       const filename = (form.get('file') as File | null)?.name;
       const metaStr = form.get('metadata');
+      const metadata = typeof metaStr === 'string' ? JSON.parse(metaStr) as Record<string, string> : {};
+      if (tooLarge(metadata)) return json(errEnvelope('Metadata must not exceed 1024 bytes'), { status: 400 });
       const image: StoredImage = {
         id,
         filename,
         uploaded: new Date().toISOString(),
         size: body.length,
         body,
-        metadata: typeof metaStr === 'string' ? JSON.parse(metaStr) : {},
+        metadata,
       };
       images.set(id, image);
       return json(okEnvelope(resourceFor(image)));
@@ -122,6 +133,16 @@ const createMockCfImages = () => {
         images.delete(id);
         return json(okEnvelope({}));
       }
+      if (method === 'PATCH') {
+        if (!image) return json(errEnvelope('Resource not found'), { status: 404 });
+        const patch = JSON.parse(init?.body as string) as { metadata?: Record<string, string> };
+        if (patch.metadata !== undefined) {
+          const metadata = patchMetadata === 'merge' ? { ...image.metadata, ...patch.metadata } : patch.metadata;
+          if (tooLarge(metadata)) return json(errEnvelope('Metadata must not exceed 1024 bytes'), { status: 400 });
+          image.metadata = metadata;
+        }
+        return json(okEnvelope(resourceFor(image)));
+      }
     }
 
     return new Response(`{"unhandled":"${method} ${url.pathname}"}`, { status: 501 });
@@ -143,13 +164,13 @@ afterEach(() => {
   mock.images.clear();
 });
 
-const makeRepo = () =>
+const makeRepo = (fetchImpl: typeof fetch = mock.fetch) =>
   new CloudflareImagesAssetsRepository({
     auth: { apiToken: 'cf-test' },
     accountId: ACCOUNT_ID,
     accountHash: ACCOUNT_HASH,
     apiUrl: API_URL,
-    fetch: mock.fetch,
+    fetch: fetchImpl,
     variants: [
       { name: 'public', mimeType: 'image/jpeg' },
       { name: 'thumbnail', width: 150, height: 150, mimeType: 'image/jpeg' },
@@ -169,9 +190,8 @@ runAssetsRepositoryContract({
       apiUrl: API_URL,
       fetch: createMockCfImages().fetch,
     }),
-  // updateAsset fails with NotImplementedError (tested below). Folders are id
-  // prefixes, so a folder with no images in it doesn't exist to getFolder.
-  skip: ['updateAsset', 'createFolder'],
+  // Folders are id prefixes, so a folder with no images in it doesn't exist to getFolder.
+  skip: ['createFolder'],
 });
 
 // ---------------------------------------------------------------------------
@@ -339,31 +359,71 @@ describe('CloudflareImagesAssetsRepository virtual folders', () => {
 });
 
 describe('CloudflareImagesAssetsRepository updateAsset', () => {
-  it('fails with NotImplementedError, sends nothing, and points at delete-then-create', async () => {
-    const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      repo.createAsset({ key: 'photos/hero', content: tinyPng(), mimeType: 'image/png' }),
+  const patches = () => mock.requests.filter(r => r.method === 'PATCH');
+  const metaOf = (asset: { content: Record<string, unknown> }) => asset.content['meta'];
+  const seed = (customMetadata: Record<string, string>) =>
+    ContentiaTask.runPromise(
+      makeRepo().createAsset({ key: 'photos/hero', content: tinyPng(), mimeType: 'image/png', customMetadata }),
     );
-    const before = mock.requests.length;
 
+  for (const patchMetadata of ['merge', 'replace'] as const) {
+    it(`sets metadata with PATCH, and the update reads back (Cloudflare reading: ${patchMetadata})`, async () => {
+      mock = createMockCfImages({ patchMetadata });
+      await seed({ alt: 'old' });
+
+      const updated = await ContentiaTask.runPromise(
+        makeRepo().updateAsset({ key: 'photos/hero', customMetadata: { alt: 'new', credit: 'me' } }),
+      );
+      expect(metaOf(updated)).toEqual({ alt: 'new', credit: 'me' });
+      expect(metaOf(await ContentiaTask.runPromise(makeRepo().getAsset('photos/hero')))).toEqual({
+        alt: 'new',
+        credit: 'me',
+      });
+      expect(patches().map(r => JSON.parse(r.body!))).toEqual([{ metadata: { alt: 'new', credit: 'me' } }]);
+    });
+  }
+
+  it('drops keys the update leaves out when Cloudflare replaces the metadata', async () => {
+    mock = createMockCfImages({ patchMetadata: 'replace' });
+    await seed({ alt: 'a', caption: 'gone' });
+    const updated = await ContentiaTask.runPromise(
+      makeRepo().updateAsset({ key: 'photos/hero', customMetadata: { alt: 'b' } }),
+    );
+    expect(metaOf(updated)).toEqual({ alt: 'b' });
+  });
+
+  it('fails with InternalError naming the kept keys when Cloudflare merges instead', async () => {
+    mock = createMockCfImages({ patchMetadata: 'merge' });
+    await seed({ alt: 'a', caption: 'kept' });
     const failure = await ContentiaTask.runPromise(
-      repo.updateAsset({ key: 'photos/hero', customMetadata: { author: 'test' } }),
+      makeRepo().updateAsset({ key: 'photos/hero', customMetadata: { alt: 'b' } }),
     ).catch((error: unknown) => error);
-    expect(failure).toBeInstanceOf(NotImplementedError);
-    expect((failure as Error).message).toMatch(/Delete the asset, then create it again/);
-    expect((failure as Error).message).not.toMatch(/same key/);
-    expect(mock.requests.length).toBe(before);
+    expect(failure).toMatchObject({ code: InternalError.CODE });
+    expect((failure as Error).message).toContain('"caption"');
+  });
 
-    // Following the advice works; creating over the existing id would not.
-    await ContentiaTask.runPromise(repo.deleteAsset('photos/hero'));
-    await ContentiaTask.runPromise(
-      repo.createAsset({
-        key: 'photos/hero',
-        content: tinyPng(),
-        mimeType: 'image/png',
-        customMetadata: { author: 'test' },
-      }),
-    );
-    expect(mock.images.get('photos/hero')?.metadata).toEqual({ author: 'test' });
+  it('fails with BadRequestError for mimeType or cacheControl, which Cloudflare keeps no setting for, and sends nothing', async () => {
+    await seed({});
+    const before = mock.requests.length;
+    for (const update of [{ mimeType: 'image/webp' }, { cacheControl: 'no-store' }]) {
+      await expect(
+        ContentiaTask.runPromise(makeRepo().updateAsset({ key: 'photos/hero', customMetadata: { a: 'b' }, ...update })),
+      ).rejects.toMatchObject({ code: BadRequestError.CODE });
+    }
+    expect(mock.requests.length).toBe(before);
+  });
+
+  it('fails with NotFoundError for a missing image without sending a PATCH', async () => {
+    await expect(
+      ContentiaTask.runPromise(makeRepo().updateAsset({ key: 'missing', customMetadata: { a: 'b' } })),
+    ).rejects.toMatchObject({ code: NotFoundError.CODE });
+    expect(patches()).toHaveLength(0);
+  });
+
+  it('an update without customMetadata changes nothing', async () => {
+    await seed({ alt: 'a' });
+    const updated = await ContentiaTask.runPromise(makeRepo().updateAsset({ key: 'photos/hero' }));
+    expect(metaOf(updated)).toEqual({ alt: 'a' });
+    expect(patches()).toHaveLength(0);
   });
 });

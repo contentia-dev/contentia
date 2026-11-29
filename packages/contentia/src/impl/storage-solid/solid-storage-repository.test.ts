@@ -1,7 +1,10 @@
 import {
+  BadRequestError,
   ContentiaStream,
   ContentiaTask,
+  EntryAlreadyExistsError,
   ForbiddenError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
@@ -79,6 +82,19 @@ const makeRepo = (fetchImpl: typeof fetch = mockFetch): SolidStorageRepository =
     serializerRegistry: serializerRegistry as never,
     defaultFileExtension: 'md',
   });
+};
+
+/** A repository with one registered extension, so every key maps to exactly one URL. */
+const makeJsonRepo = (fetchImpl: typeof fetch = mockFetch): SolidStorageRepository =>
+  new SolidStorageRepository({
+    dataSource: new SolidDataSource({ podRoot: POD_ROOT, auth: { accessToken: TOKEN }, fetch: fetchImpl }),
+    serializerRegistry: { json: serializerRegistry.json } as never,
+    defaultFileExtension: 'json',
+  });
+
+/** Another client's write, straight into the Pod. */
+const writeElsewhere = (url: string, content: string): void => {
+  resources.set(url, { url, content, contentType: 'application/octet-stream', etag: '"elsewhere"' });
 };
 
 beforeEach(() => {
@@ -436,7 +452,7 @@ describe('SolidStorageRepository revisions', () => {
       makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
     await ContentiaTask.runPromise(makeRepo().updateObject({ key: 'notes/x', content: { body: 'b' } }));
-    // Conditional requests are optional in the Solid Protocol: drop If-Match before it reaches the Pod.
+    // A server that doesn't conform to RFC 9110: drop If-Match before it reaches the Pod.
     const ignoresIfMatch = makeRepo(async (input, init) => {
       const { 'If-Match': _ignored, ...headers } = (init?.headers as Record<string, string> | undefined) ?? {};
       return mockFetch(input, { ...init, headers });
@@ -470,10 +486,9 @@ describe('SolidStorageRepository revisions', () => {
     const created = await ContentiaTask.runPromise(
       makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
     );
-    // Another writer changes the resource between the repository's probe and its PUT.
+    // Another writer updates the resource after the repository's probe, just before its PUT.
     const repo = makeRepo(intercepting((url, method) => {
-      const stored = resources.get(`${POD_ROOT}notes/x.md`);
-      if (method === 'PUT' && url.endsWith('x.md') && stored) stored.etag = '"changed-elsewhere"';
+      if (method === 'PUT' && url === `${POD_ROOT}notes/x.md`) writeElsewhere(url, 'other');
       return undefined;
     }));
     await expect(
@@ -481,7 +496,52 @@ describe('SolidStorageRepository revisions', () => {
         repo.updateObject({ key: 'notes/x', content: { body: 'b' }, metadata: created.metadata }),
       ),
     ).rejects.toBeInstanceOf(VersionMismatchError);
-    expect(resources.get(`${POD_ROOT}notes/x.md`)?.content).toBe('a');
+    expect(resources.get(`${POD_ROOT}notes/x.md`)?.content).toBe('other');
+  });
+});
+
+describe('SolidStorageRepository concurrent writes', () => {
+  it('declares create enforced only when each key maps to one URL', async () => {
+    const single = await ContentiaTask.runPromise(makeJsonRepo().getCapabilities());
+    expect(single.writePreconditions).toMatchObject({
+      ifAbsent: 'enforced',
+      ifVersion: 'enforced',
+      ifEmpty: 'enforced',
+    });
+    // `md` and `json` registered: a racing create under the other extension goes to another URL.
+    const multi = await ContentiaTask.runPromise(makeRepo().getCapabilities());
+    expect(multi.writePreconditions.ifAbsent).toBe('best-effort');
+  });
+
+  it('a create that loses the If-None-Match race fails with EntryAlreadyExistsError', async () => {
+    // Another writer creates the resource after the repository's probe, just before its PUT.
+    const repo = makeJsonRepo(intercepting((url, method) => {
+      if (method === 'PUT' && url === `${POD_ROOT}notes/x.json`) writeElsewhere(url, '{"by":"other"}');
+      return undefined;
+    }));
+    await expect(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { by: 'repo' } })),
+    ).rejects.toBeInstanceOf(EntryAlreadyExistsError);
+    expect(resources.get(`${POD_ROOT}notes/x.json`)?.content).toBe('{"by":"other"}');
+  });
+});
+
+describe('SolidStorageRepository stored content', () => {
+  it('fails getObject with InvalidData when the stored content does not parse', async () => {
+    writeElsewhere(`${POD_ROOT}notes/broken.json`, '{not json');
+    await expect(ContentiaTask.runPromise(makeRepo().getObject('notes/broken'))).rejects.toBeInstanceOf(InvalidData);
+  });
+
+  it('fails createOrUpdateObject without content and leaves the existing object alone', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/kept', content: { body: 'kept' } }));
+    const puts = putCount;
+
+    await expect(
+      ContentiaTask.runPromise(repo.createOrUpdateObject({ type: 'object', key: 'notes/kept' } as never)),
+    ).rejects.toBeInstanceOf(BadRequestError);
+    expect(putCount).toBe(puts);
+    expect((await ContentiaTask.runPromise(repo.getObject('notes/kept'))).content).toEqual({ body: 'kept' });
   });
 });
 
@@ -560,5 +620,6 @@ describe('SolidStorageRepository removeAtoms failures', () => {
     expect(result.done).toEqual({ removed: 0, skipped: 1 });
     expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
     expect(containers.has(`${POD_ROOT}notes/`)).toBe(true);
+    expect(resources.has(`${POD_ROOT}notes/late.md`)).toBe(true);
   });
 });

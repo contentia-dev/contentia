@@ -139,7 +139,11 @@ treat it as a cache or local-first working copy, not a system of record.
   filesystems without a birth time. Directories expose no timestamps at all; folder timestamps are
   synthesized.
 - **Deletion is conservative.** `removeAtoms` deletes objects and _empty_ folders; deleting a folder
-  with content is refused with a recoverable `ForbiddenError` (mirrors `storage-fs`).
+  with content is refused with a recoverable `ForbiddenError` (mirrors `storage-fs`). A folder that
+  holds only a `.keep` file written by another tool counts as having content.
+- **Revisions.** `metadata.revisionId` is a hash of the file's content. Pass it back to
+  `updateObject` to make the update fail with `VersionMismatchError` when the file changed since
+  that read.
 - **Listings on missing folders** are reported as `recoverableErrors` (a `NotFoundError`), matching
   every other `StorageRepository` implementation.
 - **Pagination.** Cursor pagination is not supported — offset and page styles are emulated in memory
@@ -155,3 +159,13 @@ treat it as a cache or local-first working copy, not a system of record.
   `FileSystemFileHandle.createWritable`, which every evergreen browser now ships on the main thread;
   `createSyncAccessHandle`/workers are not used).
 - No change feeds — `getCapabilities().changes` reports unsupported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value         | Why                                                                                                                                                                                                                         |
+| ------------ | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `best-effort` | The File System API has no exclusive create: `getFileHandle({ create: true })` returns an existing file. `createObject` checks every registered extension, then writes, so a file created in between is overwritten.        |
+| `ifVersion`  | `best-effort` | There is no conditional write or ETag. `updateObject` re-reads the file and compares its content hash with `revisionId`, then writes, so a write that lands in between is overwritten.                                      |
+| `ifEmpty`    | `enforced`    | `removeAtoms` calls `removeEntry()` without `recursive`, which the browser rejects with `InvalidModificationError` for a directory with anything in it, so a child added after the folder was found still stops the delete. |

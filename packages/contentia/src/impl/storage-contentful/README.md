@@ -50,11 +50,19 @@ Object content is the entry's `fields` flattened to `defaultLocale`. Writes wrap
 under that locale. Object keys with more than two segments fail with `BadRequestError`. Entry ids
 are unique across the environment, so `blog/x` and `news/x` cannot both exist.
 
-## Optimistic concurrency
+## Concurrent writes
 
-Contentful's `sys.version` counter is returned as `metadata.revisionId`. Pass it back on
-`updateObject` and the write is sent with that version; if anything else has changed the entry in
-the meantime, Contentful answers 409 and the call fails with `VersionMismatchError`:
+`getCapabilities().writePreconditions` reports:
+
+- **`ifAbsent`: `enforced`.** `createObject` sends `PUT /entries/<entryId>` without
+  `X-Contentful-Version`. Contentful creates the entry only if the id is free; on an existing id it
+  answers 409, and the call fails with `EntryAlreadyExistsError`.
+- **`ifVersion`: `enforced`.** Contentful's `sys.version` counter is returned as
+  `metadata.revisionId`. `updateObject` with it sends that version as `X-Contentful-Version`; if
+  anything else has changed the entry since, Contentful answers 409 and the call fails with
+  `VersionMismatchError`.
+- **`ifEmpty`: `enforced`.** `removeAtoms` never deletes a content type, empty or not, and
+  Contentful refuses to deactivate, and so to delete, a content type that still has entries.
 
 ```ts
 const post = await ContentiaTask.runPromise(repo.getObject('blog/hello'));

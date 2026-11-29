@@ -3,6 +3,7 @@ import type { Octokit } from '@octokit/rest';
 import {
   ConflictError,
   DirInsteadOfFile,
+  EntryAlreadyExistsError,
   FileInsteadOfDir,
   ForbiddenError,
   InternalError,
@@ -79,6 +80,20 @@ interface OctokitError {
 
 const isOctokitError = (e: unknown): e is OctokitError =>
   typeof e === 'object' && e !== null && 'status' in e && typeof (e as { status: unknown }).status === 'number';
+
+/** Octokit puts GitHub's message on the error and on the response body; either may be set. */
+const octokitMessage = (e: OctokitError): string => {
+  const body = e.response?.data;
+  const bodyMessage = typeof body === 'object' && body !== null && 'message' in body
+    ? String((body as { message: unknown }).message)
+    : '';
+  return `${e.message ?? ''} ${bodyMessage}`;
+};
+
+/** GitHub's 422 body when a create targets a path that already holds a file. */
+const SHA_NOT_SUPPLIED = /"sha" wasn't supplied/i;
+
+type WriteOptions = { commitMessage?: string, author?: { name: string, email: string } };
 
 /**
  * I/O against a single GitHub repository. Stateless aside from a cached
@@ -279,47 +294,100 @@ export class GithubDataSource {
   }
 
   /**
-   * Create or update a file. If `expectedSha` is supplied, the API enforces optimistic
-   * concurrency: a 409 response maps to VersionMismatchError.
+   * Create a file that must not exist yet. The request carries no `sha`, so GitHub
+   * refuses it with a 422 when a file is already at the path; that maps to
+   * `EntryAlreadyExistsError`.
+   */
+  async createFile(
+    relativePath: string,
+    content: string,
+    options: WriteOptions = {},
+  ): Promise<ContentiaResult<{ sha: string, path: string }>> {
+    try {
+      return await this.putFile(
+        relativePath,
+        content,
+        undefined,
+        options.commitMessage ?? `Create ${relativePath}`,
+        options,
+      );
+    } catch (e) {
+      if (isOctokitError(e) && e.status === 422 && SHA_NOT_SUPPLIED.test(octokitMessage(e))) {
+        return Result.fail(new EntryAlreadyExistsError(`A file already exists at ${relativePath}`));
+      }
+      return this.mapError<{ sha: string, path: string }>(e, relativePath);
+    }
+  }
+
+  /**
+   * Replace a file whose blob sha is `expectedSha`. GitHub checks the sha as part of
+   * the write and answers 409 when the file changed since, which maps to
+   * `VersionMismatchError`.
+   */
+  async updateFile(
+    relativePath: string,
+    content: string,
+    expectedSha: string,
+    options: WriteOptions = {},
+  ): Promise<ContentiaResult<{ sha: string, path: string }>> {
+    try {
+      return await this.putFile(
+        relativePath,
+        content,
+        expectedSha,
+        options.commitMessage ?? `Update ${relativePath}`,
+        options,
+      );
+    } catch (e) {
+      return this.mapError<{ sha: string, path: string }>(e, relativePath);
+    }
+  }
+
+  /**
+   * Create or replace a file, whatever is there. Looks up the current blob sha first,
+   * because GitHub needs it to replace a file; the last write wins.
    */
   async createOrUpdate(
     relativePath: string,
     content: string,
-    options: { expectedSha?: string, commitMessage?: string, author?: { name: string, email: string } } = {},
+    options: WriteOptions = {},
   ): Promise<ContentiaResult<{ sha: string, path: string }>> {
     try {
-      const octokit = await this.getOctokit();
-      const message = options.commitMessage
-        ?? `${options.expectedSha ? 'Update' : 'Create'} ${relativePath}`;
-
-      // GitHub's createOrUpdateFileContents API requires a `sha` to update an existing file.
-      // When no expectedSha is given but a file exists, we look it up first to allow upserts.
-      let sha = options.expectedSha;
-      if (!sha) {
-        const existing = await this.getFileContents(relativePath);
-        if (Result.isSuccess(existing)) sha = existing.success.sha;
-      }
-
-      const { data } = await octokit.repos.createOrUpdateFileContents({
-        owner: this.owner,
-        repo: this.repo,
-        path: relativePath,
-        message,
-        content: textToBase64(content),
-        branch: this.branch,
-        sha,
-        author: options.author,
-        committer: options.author,
-      });
-
-      const newSha = data.content?.sha;
-      if (!newSha) {
-        return Result.fail(new InternalError('GitHub did not return a sha for the written file'));
-      }
-      return Result.succeed({ sha: newSha, path: relativePath });
+      const existing = await this.getFileContents(relativePath);
+      const sha = Result.isSuccess(existing) ? existing.success.sha : undefined;
+      const message = options.commitMessage ?? `${sha ? 'Update' : 'Create'} ${relativePath}`;
+      return await this.putFile(relativePath, content, sha, message, options);
     } catch (e) {
       return this.mapError<{ sha: string, path: string }>(e, relativePath);
     }
+  }
+
+  /** One `PUT /contents/{path}`. Throws the Octokit error so each caller maps it. */
+  private async putFile(
+    relativePath: string,
+    content: string,
+    sha: string | undefined,
+    message: string,
+    options: WriteOptions,
+  ): Promise<ContentiaResult<{ sha: string, path: string }>> {
+    const octokit = await this.getOctokit();
+    const { data } = await octokit.repos.createOrUpdateFileContents({
+      owner: this.owner,
+      repo: this.repo,
+      path: relativePath,
+      message,
+      content: textToBase64(content),
+      branch: this.branch,
+      sha,
+      author: options.author,
+      committer: options.author,
+    });
+
+    const newSha = data.content?.sha;
+    if (!newSha) {
+      return Result.fail(new InternalError('GitHub did not return a sha for the written file'));
+    }
+    return Result.succeed({ sha: newSha, path: relativePath });
   }
 
   /** Delete a file by sha. Empty-folder semantics are handled at the repository layer. */

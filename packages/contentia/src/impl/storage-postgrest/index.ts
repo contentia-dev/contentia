@@ -3,6 +3,7 @@ export type {
   PostgrestAuth,
   PostgrestDataSourceOptions,
   PostgrestFilter,
+  PostgrestInsertOptions,
   PostgrestListOptions,
   PostgrestOperator,
   PostgrestRow,

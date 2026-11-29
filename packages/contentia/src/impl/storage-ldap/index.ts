@@ -9,6 +9,7 @@ export {
   type LdapDataSourceOptions,
   type LdapEntry,
   type LdapModifyChange,
+  type LdapModifyOptions,
   type LdapOps,
   type LdapSearchOptions,
   orFilter,

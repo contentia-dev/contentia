@@ -9,8 +9,9 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
-  InternalError,
+  InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -21,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -132,7 +134,9 @@ const newRevision = (): string => {
  *     tags        = kind ∈ {"file","folder"}, parent ("/" for the root), name, path,
  *                   extension (files only)
  *     fields      = content (files: the serialized content, JSON-encoded),
- *                   revision (a random token, new on every write)
+ *                   revision (a random token, new on every write),
+ *                   createdAt (files, from the first update on: the `_time` of the
+ *                   first point, carried forward)
  *     timestamp   = write time (ns)
  *
  * Tags are indexed in InfluxDB's TSI (time-series index); fields are
@@ -216,30 +220,6 @@ export class InfluxDbStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   private filePath(key: string, extension: string): string {
     const stripped = stripSlashes(this.stripExtension(key));
     return `${stripped}.${extension}`;
@@ -254,16 +234,30 @@ export class InfluxDbStorageRepository extends StorageRepository {
         return decoded;
       },
       catch: cause =>
-        new InternalError(`InfluxDB point for ${row['path'] ?? '<unknown>'} has unreadable content`, { cause }),
+        new InvalidData(`InfluxDB point for ${row['path'] ?? '<unknown>'} has unreadable content`, { cause }),
     });
   }
 
-  private filePoint(key: string, extension: string, serialized: string): InfluxPoint {
+  /** When the entry in `row` was created: its `createdAt` field, else the `_time` of its only point. */
+  private createdAtOf(row: Row): string {
+    return row['createdAt'] ?? row['_time'] ?? new Date(0).toISOString();
+  }
+
+  /**
+   * A point for a file. A first write passes no `createdAt`: the point's
+   * own `_time` is the creation time. Every later write passes the entry's
+   * creation time, which `last()` then reads from the newest point.
+   */
+  private filePoint(key: string, extension: string, serialized: string, createdAt?: string): InfluxPoint {
     const { parent, name } = splitPath(this.stripExtension(key));
     return {
       measurement: this.measurement,
       tags: { kind: TYPE_FILE, parent: parentTag(parent), name, extension, path: this.filePath(key, extension) },
-      fields: { content: JSON.stringify(serialized), revision: newRevision() },
+      fields: {
+        content: JSON.stringify(serialized),
+        revision: newRevision(),
+        ...(createdAt === undefined ? {} : { createdAt }),
+      },
     };
   }
 
@@ -343,13 +337,12 @@ export class InfluxDbStorageRepository extends StorageRepository {
         }
         const extension = row['extension'] ?? this.defaultFileExtension;
         const raw = yield* this.decodeContent(row);
-        const content = yield* Effect.promise(() => this.deserialize(extension, raw));
-        const t = row['_time'] ?? new Date(0).toISOString();
+        const content = yield* deserializeStorageContent(this.serializerRegistry, { key, extension, raw });
         return {
           type: 'object',
           key: stripSlashes(key),
-          createdAt: t,
-          updatedAt: t,
+          createdAt: this.createdAtOf(row),
+          updatedAt: row['_time'] ?? new Date(0).toISOString(),
           content,
           metadata: { extension, ...(row['revision'] ? { revisionId: row['revision'] } : {}) },
         } satisfies StorageObject;
@@ -412,7 +405,11 @@ export class InfluxDbStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const folders = yield* liftResult(this.missingFolderPoints(ancestorsOf(this.stripExtension(create.key))));
         yield* liftResult(this.dataSource.write([...folders, this.filePoint(create.key, extension, serialized)]));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
@@ -428,11 +425,24 @@ export class InfluxDbStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`InfluxDB row not found: ${update.key}`));
         }
         if (update.content) {
+          // Checked here, then written: InfluxDB has no conditional write.
+          const revisionId = update.metadata?.revisionId;
+          if (revisionId !== undefined && revisionId !== existing['revision']) {
+            return yield* Effect.fail(
+              new VersionMismatchError(`InfluxDB row ${update.key} changed since revision ${revisionId}`),
+            );
+          }
           const extension = existing['extension'] ?? this.defaultFileExtension;
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension,
+            content: update.content,
+          });
           // A new point in the same series. The `|> last()` pipe on reads
           // sees the new version.
-          yield* liftResult(this.dataSource.write([this.filePoint(update.key, extension, serialized)]));
+          yield* liftResult(
+            this.dataSource.write([this.filePoint(update.key, extension, serialized, this.createdAtOf(existing))]),
+          );
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -445,12 +455,19 @@ export class InfluxDbStorageRepository extends StorageRepository {
         const existing = yield* liftResult(this.findFileRow(create.key));
         const extension = existing?.['extension'] ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
         const folders = existing
           ? []
           : yield* liftResult(this.missingFolderPoints(ancestorsOf(this.stripExtension(create.key))));
-        yield* liftResult(this.dataSource.write([...folders, this.filePoint(create.key, extension, serialized)]));
+        const createdAt = existing ? this.createdAtOf(existing) : undefined;
+        yield* liftResult(
+          this.dataSource.write([...folders, this.filePoint(create.key, extension, serialized, createdAt)]),
+        );
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -612,6 +629,13 @@ export class InfluxDbStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Each precondition is a Flux query, then a line-protocol write or a delete: InfluxDB '
+          + 'writes and deletes points with no condition, so a write that lands in between goes undetected.',
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

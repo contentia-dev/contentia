@@ -10,6 +10,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -20,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -31,8 +31,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -212,30 +214,6 @@ export class MeiliStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   /**
    * Ensure the index exists with the expected primary key + filterable
    * attributes. Idempotent — called once per data-source lifetime then
@@ -386,7 +364,11 @@ export class MeiliStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`MeiliSearch file not found: ${key}`));
         }
         const extension = doc.extension ?? this.defaultFileExtension;
-        const content = yield* Effect.promise(() => this.deserialize(extension, doc.content ?? ''));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension,
+          raw: doc.content ?? '',
+        });
         return {
           type: 'object',
           key: stripSlashes(key),
@@ -461,7 +443,11 @@ export class MeiliStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const file = yield* Effect.fromResult(
           this.buildFileDoc(create.key, extension, serialized, new Date().toISOString()),
         );
@@ -480,9 +466,18 @@ export class MeiliStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`MeiliSearch file not found: ${update.key}`));
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() =>
-            this.serialize(existing.extension ?? this.defaultFileExtension, update.content!)
-          );
+          // Checked here, then written: Meilisearch has no conditional write.
+          const revisionId = update.metadata?.revisionId;
+          if (revisionId !== undefined && revisionId !== existing.revision) {
+            return yield* Effect.fail(
+              new VersionMismatchError(`MeiliSearch file ${update.key} changed since revision ${revisionId}`),
+            );
+          }
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension ?? this.defaultFileExtension,
+            content: update.content,
+          });
           // PUT documents upserts by primary key.
           yield* liftResult(this.dataSource.upsertDocuments(this.indexUid, [{
             ...existing,
@@ -502,7 +497,11 @@ export class MeiliStorageRepository extends StorageRepository {
         const existing = yield* liftResult(this.findFileDoc(create.key));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
         const file = yield* Effect.fromResult(
           this.buildFileDoc(create.key, extension, serialized, existing?.createdAt ?? new Date().toISOString()),
@@ -665,6 +664,14 @@ export class MeiliStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Each precondition is a read, then a queued write: Meilisearch adds, replaces and deletes '
+          + 'documents with no condition on their current state, so a write that lands in between goes '
+          + 'undetected.',
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

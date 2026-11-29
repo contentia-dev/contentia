@@ -233,6 +233,9 @@ export class SolidDataSource {
     if (response.status === 412 && options.ifMatch !== undefined) {
       return Result.fail(new VersionMismatchError(`Solid resource changed since revision ${options.ifMatch}: ${url}`));
     }
+    if (response.status === 412 && options.createOnly) {
+      return Result.fail(new EntryAlreadyExistsError(`Solid resource already exists: ${url}`));
+    }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), url);
     return Result.succeed(undefined);
   }

@@ -2,15 +2,16 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
+  InternalError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -21,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -43,6 +45,14 @@ import {
   UpstashRedisDataSource,
   type UpstashRedisDataSourceOptions,
 } from './redis-datasource.js';
+import {
+  CREATE_FOLDER_SCRIPT,
+  CREATE_SCRIPT,
+  REMOVE_FOLDER_SCRIPT,
+  REMOVE_OBJECT_SCRIPT,
+  UPDATE_SCRIPT,
+  UPSERT_SCRIPT,
+} from './redis-scripts.js';
 
 export interface UpstashRedisStorageRepositoryOptions extends UpstashRedisDataSourceOptions {
   readonly serializerRegistry: StorageSerializerRegistry;
@@ -60,6 +70,13 @@ const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, C
 
 const trimSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
+/** `a/b/c` → `{ parent: 'a/b', name: 'c' }`; `c` → `{ parent: '', name: 'c' }`. */
+const splitPath = (key: string): { parent: string, name: string } => {
+  const k = trimSlashes(key);
+  const last = k.lastIndexOf('/');
+  return last === -1 ? { parent: '', name: k } : { parent: k.slice(0, last), name: k.slice(last + 1) };
+};
+
 /**
  * A {@link StorageRepository} backed by Redis via the
  * [Upstash REST API](https://upstash.com/docs/redis/features/restapi). Designed
@@ -68,23 +85,19 @@ const trimSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
  *
  * Key layout (configurable namespace, defaults to `contentia:storage`):
  *
- *     <namespace>:file:<path>.<ext>   → serialized content as the Redis value
+ *     <namespace>:file:<path>.<ext>   → hash: `content` (serialized), `revision` (write counter)
  *     <namespace>:folder:<path>       → empty marker so empty folders exist
+ *     <namespace>:children:<path>     → set: `f:<name>.<ext>` and `d:<name>` per child of the folder
  *
- * Listing a folder uses `SCAN MATCH <namespace>:{file,folder}:<folder>/*`
- * twice — once for files, once for folders — and groups results client-side
- * by their next path segment, so both direct files and direct sub-folders
- * surface correctly. Finding an extension-free key issues one pipelined
- * `EXISTS` per registered serializer extension in a single round-trip.
+ * Every write is one Lua script (`EVAL`), which Redis runs as one atomic step,
+ * and keeps the child index of the folder it writes in up to date: the
+ * existence check and the insert of `createObject`, the revision check and the
+ * write of `updateObject`, and the emptiness check (`SCARD` of the child index)
+ * and the delete of a folder each happen together.
  *
- * Trade-offs:
- *
- * - Redis values are strings, not objects — the repository serializes
- *   content with the registered serializers and stores the resulting
- *   string.
- * - `SCAN` is best-effort: it guarantees every key surviving the whole
- *   scan is returned at least once, but may return duplicates if keys are
- *   modified mid-scan. The repository deduplicates client-side.
+ * Listing a folder reads its child index with one `SMEMBERS`. Finding an
+ * extension-free key issues one pipelined `EXISTS` per registered serializer
+ * extension in a single round-trip.
  */
 export class UpstashRedisStorageRepository extends StorageRepository {
   private readonly dataSource: UpstashRedisDataSource;
@@ -125,24 +138,38 @@ export class UpstashRedisStorageRepository extends StorageRepository {
     return `${this.namespace}:folder:${trimSlashes(path)}`;
   }
 
-  private filePattern(folder: string): string {
-    const trimmed = trimSlashes(folder);
-    return trimmed === ''
-      ? `${this.namespace}:file:*`
-      : `${this.namespace}:file:${trimmed}/*`;
+  /** The set of `f:<name>.<ext>` and `d:<name>` entries for the objects and folders in `folder`. */
+  private childIndexKey(folder: string): string {
+    return `${this.namespace}:children:${trimSlashes(folder)}`;
   }
 
-  private folderPattern(folder: string): string {
-    const trimmed = trimSlashes(folder);
-    return trimmed === ''
-      ? `${this.namespace}:folder:*`
-      : `${this.namespace}:folder:${trimmed}/*`;
+  /**
+   * `folder` and every folder above it, top down, as the `link_folders` keys (the folder's marker,
+   * then the child index of the folder above it) and arguments (the folder's entry) of the scripts.
+   */
+  private folderLinks(folder: string): { keys: string[], args: string[] } {
+    const segments = trimSlashes(folder).split('/').filter(s => s !== '');
+    const keys: string[] = [];
+    const args: string[] = [];
+    segments.forEach((name, i) => {
+      keys.push(this.folderKey(segments.slice(0, i + 1).join('/')), this.childIndexKey(segments.slice(0, i).join('/')));
+      args.push(`d:${name}`);
+    });
+    return { keys, args };
   }
 
-  /** Strip the namespace+kind prefix off a Redis key, returning the relative path. */
-  private relativePath(redisKey: string, kind: 'file' | 'folder'): string | undefined {
-    const prefix = `${this.namespace}:${kind}:`;
-    return redisKey.startsWith(prefix) ? redisKey.slice(prefix.length) : undefined;
+  /** The entry of the object at `key` in its folder's child index. */
+  private objectEntry(key: string, extension: string): string {
+    return `f:${splitPath(key).name}.${extension}`;
+  }
+
+  /** Run one of the scripts in `redis-scripts.ts`. */
+  private evalScript<T>(
+    script: string,
+    keys: readonly string[],
+    args: readonly (string | number)[],
+  ): Effect.Effect<T, ContentiaError> {
+    return liftResult(this.dataSource.run<T>(['EVAL', script, keys.length, ...keys, ...args]));
   }
 
   // -----------------------------------------------------------------------
@@ -156,30 +183,6 @@ export class UpstashRedisStorageRepository extends StorageRepository {
     });
     if (requested && this.serializerRegistry[requested]) return requested;
     return this.defaultFileExtension;
-  }
-
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
   }
 
   // -----------------------------------------------------------------------
@@ -204,20 +207,6 @@ export class UpstashRedisStorageRepository extends StorageRepository {
     return Result.succeed(null);
   }
 
-  /** Ensure folder markers exist for every ancestor of `folderKey`. */
-  private async ensureFolderChain(folderKey: string): Promise<ContentiaResult<void>> {
-    const trimmed = trimSlashes(folderKey);
-    if (trimmed === '') return Result.succeed(undefined);
-    const segments = trimmed.split('/');
-    const commands: (readonly string[])[] = [];
-    for (let i = 0; i < segments.length; i++) {
-      commands.push(['SET', this.folderKey(segments.slice(0, i + 1).join('/')), '']);
-    }
-    const piped = await this.dataSource.pipeline(commands);
-    if (Result.isFailure(piped)) return Result.fail(piped.failure);
-    return Result.succeed(undefined);
-  }
-
   // -----------------------------------------------------------------------
   // StorageRepository implementation
   // -----------------------------------------------------------------------
@@ -229,16 +218,24 @@ export class UpstashRedisStorageRepository extends StorageRepository {
         if (!extension) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         }
-        const raw = yield* liftResult(this.dataSource.run<string | null>(['GET', this.fileKey(key, extension)]));
+        const fields = yield* liftResult(
+          this.dataSource.run<[string | null, string | null]>([
+            'HMGET',
+            this.fileKey(key, extension),
+            'content',
+            'revision',
+          ]),
+        );
+        const [raw, revision] = fields;
         if (raw === null) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         }
-        const content = yield* Effect.promise(() => this.deserialize(extension, raw));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, { key, extension, raw });
         return {
           type: 'object',
           key: trimSlashes(key),
           content,
-          metadata: { extension },
+          metadata: { extension, ...(revision === null ? {} : { revisionId: revision }) },
         } satisfies StorageObject;
       })
     );
@@ -299,10 +296,32 @@ export class UpstashRedisStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
-        const parent = parentOf(create.key);
-        if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
-        yield* liftResult(this.dataSource.run(['SET', this.fileKey(create.key, extension), serialized]));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
+        // The script checks the key under every extension and writes it in one step, so a
+        // concurrent create that raced past the lookup above makes it fail.
+        const candidates = this.availableExtensions.map(ext => this.fileKey(create.key, ext));
+        const { parent } = splitPath(create.key);
+        const links = this.folderLinks(parent);
+        const created = yield* this.evalScript<number>(
+          CREATE_SCRIPT,
+          [...candidates, this.childIndexKey(parent), ...links.keys],
+          [
+            candidates.length,
+            candidates.indexOf(this.fileKey(create.key, extension)) + 1,
+            serialized,
+            this.objectEntry(create.key, extension),
+            ...links.args,
+          ],
+        );
+        if (created !== 1) {
+          return yield* Effect.fail(
+            new EntryAlreadyExistsError(`An object with key "${create.key}" was created concurrently`),
+          );
+        }
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -315,10 +334,30 @@ export class UpstashRedisStorageRepository extends StorageRepository {
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
-        if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing, update.content!));
-          yield* liftResult(this.dataSource.run(['SET', this.fileKey(update.key, existing), serialized]));
+        const expected = update.metadata?.revisionId;
+        const mismatch = () => new VersionMismatchError(`Object "${update.key}" is not at revision ${expected}`);
+        if (!update.content) {
+          const current = yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
+          if (expected !== undefined && current.metadata?.revisionId !== expected) {
+            return yield* Effect.fail(mismatch());
+          }
+          return current;
         }
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: update.key,
+          extension: existing,
+          content: update.content,
+        });
+        // The script compares the revision and writes in one step.
+        const revision = yield* this.evalScript<number>(
+          UPDATE_SCRIPT,
+          [this.fileKey(update.key, existing)],
+          [serialized, expected ?? ''],
+        );
+        if (revision === -1) {
+          return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
+        }
+        if (revision === 0) return yield* Effect.fail(mismatch());
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
@@ -330,11 +369,19 @@ export class UpstashRedisStorageRepository extends StorageRepository {
         const existing = yield* liftResult(this.findExistingExtension(create.key));
         const extension = existing ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
-        const parent = parentOf(create.key);
-        if (parent !== '') yield* liftResult(this.ensureFolderChain(parent));
-        yield* liftResult(this.dataSource.run(['SET', this.fileKey(create.key, extension), serialized]));
+        const { parent } = splitPath(create.key);
+        const links = this.folderLinks(parent);
+        yield* this.evalScript<number>(
+          UPSERT_SCRIPT,
+          [this.fileKey(create.key, extension), this.childIndexKey(parent), ...links.keys],
+          [serialized, this.objectEntry(create.key, extension), ...links.args],
+        );
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -343,7 +390,8 @@ export class UpstashRedisStorageRepository extends StorageRepository {
   createFolder(folderCreate: FolderCreate): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(emit =>
       Effect.gen({ self: this }, function*() {
-        yield* liftResult(this.ensureFolderChain(folderCreate.key));
+        const links = this.folderLinks(folderCreate.key);
+        if (links.keys.length > 0) yield* this.evalScript<number>(CREATE_FOLDER_SCRIPT, links.keys, links.args);
         return yield* ContentiaTask.runValueForwarding(this.getFolder(folderCreate.key), emit);
       })
     );
@@ -367,37 +415,30 @@ export class UpstashRedisStorageRepository extends StorageRepository {
             continue;
           }
           if ((folderExists.success ?? 0) > 0) {
-            const fileChildren = yield* Effect.result(
-              liftResult(this.dataSource.scanAll(this.filePattern(trimmed))),
-            );
-            const folderChildren = yield* Effect.result(
-              liftResult(this.dataSource.scanAll(this.folderPattern(trimmed))),
-            );
-            if (Result.isFailure(fileChildren) || Result.isFailure(folderChildren)) {
-              yield* emit.recoverableError(
-                Result.isFailure(fileChildren)
-                  ? fileChildren.failure
-                  : (folderChildren as Result.Failure<never, ContentiaError>).failure,
-              );
+            // The script checks the folder's child index and deletes the folder in one step.
+            const { parent, name } = splitPath(trimmed);
+            const outcome = yield* Effect.result(this.evalScript<string>(
+              REMOVE_FOLDER_SCRIPT,
+              [this.folderKey(trimmed), this.childIndexKey(trimmed), this.childIndexKey(parent)],
+              [`d:${name}`],
+            ));
+            if (Result.isFailure(outcome)) {
+              yield* emit.recoverableError(outcome.failure);
               skipped += 1;
-              continue;
-            }
-            if (fileChildren.success.length > 0 || folderChildren.success.length > 0) {
-              yield* emit.recoverableError(
-                new ForbiddenError(`Refusing to delete non-empty folder "${key}"`),
-              );
-              skipped += 1;
-              continue;
-            }
-            const deleted = yield* Effect.result(
-              liftResult(this.dataSource.run<number>(['DEL', this.folderKey(trimmed)])),
-            );
-            if (Result.isFailure(deleted)) {
-              yield* emit.recoverableError(deleted.failure);
-              skipped += 1;
-            } else {
+            } else if (outcome.success === 'removed') {
               yield* emit.data(trimmed);
               removed += 1;
+            } else if (outcome.success === 'not_empty') {
+              yield* emit.recoverableError(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
+              skipped += 1;
+            } else if (outcome.success === 'missing') {
+              yield* emit.recoverableError(new NotFoundError(`No atom found at key "${key}"`));
+              skipped += 1;
+            } else {
+              yield* emit.recoverableError(
+                new InternalError(`Folder removal script returned ${JSON.stringify(outcome.success)}`),
+              );
+              skipped += 1;
             }
             continue;
           }
@@ -414,15 +455,20 @@ export class UpstashRedisStorageRepository extends StorageRepository {
             skipped += 1;
             continue;
           }
-          const deleted = yield* Effect.result(
-            liftResult(this.dataSource.run<number>(['DEL', this.fileKey(key, extension.success)])),
-          );
+          const deleted = yield* Effect.result(this.evalScript<number>(
+            REMOVE_OBJECT_SCRIPT,
+            [this.fileKey(key, extension.success), this.childIndexKey(splitPath(trimmed).parent)],
+            [this.objectEntry(trimmed, extension.success)],
+          ));
           if (Result.isFailure(deleted)) {
             yield* emit.recoverableError(deleted.failure);
             skipped += 1;
-          } else {
+          } else if (deleted.success === 1) {
             yield* emit.data(trimmed);
             removed += 1;
+          } else {
+            yield* emit.recoverableError(new NotFoundError(`No atom found at key "${key}"`));
+            skipped += 1;
           }
         }
         return { removed, skipped };
@@ -493,40 +539,24 @@ export class UpstashRedisStorageRepository extends StorageRepository {
     });
   }
 
+  /** One `SMEMBERS` of the folder's child index. */
   private listFolderLevel(
     trimmed: string,
   ): Effect.Effect<AtomSummary[], ContentiaError> {
     return Effect.gen({ self: this }, function*() {
-      const fileKeys = yield* liftResult(this.dataSource.scanAll(this.filePattern(trimmed)));
-      const folderKeys = yield* liftResult(this.dataSource.scanAll(this.folderPattern(trimmed)));
+      const entries = yield* liftResult(this.dataSource.run<string[]>(['SMEMBERS', this.childIndexKey(trimmed)]));
 
-      // Deduplicate (SCAN may return duplicates).
       const seenFiles = new Set<string>();
       const seenFolders = new Set<string>();
-
-      for (const fk of fileKeys) {
-        const rel = this.relativePath(fk, 'file');
-        if (rel === undefined) continue;
-        const sub = trimmed === '' ? rel : rel.slice(trimmed.length + 1);
-        if (sub.includes('/')) {
-          // Nested file → its first segment is an implicit folder child.
-          seenFolders.add(sub.split('/')[0]);
-        } else {
-          // Direct file child — strip extension.
-          for (const ext of this.availableExtensions) {
-            if (sub.endsWith(`.${ext}`)) {
-              seenFiles.add(sub.slice(0, -(ext.length + 1)));
-              break;
-            }
-          }
+      for (const entry of entries) {
+        if (entry.startsWith('d:')) {
+          seenFolders.add(entry.slice(2));
+        } else if (entry.startsWith('f:')) {
+          // Strip the extension; an object under an unregistered one is not listed.
+          const file = entry.slice(2);
+          const ext = this.availableExtensions.find(e => file.endsWith(`.${e}`));
+          if (ext !== undefined) seenFiles.add(file.slice(0, -(ext.length + 1)));
         }
-      }
-      for (const fk of folderKeys) {
-        const rel = this.relativePath(fk, 'folder');
-        if (rel === undefined) continue;
-        const sub = trimmed === '' ? rel : rel.slice(trimmed.length + 1);
-        const head = sub.split('/')[0];
-        if (head !== '') seenFolders.add(head);
       }
 
       const summaries: AtomSummary[] = [
@@ -548,22 +578,23 @@ export class UpstashRedisStorageRepository extends StorageRepository {
       compatibilityDate: CompatibilityDate.make('2026-05-19'),
       fileExtensions: {
         supported: true,
-        description: 'Stores each object as a Redis string keyed by `<namespace>:file:<path>.<ext>`.',
+        description: 'Stores each object as a Redis hash keyed by `<namespace>:file:<path>.<ext>`.',
         supportedExtensions: this.serializerRegistry,
       },
       pagination: {
         supported: true,
-        description: 'In-memory slicing over `SCAN`; cursor pagination is not exposed.',
+        description: "In-memory slicing over the folder's child index; cursor pagination is not exposed.",
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Every conditional write is one Lua script, which Redis runs as one atomic step: createObject '
+          + 'checks the key under every registered extension, updateObject compares the revision counter, and a folder '
+          + "delete checks that the folder's child index is empty before it deletes the folder.",
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }
-
-/** Return the parent path of `key`, or the empty string for a root-level key. */
-const parentOf = (key: string): string => {
-  const trimmed = trimSlashes(key);
-  const idx = trimmed.lastIndexOf('/');
-  return idx === -1 ? '' : trimmed.slice(0, idx);
-};

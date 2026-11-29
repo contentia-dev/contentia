@@ -61,6 +61,13 @@ export interface DropboxEntry {
   readonly content_hash?: string;
 }
 
+/** One page of `/files/list_folder` or `/files/list_folder/continue`. */
+interface ListFolderPage {
+  readonly entries: DropboxEntry[];
+  readonly cursor: string;
+  readonly has_more: boolean;
+}
+
 /** Turn an arbitrary user key (no leading slash) into a Dropbox API path under the root. */
 const toDropboxPath = (rootPath: string, key: string): string => {
   const cleanRoot = rootPath.replace(/\/+$/, '').replace(/^([^/])/, '/$1');
@@ -293,7 +300,7 @@ export class DropboxDataSource {
   /** List the direct children of a folder, paging through `cursor`. */
   async listFolder(key: string): Promise<ContentiaResult<DropboxEntry[]>> {
     const path = this.pathFor(key);
-    const initial = await this.rpc<{ entries: DropboxEntry[], cursor: string, has_more: boolean }>(
+    const initial = await this.rpc<ListFolderPage>(
       '/files/list_folder',
       { path, recursive: false, include_non_downloadable_files: false },
       key || '<root>',
@@ -303,17 +310,35 @@ export class DropboxDataSource {
     let cursor = initial.success.cursor;
     let hasMore = initial.success.has_more;
     while (hasMore) {
-      const next = await this.rpc<{ entries: DropboxEntry[], cursor: string, has_more: boolean }>(
-        '/files/list_folder/continue',
-        { cursor },
-        key || '<root>',
-      );
+      const next = await this.rpc<ListFolderPage>('/files/list_folder/continue', { cursor }, key || '<root>');
       if (Result.isFailure(next)) return Result.fail(next.failure);
       out.push(...next.success.entries);
       cursor = next.success.cursor;
       hasMore = next.success.has_more;
     }
     return Result.succeed(out);
+  }
+
+  /**
+   * Whether a folder has at least one child, of any kind (non-downloadable
+   * files included, since `delete_v2` removes those too). Asks for one entry
+   * per page and stops at the first one, so a large folder costs one request.
+   * Dropbox treats `limit` as approximate and may answer a page with no
+   * entries and `has_more`, so paging continues until an entry or the end.
+   */
+  async hasChildren(key: string): Promise<ContentiaResult<boolean>> {
+    const context = key || '<root>';
+    let page = await this.rpc<ListFolderPage>(
+      '/files/list_folder',
+      { path: this.pathFor(key), recursive: false, limit: 1 },
+      context,
+    );
+    while (true) {
+      if (Result.isFailure(page)) return Result.fail(page.failure);
+      if (page.success.entries.length > 0) return Result.succeed(true);
+      if (!page.success.has_more) return Result.succeed(false);
+      page = await this.rpc<ListFolderPage>('/files/list_folder/continue', { cursor: page.success.cursor }, context);
+    }
   }
 
   /** Create a folder. Idempotent — a `path/conflict/folder` already-exists case is treated as success. */

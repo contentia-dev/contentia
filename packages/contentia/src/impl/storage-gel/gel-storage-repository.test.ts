@@ -5,6 +5,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
@@ -73,6 +74,33 @@ const answer = (pattern: RegExp, response: () => Response): void => {
 
 const FILE_LOOKUP = /^SELECT ContentiaFile \{ id, path, parent, name, extension/;
 
+/**
+ * Play a concurrent writer: run `write` once, just before the fake handles the first request whose
+ * EdgeQL matches `pattern`, as if that writer committed between the repository's lookup and its write.
+ */
+const raceBefore = (pattern: RegExp, write: () => void): void => {
+  let done = false;
+  fake.intercept(request => {
+    if (!done && pattern.test(request.query)) {
+      done = true;
+      write();
+    }
+    return undefined;
+  });
+};
+
+const fileRow = (path: string, parent: string, name: string, extension: string, content: string) => ({
+  id: `row-${path}`,
+  path,
+  parent,
+  name,
+  extension,
+  content,
+  revision: 1,
+  createdAt: 'x',
+  updatedAt: 'x',
+});
+
 beforeEach(() => {
   fake = createFakeGel({ url: API, branch: BRANCH, authorization: `Basic ${btoa(`${USER}:${PASS}`)}` });
 });
@@ -125,6 +153,18 @@ describe('GelStorageRepository', () => {
     expect(
       await failureOf(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } })),
     ).toBeInstanceOf(EntryAlreadyExistsError);
+  });
+
+  it('ifAbsent race: a create of the same key with another extension, committed first, fails ours', async () => {
+    const repo = makeRepo();
+    raceBefore(/^INSERT ContentiaFile/, () => {
+      files().set('notes/x.json', fileRow('notes/x.json', 'notes', 'x', 'json', '{"theirs":true}'));
+    });
+    expect(
+      await failureOf(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'ours' } })),
+    ).toBeInstanceOf(EntryAlreadyExistsError);
+    expect([...files().keys()]).toEqual(['notes/x.json']);
+    expect((await ContentiaTask.runPromise(repo.getObject('notes/x'))).content).toEqual({ theirs: true });
   });
 
   it('a constraint violation other than exclusivity is InternalError', async () => {
@@ -259,6 +299,30 @@ describe('GelStorageRepository', () => {
     expect(files().get('notes/x.md')).toMatchObject({ content: 'theirs', revision: 2 });
   });
 
+  it('ifVersion race: a transaction conflict on the conditional UPDATE is VersionMismatchError', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    // The other update commits first; ours fails serialization instead of matching no row.
+    let raced = false;
+    fake.intercept(request => {
+      if (raced || !request.query.startsWith('UPDATE ContentiaFile')) return undefined;
+      raced = true;
+      const row = files().get('notes/x.md')!;
+      files().set('notes/x.md', { ...row, content: 'theirs', revision: 2 });
+      return gelErrorResponse('TransactionSerializationError', 0x05_03_01_01, 'could not serialize access');
+    });
+    expect(
+      await failureOf(repo.updateObject({ key: 'notes/x', content: { body: 'ours' }, metadata: { revisionId: '1' } })),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(files().get('notes/x.md')).toMatchObject({ content: 'theirs', revision: 2 });
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const repo = makeRepo();
+    files().set('notes/x.json', fileRow('notes/x.json', 'notes', 'x', 'json', '{not json'));
+    expect(await failureOf(repo.getObject('notes/x'))).toBeInstanceOf(InvalidData);
+  });
+
   // --- removeAtoms ------------------------------------------------------
 
   it('removeAtoms ships as ONE FOR ... UNION (...) statement with an <array<str>> parameter', async () => {
@@ -314,6 +378,19 @@ describe('GelStorageRepository', () => {
     expect(result.done).toEqual({ removed: 0, skipped: 1 });
     expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
     expect(folders().has('notes')).toBe(true);
+  });
+
+  it('ifEmpty race: an object written into the folder after the lookup keeps the folder', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    raceBefore(/^DELETE ContentiaFolder/, () => {
+      files().set('notes/late.md', fileRow('notes/late.md', 'notes', 'late', 'md', 'theirs'));
+    });
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors.map(e => e.constructor)).toEqual([ForbiddenError]);
+    expect(folders().has('notes')).toBe(true);
+    expect(files().get('notes/late.md')).toMatchObject({ content: 'theirs' });
   });
 
   it('removeAtoms refuses a folder with a sub-folder in it', async () => {

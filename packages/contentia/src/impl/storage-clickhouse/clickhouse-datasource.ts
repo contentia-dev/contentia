@@ -59,6 +59,11 @@ export interface ClickHouseDataSourceOptions {
   readonly url?: string;
   /** Database name; default `default`. */
   readonly database?: string;
+  /**
+   * ClickHouse settings sent with every statement, as URL parameters next
+   * to `query`, e.g. `{ select_sequential_consistency: 1 }`.
+   */
+  readonly settings?: Readonly<Record<string, string | number>>;
   /** Custom `fetch` — useful for tests and non-standard runtimes. */
   readonly fetch?: typeof fetch;
 }
@@ -162,6 +167,7 @@ export class ClickHouseDataSource {
   private readonly fetchImpl: typeof fetch;
   private readonly auth: ClickHouseAuth;
   private readonly apiUrl: string;
+  private readonly settings: Readonly<Record<string, string | number>>;
   readonly database: string;
 
   constructor(options: ClickHouseDataSourceOptions = {}) {
@@ -174,6 +180,12 @@ export class ClickHouseDataSource {
     this.auth = options.auth ?? {};
     this.apiUrl = (options.url ?? DEFAULT_API_URL).replace(/\/+$/, '');
     this.database = options.database ?? DEFAULT_DATABASE;
+    this.settings = options.settings ?? {};
+    for (const name of Object.keys(this.settings)) {
+      if (name === 'query' || name === 'database' || name.startsWith('param_')) {
+        throw new InternalError(`ClickHouseDataSourceOptions.settings can't set "${name}"`);
+      }
+    }
   }
 
   /**
@@ -253,6 +265,7 @@ export class ClickHouseDataSource {
   private buildUrl(sql: string, params: Record<string, unknown>): string {
     const url = new URL(this.apiUrl + '/');
     url.searchParams.set('database', this.database);
+    for (const [name, value] of Object.entries(this.settings)) url.searchParams.set(name, String(value));
     url.searchParams.set('query', sql);
     // ClickHouse parameterised queries — `{name:Type}` placeholders in SQL
     // expect `param_<name>=<value>` URL params. The Type annotation lives

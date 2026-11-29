@@ -80,11 +80,22 @@ in the dataset; add both types to your Studio schema if you want to edit them th
 
 The ancestor folders and the object commit together or not at all.
 
-## Optimistic concurrency
+## Concurrent writes
 
-`getObject` returns the document's `_rev` as `metadata.revisionId`. When `updateObject` is given a
-`metadata.revisionId`, it sends it as `ifRevisionID` on the patch, and Sanity rejects the write with
-a 409 if the document changed since, surfaced as `VersionMismatchError`:
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value         | How                                                                                                                                                                                                                       |
+| ------------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced`    | The object is written with `create`, which Sanity refuses with a 409 when a document with that `_id` exists. The `_id` comes from the path, which has no extension, so a racing create under another extension loses too. |
+| `ifVersion`  | `enforced`    | `updateObject` sends a `metadata.revisionId` you pass as `ifRevisionID` on the patch. Sanity rejects it with a 409 when the document's `_rev` has moved on.                                                               |
+| `ifEmpty`    | `best-effort` | `removeAtoms` queries for children, then deletes the folder in a second request. A mutation can't be made conditional on a query; a delete by `query` runs that query against the search store, which lags behind.        |
+
+Sanity checks `create` and `ifRevisionID` inside the transaction, so of two racing writes one gets
+the 409: `createObject` fails with `EntryAlreadyExistsError` and `updateObject` with
+`VersionMismatchError`. The transaction is all or nothing, so a refused `createObject` leaves no
+ancestor folders behind.
+
+`getObject` returns the document's `_rev` as `metadata.revisionId`:
 
 ```ts
 const obj = await repo.getObject('hello');
@@ -96,7 +107,10 @@ await repo.updateObject({
 });
 ```
 
-Without a `revisionId`, the patch is unconditional. `createOrUpdateObject` never sends one.
+Without a `revisionId`, the patch is unconditional. `createOrUpdateObject` never sends one, so it is
+last write wins. Something written into a folder between `removeAtoms`' check and its delete keeps
+its document, but the folder's marker goes: listings don't reach the child until the folder is
+created again.
 
 ## Behaviour notes
 
@@ -122,3 +136,7 @@ Without a `revisionId`, the patch is unconditional. `createOrUpdateObject` never
 | 429           | `TooManyRequestsError`                           |
 | 5xx           | `ServiceUnavailableError`                        |
 | other non-2xx | `InternalError`                                  |
+
+A 409 on `createObject` is `EntryAlreadyExistsError`: its `create` is the only mutation in that
+transaction that can conflict. Stored content that doesn't parse fails `getObject` with
+`InvalidData`, and an extension with no registered serializer with `UnsupportedFileTypeError`.

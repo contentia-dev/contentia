@@ -70,10 +70,14 @@ export type TxnOp =
   | { readonly requestDeleteRange: { key: string, rangeEnd?: string } }
   | { readonly requestRange: { key: string, rangeEnd?: string, limit?: string } };
 
-/** Compare clause for the Txn — etcd supports far more, the repo only uses these. */
+/**
+ * Compare clause for the Txn — etcd supports far more, the repo only uses these. With `rangeEnd`
+ * the compare must hold for every key in `[key, rangeEnd)`; an empty range compares a missing key,
+ * whose revisions are 0, so `CREATE EQUAL 0` over a range means "no key in the range".
+ */
 export type TxnCompare =
-  | { target: 'CREATE', key: string, result: 'EQUAL' | 'NOT_EQUAL', createRevision: string }
-  | { target: 'MOD', key: string, result: 'EQUAL' | 'NOT_EQUAL', modRevision: string };
+  | { target: 'CREATE', key: string, rangeEnd?: string, result: 'EQUAL' | 'NOT_EQUAL', createRevision: string }
+  | { target: 'MOD', key: string, rangeEnd?: string, result: 'EQUAL' | 'NOT_EQUAL', modRevision: string };
 
 export interface EtcdTxnResult {
   readonly succeeded: boolean;
@@ -182,8 +186,8 @@ export const prefixRangeEnd = (prefix: string): string => {
  *                                 itself; OCC goes through `txn` instead.
  *  - `POST /v3/kv/deleterange`  — delete one key, or a range.
  *  - `POST /v3/kv/txn`          — atomic compare-and-set with multiple
- *                                 sub-requests. Used by `removeAtoms` to
- *                                 ship N deletes as one transaction.
+ *                                 sub-requests. Every conditional write of
+ *                                 the repository goes through it.
  */
 export class EtcdDataSource {
   private readonly fetchImpl: typeof fetch;
@@ -243,13 +247,13 @@ export class EtcdDataSource {
   }
 
   /**
-   * Atomic transaction. Used by the repository for two things:
+   * Atomic transaction: the compares and the branch they pick run as one step. Used by the
+   * repository for:
    *
-   *   - Create-if-not-exists semantics — compare `createRevision == 0`
-   *     against a key, then put on success.
-   *   - Atomic multi-key delete — pack N `requestDeleteRange` ops into
-   *     `success`. Returns the count deleted in the response, summed
-   *     across sub-responses.
+   *   - Create-if-absent — compare `createRevision == 0` against the key, then put.
+   *   - Update-if-unchanged — compare `modRevision` against the revision read earlier, then put.
+   *   - Delete-if-empty — compare `createRevision == 0` over the folder's key ranges, then delete.
+   *   - Atomic multi-key delete — pack N `requestDeleteRange` ops into `success`.
    */
   async txn(input: {
     compare?: readonly TxnCompare[],
@@ -286,6 +290,7 @@ export class EtcdDataSource {
         target: c.target,
         result: c.result,
         key: b64encode(c.key),
+        ...(c.rangeEnd !== undefined ? { rangeEnd: b64encode(c.rangeEnd) } : {}),
       };
       if (c.target === 'CREATE') base['createRevision'] = c.createRevision;
       else base['modRevision'] = c.modRevision;

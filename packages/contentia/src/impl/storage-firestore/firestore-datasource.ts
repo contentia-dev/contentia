@@ -4,6 +4,7 @@ import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
   BadRequestError,
+  ConflictError,
   EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
@@ -75,6 +76,22 @@ export interface FirestoreDocument {
  */
 export type FirestorePrecondition = { readonly exists: boolean } | { readonly updateTime: string };
 
+/** One write of a {@link FirestoreDataSource.commit}: replace a document's fields, or delete it. */
+export type FirestoreWrite =
+  | {
+    readonly kind: 'set',
+    readonly segments: readonly string[],
+    readonly fields: FirestoreFields,
+    readonly precondition?: FirestorePrecondition,
+  }
+  | { readonly kind: 'delete', readonly segments: readonly string[], readonly precondition?: FirestorePrecondition };
+
+/** What a commit answers: one result per write, in order. `updateTime` is unset for a delete. */
+export interface FirestoreCommitResult {
+  readonly writeResults: ReadonlyArray<{ readonly updateTime?: string }>;
+  readonly commitTime: string;
+}
+
 /** Convert a plain JS value to Firestore's typed-value wrapper. */
 export const toFirestoreValue = (value: unknown): FirestoreValue => {
   if (value === null || value === undefined) return { nullValue: null };
@@ -144,9 +161,13 @@ const parseError = (body: string): { status?: string, detail: string } => {
 const errorForResponse = <T>(status: number, body: string, context: string): ContentiaResult<T> => {
   const { status: errorStatus, detail } = parseError(body);
   // 409 is both ALREADY_EXISTS (a create-only write hit an existing document) and ABORTED
-  // (contention with another request); only the body tells them apart.
+  // (contention with another request, such as a transaction whose reads changed before its
+  // commit); only the body tells them apart.
   if (errorStatus === 'ALREADY_EXISTS') {
     return Result.fail(new EntryAlreadyExistsError(`Firestore document already exists: ${context}${detail}`));
+  }
+  if (errorStatus === 'ABORTED') {
+    return Result.fail(new ConflictError(`Firestore aborted ${context} because of contention${detail}`));
   }
   switch (status) {
     case 401:
@@ -261,10 +282,19 @@ export class FirestoreDataSource {
     return `${this.documentPath(segments)}/${this.itemsCollection}`;
   }
 
-  private fullResource(path: string): string {
+  private databaseUrl(): string {
     return `${this.apiUrl}/projects/${encodeURIComponent(this.projectId)}/databases/${
       encodeURIComponent(this.databaseId)
-    }/documents/${path}`;
+    }`;
+  }
+
+  private fullResource(path: string): string {
+    return `${this.databaseUrl()}/documents/${path}`;
+  }
+
+  /** The resource name a request body uses for a document: `projects/.../documents/<path>`. */
+  private documentName(segments: readonly string[]): string {
+    return `projects/${this.projectId}/databases/${this.databaseId}/documents/${this.documentPath(segments)}`;
   }
 
   private async accessToken(): Promise<string> {
@@ -374,5 +404,109 @@ export class FirestoreDataSource {
       pageToken = data.nextPageToken;
     } while (pageToken);
     return Result.succeed(out);
+  }
+
+  /** POST a JSON body and parse the JSON answer. */
+  private async post<T>(url: string, body: unknown, context: string): Promise<ContentiaResult<T>> {
+    let response: Response;
+    try {
+      response = await this.request('POST', url, body);
+    } catch (cause) {
+      return Result.fail(new ServiceUnavailableError('Firestore unreachable', { cause }));
+    }
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), context);
+    try {
+      return Result.succeed((await response.json()) as T);
+    } catch (cause) {
+      return Result.fail(new InternalError(`Firestore answered ${context} with a body that is not JSON`, { cause }));
+    }
+  }
+
+  /**
+   * Begin a read-write transaction. Reads that pass its id, and the commit that does, are
+   * serializable: Firestore treats them all as happening at the commit time. `retryOf` names the
+   * transaction this one retries after it was aborted.
+   */
+  async beginTransaction(retryOf?: string): Promise<ContentiaResult<string>> {
+    const result = await this.post<{ transaction?: string }>(
+      `${this.databaseUrl()}/documents:beginTransaction`,
+      { options: { readWrite: retryOf === undefined ? {} : { retryTransaction: retryOf } } },
+      'beginTransaction',
+    );
+    if (Result.isFailure(result)) return Result.fail(result.failure);
+    if (!result.success.transaction) {
+      return Result.fail(new InternalError('Firestore beginTransaction answered without a transaction id'));
+    }
+    return Result.succeed(result.success.transaction);
+  }
+
+  /** Roll a transaction back, releasing what it holds. */
+  async rollback(transaction: string): Promise<ContentiaResult<void>> {
+    const result = await this.post<unknown>(`${this.databaseUrl()}/documents:rollback`, { transaction }, 'rollback');
+    return Result.isFailure(result) ? Result.fail(result.failure) : Result.succeed(undefined);
+  }
+
+  /** Read documents inside `transaction`, one entry per requested path, `null` where none exists. */
+  async batchGet(
+    paths: ReadonlyArray<readonly string[]>,
+    transaction: string,
+  ): Promise<ContentiaResult<Array<FirestoreDocument | null>>> {
+    const names = paths.map(segments => this.documentName(segments));
+    const result = await this.post<Array<{ found?: FirestoreDocument, missing?: string }>>(
+      `${this.databaseUrl()}/documents:batchGet`,
+      { documents: names, transaction },
+      'batchGet',
+    );
+    if (Result.isFailure(result)) return Result.fail(result.failure);
+    // The answer is a stream of messages in no particular order, with duplicate names elided.
+    const found = new Map<string, FirestoreDocument>();
+    for (const message of result.success) if (message.found) found.set(message.found.name, message.found);
+    return Result.succeed(names.map(name => found.get(name) ?? null));
+  }
+
+  /** Whether the folder document at `segments` has any items, read inside `transaction`. */
+  async hasItems(segments: readonly string[], transaction: string): Promise<ContentiaResult<boolean>> {
+    const parent = segments.length === 0
+      ? this.databaseUrl() + '/documents'
+      : this.fullResource(this.documentPath(segments));
+    const collectionId = segments.length === 0 ? this.rootCollection : this.itemsCollection;
+    const result = await this.post<Array<{ document?: FirestoreDocument }>>(
+      `${parent}:runQuery`,
+      { structuredQuery: { from: [{ collectionId }], limit: 1 }, transaction },
+      segments.join('/') || '<root>',
+    );
+    if (Result.isFailure(result)) return Result.fail(result.failure);
+    return Result.succeed(result.success.some(message => message.document !== undefined));
+  }
+
+  /**
+   * Apply `writes` atomically, inside `transaction` when given. A transaction whose reads changed
+   * before the commit fails with `ConflictError` (Firestore's ABORTED); a create-only write onto
+   * an existing document with `EntryAlreadyExistsError`.
+   */
+  async commit(
+    writes: readonly FirestoreWrite[],
+    transaction?: string,
+  ): Promise<ContentiaResult<FirestoreCommitResult>> {
+    const body = {
+      writes: writes.map(write => ({
+        ...(write.kind === 'set'
+          ? { update: { name: this.documentName(write.segments), fields: write.fields } }
+          : { delete: this.documentName(write.segments) }),
+        ...(write.precondition ? { currentDocument: write.precondition } : {}),
+      })),
+      ...(transaction === undefined ? {} : { transaction }),
+    };
+    const context = writes.map(write => write.segments.join('/')).join(', ');
+    const result = await this.post<{ writeResults?: Array<{ updateTime?: string }>, commitTime?: string }>(
+      `${this.databaseUrl()}/documents:commit`,
+      body,
+      `commit of ${context}`,
+    );
+    if (Result.isFailure(result)) return Result.fail(result.failure);
+    return Result.succeed({
+      writeResults: result.success.writeResults ?? [],
+      commitTime: result.success.commitTime ?? '',
+    });
   }
 }

@@ -21,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +31,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -85,20 +86,30 @@ const folderChain = (folder: string): string[] => {
 /** Stored record shape — what we write into the file/folder tables. */
 interface StoredRecord {
   id?: string; // SurrealDB returns this as `<table>:<id>`
+  /** The path with the extension, for files: `notes/hello.md`. */
   path: string;
   parent: string;
   name: string;
   extension?: string;
   content?: string;
   type: 'file' | 'folder';
-  /** Files only: starts at 1, goes up by one on every content write. */
-  revision?: number;
+  /** Files only: an opaque token, fresh on every content write. */
+  revision?: string;
   createdAt: string;
   updatedAt: string;
 }
 
-const revisionIdOf = (row: StoredRecord): string | undefined =>
-  row.revision === undefined ? undefined : String(row.revision);
+const revisionIdOf = (row: StoredRecord): string | undefined => row.revision;
+
+/** A fresh opaque revision for every write. */
+const newRevision = (): string => {
+  if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+};
+
+/** Record id of a file record: its key without the extension, `parent/name`. */
+const fileRecordId = (row: Pick<StoredRecord, 'parent' | 'name'>): string =>
+  row.parent === '' ? row.name : `${row.parent}/${row.name}`;
 
 /** SQL-injection guard for table names. */
 const validateIdentifier = (name: string): void => {
@@ -110,8 +121,9 @@ const validateIdentifier = (name: string): void => {
 /**
  * A {@link StorageRepository} backed by a SurrealDB cluster, talking the
  * HTTP `/rpc` endpoint over `fetch`. Every Contentia atom becomes a row in
- * one of two tables — `contentia_file` or `contentia_folder` — with the path
- * used as the SurrealDB record id.
+ * one of two tables — `contentia_file` or `contentia_folder` — with the key
+ * as the SurrealDB record id. A file's record id carries no extension, so a
+ * key holds one file whatever its extension.
  *
  * Five traits shape the implementation:
  *
@@ -130,10 +142,10 @@ const validateIdentifier = (name: string): void => {
  *    `BEGIN TRANSACTION; DELETE ...; DELETE ...; ...; COMMIT TRANSACTION;`.
  *    Atomic, one HTTP round-trip.
  *
- *  - **Revision counter.** File records carry a `revision` that every
- *    content write bumps with `UPDATE … WHERE revision = $revision`, so a
- *    write that lost a race matches nothing; `metadata.revisionId` is that
- *    counter.
+ *  - **Revision token.** File records carry a `revision` token, fresh on
+ *    every content write, and every content write is
+ *    `UPDATE … WHERE revision = $revision` on the token it read, so a write
+ *    that lost a race matches nothing; `metadata.revisionId` is that token.
  *
  *  - **Per-statement result envelopes.** Even a single-statement query
  *    returns an array; the data source's `one()` helper unwraps to
@@ -194,30 +206,6 @@ export class SurrealDbStorageRepository extends StorageRepository {
     });
     if (requested && this.serializerRegistry[requested]) return requested;
     return this.defaultFileExtension;
-  }
-
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
   }
 
   private filePath(key: string, extension: string): string {
@@ -308,7 +296,11 @@ export class SurrealDbStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`SurrealDB record not found: ${key}`));
         }
         const extension = row.extension ?? this.defaultFileExtension;
-        const content = yield* Effect.promise(() => this.deserialize(extension, row.content ?? ''));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension,
+          raw: row.content ?? '',
+        });
         return {
           type: 'object',
           key: stripSlashes(key),
@@ -363,28 +355,33 @@ export class SurrealDbStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const { parent, name } = splitPath(this.stripExtension(create.key));
-        const fullPath = this.filePath(create.key, extension);
         const now = new Date().toISOString();
         const record: StoredRecord = {
-          path: fullPath,
+          path: this.filePath(create.key, extension),
           parent,
           name,
           extension,
           content: serialized,
           type: 'file',
-          revision: 1,
+          revision: newRevision(),
           createdAt: now,
           updatedAt: now,
         };
 
         yield* this.ensureFolders(folderChain(parent));
-        // `CREATE type::record("contentia_file", $path)` — type::record safely
-        // constructs the table:id record reference from arbitrary input.
+        // `CREATE type::record("contentia_file", $id)` — type::record safely
+        // constructs the table:id record reference from arbitrary input. The id
+        // carries no extension, so a concurrent create of the key in any
+        // extension makes this fail.
         yield* liftResult(this.dataSource.one(
-          `CREATE type::record($table, $path) CONTENT $value`,
-          { table: this.fileTable, path: fullPath, value: record },
+          `CREATE type::record($table, $id) CONTENT $value`,
+          { table: this.fileTable, id: fileRecordId(record), value: record },
         ));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
@@ -407,19 +404,22 @@ export class SurrealDbStorageRepository extends StorageRepository {
           );
         }
         if (update.content) {
-          const extension = existing.extension ?? this.defaultFileExtension;
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
-          // `UPDATE … MERGE` patches selected fields; the WHERE makes it match
-          // nothing when another write bumped the revision since the read.
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension ?? this.defaultFileExtension,
+            content: update.content,
+          });
+          // `UPDATE … MERGE` patches selected fields; the WHERE, on the revision
+          // read above, makes it match nothing when another write landed since.
           const condition = existing.revision === undefined ? 'revision = NONE' : 'revision = $revision';
           const updated = yield* liftResult(this.dataSource.one<StoredRecord[]>(
-            `UPDATE type::record($table, $path) MERGE $merge WHERE ${condition}`,
+            `UPDATE type::record($table, $id) MERGE $merge WHERE ${condition}`,
             {
               table: this.fileTable,
-              path: existing.path,
+              id: fileRecordId(existing),
               merge: {
                 content: serialized,
-                revision: (existing.revision ?? 0) + 1,
+                revision: newRevision(),
                 updatedAt: new Date().toISOString(),
               },
               ...(existing.revision === undefined ? {} : { revision: existing.revision }),
@@ -487,7 +487,8 @@ export class SurrealDbStorageRepository extends StorageRepository {
 
         // ── Round-trip 1b: for file-miss keys, probe for a folder record and
         //    for children. A folder with children is non-empty whether or
-        //    not it has a record of its own.
+        //    not it has a record of its own. The delete is a later request, so
+        //    a child created in between goes unnoticed.
         const folderProbes = yield* Effect.forEach(fileMissing, key =>
           Effect.gen({ self: this }, function*() {
             const explicit = yield* this.anyRow(this.folderTable, ' WHERE path = $path', { path: key });
@@ -505,8 +506,8 @@ export class SurrealDbStorageRepository extends StorageRepository {
         if (found.length > 0) {
           yield* liftResult(this.dataSource.transaction(
             found.map(f => ({
-              surql: `DELETE type::record($table, $path)`,
-              vars: { table: this.fileTable, path: f.row.path },
+              surql: `DELETE type::record($table, $id)`,
+              vars: { table: this.fileTable, id: fileRecordId(f.row) },
             })),
           ));
         }
@@ -615,8 +616,8 @@ export class SurrealDbStorageRepository extends StorageRepository {
       compatibilityDate: CompatibilityDate.make('2026-05-20'),
       fileExtensions: {
         supported: true,
-        description:
-          'Each object is one SurrealDB record; the extension is stored in the `extension` field and encoded in the record id.',
+        description: 'Each object is one SurrealDB record with its extension in the `extension` field; its record id '
+          + 'is the key without the extension, so a key holds one object.',
         supportedExtensions: this.serializerRegistry,
       },
       pagination: {
@@ -625,6 +626,16 @@ export class SurrealDbStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject is a CREATE on the record id, the key without its extension, which fails when the '
+          + 'record exists. A content write is one UPDATE … WHERE revision = $revision on the token it read, and '
+          + 'SurrealDB fails the later of two commits that write the same record. removeAtoms checks a folder for '
+          + 'children and deletes it in separate requests. A transaction would not close that gap: SurrealDB runs '
+          + 'transactions at snapshot isolation, which misses a child another transaction creates meanwhile.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

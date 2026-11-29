@@ -1,10 +1,13 @@
+import { createHash } from 'node:crypto';
+
 import { runAssetsRepositoryContract } from 'contentia/assets/testing';
 import {
+  BadRequestError,
   ContentiaStream,
   ContentiaTask,
   InternalError,
+  InvalidData,
   NotFoundError,
-  NotImplementedError,
   ServiceUnavailableError,
 } from 'contentia/core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -17,16 +20,29 @@ import { signParams } from './cloudinary-datasource.js';
 // uses, in the request forms Cloudinary documents (fixed folder mode):
 //
 //   POST   /<cloud>/image/upload                 signed upload; refuses an
-//                                                 existing id with overwrite=false
+//                                                 existing id with overwrite=false;
+//                                                 `context` sets contextual metadata
+//   POST   /<cloud>/image/context                signed; `command=add` or
+//                                                 `remove_all` for `public_ids[]`,
+//                                                 answering the ids it updated
 //   GET    /<cloud>/resources/image/upload/<id>  one resource; 404 when missing
 //   GET    /<cloud>/resources/image/upload       list; `prefix` is a plain string
 //                                                 prefix, max_results default 10,
-//                                                 max 500, paged by next_cursor
+//                                                 max 500, paged by next_cursor;
+//                                                 context only with `context=true`
 //   DELETE /<cloud>/resources/image/upload       form body `public_ids[]`, at
 //                                                 most 100; a verdict per id
 //   GET    /<cloud>/folders[/<path>]             root folders, or subfolders
 //                                                 (max_results default 10, max 500)
 //   POST / DELETE /<cloud>/folders/<path>        create / delete an empty folder
+//
+// Signed requests are checked the way the SDK signs them: every parameter
+// but `file`, `api_key` and `signature`, an array under its name without
+// `[]` and its items joined by `,`. Contextual metadata follows Cloudinary's
+// documented rules: `key=value` pairs joined by `|`, `=` and `|` in a value
+// escaped by `\`, no empty key or value, values of at most 1024 characters,
+// at most 1000 pairs. Whether `add` keeps keys it isn't given is not
+// documented; here it merges.
 //
 // Public ids and folder paths go in the URL with literal `/`, as in
 // Cloudinary's docs and SDKs; an encoded `%2F` is refused. Anything else
@@ -44,6 +60,7 @@ interface StoredResource {
   height: number;
   created_at: string;
   etag: string;
+  context?: { custom: Record<string, string> };
 }
 
 const CLOUD = 'test-cloud';
@@ -69,6 +86,32 @@ const createMockCloudinary = () => {
     const start = Number(url.searchParams.get('next_cursor') ?? '0');
     const page = items.slice(start, start + max);
     return start + max < items.length ? { page, next_cursor: String(start + max) } : { page };
+  };
+
+  /** The parameters a signature covers, as the SDK signs them. */
+  const signedParams = (form: URLSearchParams): Record<string, string | string[]> => {
+    const signable: Record<string, string | string[]> = {};
+    for (const [k, v] of form) {
+      if (k === 'file' || k === 'api_key' || k === 'signature') continue;
+      if (k.endsWith('[]')) signable[k.slice(0, -2)] = [...(signable[k.slice(0, -2)] ?? []), v];
+      else signable[k] = v;
+    }
+    return signable;
+  };
+
+  /** Decode a `context` value; a string says why Cloudinary would refuse it. */
+  const decodeContext = (encoded: string): Record<string, string> | string => {
+    const pairs = encoded.split(/(?<!\\)\|/);
+    if (pairs.length > 1000) return 'Too many context keys';
+    const custom: Record<string, string> = {};
+    for (const pair of pairs) {
+      const [key, ...rest] = pair.split(/(?<!\\)=/);
+      const value = rest.join('=').replace(/\\([=|])/g, '$1');
+      if (!key || rest.length === 0 || value === '') return 'Context keys and values cannot be empty';
+      if (value.length > 1024) return 'Context values are limited to 1024 characters';
+      custom[key] = value;
+    }
+    return custom;
   };
 
   /** Decode a URL path tail with literal `/` separators; `null` for an encoded `%2F`. */
@@ -106,17 +149,14 @@ const createMockCloudinary = () => {
     // ---- Signed upload --------------------------------------------------
     if (rest === '/image/upload' && method === 'POST') {
       const form = new URLSearchParams(body);
-      // Reconstruct the signable subset and verify the signature client-side.
-      const signable: Record<string, string> = {};
-      for (const [k, v] of form) {
-        if (k === 'file' || k === 'api_key' || k === 'signature') continue;
-        signable[k] = v;
-      }
-      const expected = await signParams(signable, API_SECRET);
+      const expected = await signParams(signedParams(form), API_SECRET);
       if (expected !== form.get('signature')) return apiError(401, 'invalid signature');
       const publicId = form.get('public_id')!;
       const overwrite = form.get('overwrite') !== 'false';
       if (resources.has(publicId) && !overwrite) return apiError(400, 'Resource already exists');
+      const contextParam = form.get('context');
+      const custom = contextParam === null ? undefined : decodeContext(contextParam);
+      if (typeof custom === 'string') return apiError(400, custom);
       const file = form.get('file') ?? '';
       const dataPayload = file.startsWith('data:') ? file.slice(file.indexOf(',') + 1) : file;
       versionCounter += 1;
@@ -131,6 +171,7 @@ const createMockCloudinary = () => {
         height: 100,
         created_at: new Date().toISOString(),
         etag: `etag-${versionCounter}`,
+        ...(custom === undefined ? {} : { context: { custom } }),
       };
       resources.set(publicId, resource);
       // In fixed folder mode an upload whose public_id contains `/` creates the ancestor folders.
@@ -139,12 +180,39 @@ const createMockCloudinary = () => {
       return json(resource);
     }
 
+    // ---- Signed: contextual metadata ----------------------------------
+    if (rest === '/image/context' && method === 'POST') {
+      const form = new URLSearchParams(body);
+      const expected = await signParams(signedParams(form), API_SECRET);
+      if (expected !== form.get('signature')) return apiError(401, 'invalid signature');
+      const ids = form.getAll('public_ids[]');
+      if (ids.length === 0) return apiError(400, 'Must specify public_ids');
+      const command = form.get('command');
+      const updated = ids.filter(id => resources.has(id));
+      if (command === 'remove_all') {
+        for (const id of updated) delete resources.get(id)!.context;
+        return json({ public_ids: updated });
+      }
+      if (command !== 'add') return apiError(400, `Unknown command ${command}`);
+      const custom = decodeContext(form.get('context') ?? '');
+      if (typeof custom === 'string') return apiError(400, custom);
+      for (const id of updated) {
+        const resource = resources.get(id)!;
+        const merged = { ...resource.context?.custom, ...custom };
+        if (Object.keys(merged).length > 1000) return apiError(400, 'Too many context keys');
+        resource.context = { custom: merged };
+      }
+      return json({ public_ids: updated });
+    }
+
     // ---- Admin: list resources / bulk delete ---------------------------
     if (rest === '/resources/image/upload' && method === 'GET') {
       const prefix = url.searchParams.get('prefix') ?? '';
+      const withContext = url.searchParams.get('context') === 'true';
       const matched = [...resources.values()]
         .filter(r => r.public_id.startsWith(prefix))
-        .sort((a, b) => (a.public_id < b.public_id ? -1 : 1));
+        .sort((a, b) => (a.public_id < b.public_id ? -1 : 1))
+        .map(({ context, ...r }) => (withContext && context ? { ...r, context } : r));
       const paged = paginate(matched, url);
       if (paged instanceof Response) return paged;
       return json({ resources: paged.page, next_cursor: paged.next_cursor });
@@ -233,8 +301,6 @@ const intercept = (respond: (method: string, url: URL) => Response | undefined):
 runAssetsRepositoryContract({
   name: 'CloudinaryAssetsRepository (in-memory Cloudinary)',
   makeRepo: () => repoOn(createMockCloudinary().fetch),
-  // updateAsset fails with NotImplementedError; see its tests below.
-  skip: ['updateAsset'],
 });
 
 /** Store a resource (and its folders) directly, bypassing the API. */
@@ -281,6 +347,12 @@ describe('signParams', () => {
     const a = await signParams({ b: 'x', a: 'y' }, 'k');
     const b = await signParams({ a: 'y', b: 'x' }, 'k');
     expect(a).toBe(b);
+  });
+
+  it('signs `&` in a value as `%26` and an array as its items joined by `,`, as the SDK does', async () => {
+    const sha1 = (s: string) => createHash('sha1').update(s, 'utf8').digest('hex');
+    expect(await signParams({ context: 'alt=a&b', public_ids: ['x', 'y'], timestamp: 1 }, 'k'))
+      .toBe(sha1('context=alt=a%26b&public_ids=x,y&timestamp=1k'));
   });
 });
 
@@ -412,15 +484,120 @@ describe('CloudinaryAssetsRepository lookups and updates', () => {
 
     await expect(ContentiaTask.runPromise(repo.getResource('photo'))).rejects.toBeInstanceOf(ServiceUnavailableError);
   });
+});
 
-  it('updateAsset fails with NotImplementedError without sending a request', async () => {
+describe('CloudinaryAssetsRepository updateAsset', () => {
+  const contextRequests = () => mock.requests.filter(r => r.url.pathname.endsWith('/image/context'));
+  const customMetadataOf = (asset: { content: Record<string, unknown> }) => asset.content['customMetadata'];
+
+  it('createAsset stores customMetadata as contextual metadata', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(
+      repo.createAsset({ key: 'photo', content: samplePng(), mimeType: 'image/png', customMetadata: { alt: 'a' } }),
+    );
+    expect(mock.resources.get('photo')?.context).toEqual({ custom: { alt: 'a' } });
+    expect(customMetadataOf(await ContentiaTask.runPromise(repo.getAsset('photo')))).toEqual({ alt: 'a' });
+  });
+
+  it('replaces the contextual metadata, and the update reads back', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(
+      repo.createAsset({
+        key: 'photo',
+        content: samplePng(),
+        mimeType: 'image/png',
+        customMetadata: { alt: 'old', caption: 'gone' },
+      }),
+    );
+
+    const updated = await ContentiaTask.runPromise(
+      repo.updateAsset({ key: 'photo', customMetadata: { alt: 'new', credit: 'me' } }),
+    );
+    expect(customMetadataOf(updated)).toEqual({ alt: 'new', credit: 'me' });
+    expect(customMetadataOf(await ContentiaTask.runPromise(repo.getAsset('photo')))).toEqual({
+      alt: 'new',
+      credit: 'me',
+    });
+    // Cleared first, so a merging `add` can't keep `caption`.
+    expect(contextRequests().map(r => new URLSearchParams(r.body).get('command'))).toEqual(['remove_all', 'add']);
+  });
+
+  it('an empty customMetadata clears the contextual metadata with remove_all alone', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(
+      repo.createAsset({ key: 'photo', content: samplePng(), mimeType: 'image/png', customMetadata: { alt: 'a' } }),
+    );
+    const updated = await ContentiaTask.runPromise(repo.updateAsset({ key: 'photo', customMetadata: {} }));
+    expect(customMetadataOf(updated)).toEqual({});
+    expect(mock.resources.get('photo')?.context).toBeUndefined();
+    expect(contextRequests()).toHaveLength(1);
+  });
+
+  it('round-trips `=` and `|` in values through the documented escaping', async () => {
+    seedResource('photo');
+    const updated = await ContentiaTask.runPromise(
+      makeRepo().updateAsset({ key: 'photo', customMetadata: { alt: 'a=b|c', note: 'x & y' } }),
+    );
+    expect(customMetadataOf(updated)).toEqual({ alt: 'a=b|c', note: 'x & y' });
+  });
+
+  it('listResources returns the contextual metadata of each asset', async () => {
+    seedResource('photos/hero');
+    await ContentiaTask.runPromise(makeRepo().updateAsset({ key: 'photos/hero', customMetadata: { alt: 'hero' } }));
+    const collected = await ContentiaStream.runPromiseCollect(
+      makeRepo().listResources('photos', { pagination: { offset: 0, limit: 10 }, depth: 1 }),
+    );
+    expect(customMetadataOf(collected.data[0] as never)).toEqual({ alt: 'hero' });
+  });
+
+  it('an update without customMetadata changes nothing', async () => {
+    seedResource('photo');
+    const updated = await ContentiaTask.runPromise(makeRepo().updateAsset({ key: 'photo' }));
+    expect(updated.key).toBe('photo');
+    expect(contextRequests()).toHaveLength(0);
+  });
+
+  it('fails with BadRequestError for mimeType or cacheControl, which Cloudinary keeps no setting for, and sends nothing', async () => {
     seedResource('photo');
     const before = mock.requests.length;
-
-    await expect(
-      ContentiaTask.runPromise(makeRepo().updateAsset({ key: 'photo', customMetadata: { alt: 'x' } })),
-    ).rejects.toBeInstanceOf(NotImplementedError);
+    for (const update of [{ mimeType: 'image/webp' }, { cacheControl: 'no-store' }]) {
+      await expect(
+        ContentiaTask.runPromise(makeRepo().updateAsset({ key: 'photo', customMetadata: { alt: 'x' }, ...update })),
+      ).rejects.toMatchObject({ code: BadRequestError.CODE });
+    }
     expect(mock.requests.length).toBe(before);
+  });
+
+  it('fails with InvalidData for metadata Cloudinary would refuse, and sends nothing', async () => {
+    seedResource('photo');
+    const before = mock.requests.length;
+    const invalid: Array<Record<string, string>> = [{ alt: '' }, { 'a|b': 'x' }, { alt: 'x'.repeat(1025) }, {
+      alt: 'tab\there',
+    }];
+    for (const customMetadata of invalid) {
+      await expect(ContentiaTask.runPromise(makeRepo().updateAsset({ key: 'photo', customMetadata })))
+        .rejects.toMatchObject({ code: InvalidData.CODE });
+    }
+    expect(mock.requests.length).toBe(before);
+  });
+
+  it('fails with NotFoundError for a missing asset without touching its context', async () => {
+    await expect(
+      ContentiaTask.runPromise(makeRepo().updateAsset({ key: 'missing', customMetadata: { alt: 'x' } })),
+    ).rejects.toMatchObject({ code: NotFoundError.CODE });
+    expect(contextRequests()).toHaveLength(0);
+  });
+
+  it('fails with InternalError when the read-back differs from the update', async () => {
+    seedResource('photo');
+    let reads = 0;
+    const repo = repoOn(intercept((method, url) => {
+      if (method !== 'GET' || !url.pathname.endsWith('/resources/image/upload/photo')) return undefined;
+      if (++reads < 2) return undefined;
+      return new Response(JSON.stringify({ ...mock.resources.get('photo'), context: { custom: { alt: 'other' } } }));
+    }));
+    await expect(ContentiaTask.runPromise(repo.updateAsset({ key: 'photo', customMetadata: { alt: 'x' } })))
+      .rejects.toMatchObject({ code: InternalError.CODE });
   });
 });
 

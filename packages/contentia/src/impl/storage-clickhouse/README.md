@@ -35,12 +35,13 @@ await repo.removeAtoms(['notes/hello']).collect();
 
 ### `ClickHouseDataSource` options
 
-| Option     | Default                 | Description                                              |
-| ---------- | ----------------------- | -------------------------------------------------------- |
-| `url`      | `http://localhost:8123` | HTTP interface base URL.                                 |
-| `database` | `default`               | Sent as the `database` URL parameter on every statement. |
-| `auth`     | none                    | See [Auth](#auth).                                       |
-| `fetch`    | `globalThis.fetch`      | Custom `fetch`, for tests and non-standard runtimes.     |
+| Option     | Default                 | Description                                                                                                 |
+| ---------- | ----------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `url`      | `http://localhost:8123` | HTTP interface base URL.                                                                                    |
+| `database` | `default`               | Sent as the `database` URL parameter on every statement.                                                    |
+| `settings` | none                    | ClickHouse settings sent as URL parameters on every statement, e.g. `{ select_sequential_consistency: 1 }`. |
+| `auth`     | none                    | See [Auth](#auth).                                                                                          |
+| `fetch`    | `globalThis.fetch`      | Custom `fetch`, for tests and non-standard runtimes.                                                        |
 
 ### `ClickHouseStorageRepository` options
 
@@ -78,6 +79,7 @@ CREATE TABLE contentia_storage (
   parent     String,
   name       String,
   type       LowCardinality(String),
+  rowId      String DEFAULT '',
   extension  String DEFAULT '',
   content    String DEFAULT '',
   version    UInt64 DEFAULT toUnixTimestamp64Milli(now64()),
@@ -85,27 +87,32 @@ CREATE TABLE contentia_storage (
   updatedAt  String DEFAULT toString(now64())
 ) ENGINE = ReplacingMergeTree(version)
 PRIMARY KEY (type, parent, name)
-ORDER BY (type, parent, name);
+ORDER BY (type, parent, name, rowId);
 ```
 
 `ReplacingMergeTree(version)` keeps, per `ORDER BY` key, the row with the highest `version`. The
 repository writes `Date.now()` for a new row and, for a write to an existing one, the larger of
 `Date.now()` and the current version plus one, so every write gets a higher version.
 
+`rowId` is a fresh random id for every created object, kept by its updates, and `''` for every
+folder row. It is in the `ORDER BY` key so that two creates of one key stay two rows, which a create
+needs to see to detect the other (see [Concurrent writes](#concurrent-writes)); updates of an
+object, and two writers creating the same folder, still fold into one row.
+
 `DELETE FROM … SETTINGS lightweight_deletes_sync = 2` needs ClickHouse 24.4 or later.
 
 ## Operation mapping
 
-| Contentia operation         | ClickHouse                                                                                                    |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `getObject(key)`            | `SELECT … FROM table FINAL WHERE type = 'file' AND parent = {parent:String} AND name = {name:String} LIMIT 1` |
-| `createObject(key, …)`      | 1 × probe + 1 × folder lookup + 1 × `INSERT INTO table FORMAT JSONEachRow` (NDJSON body) + readback           |
-| `updateObject(key, …)`      | 1 × probe + 1 × `INSERT` of the row with a higher `version` + readback                                        |
-| `createOrUpdateObject`      | `updateObject` when the object exists, `createObject` otherwise                                               |
-| `createFolder(key)`         | 1 × folder lookup + 1 × `INSERT` of the missing `folder` rows + readback                                      |
-| `removeAtoms([k₁…kₙ])`      | probes per key + 1 × `DELETE FROM table WHERE (type, path) IN (…) SETTINGS lightweight_deletes_sync = 2`      |
-| `listAtomSummaries(folder)` | `SELECT … FROM table FINAL WHERE parent = {parent:String} ORDER BY type, name LIMIT … OFFSET …` per level     |
-| `getCapabilities()`         | no I/O                                                                                                        |
+| Contentia operation         | ClickHouse                                                                                                                              |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `getObject(key)`            | `SELECT … FROM table FINAL WHERE type = 'file' AND parent = {parent:String} AND name = {name:String} ORDER BY createdAt, rowId LIMIT 1` |
+| `createObject(key, …)`      | 1 × probe + 1 × folder lookup + 1 × `INSERT INTO table FORMAT JSONEachRow` (NDJSON body) + 1 × `SELECT rowId` of the key's live rows    |
+| `updateObject(key, …)`      | 1 × probe + 1 × `INSERT` of the row with a higher `version` + readback                                                                  |
+| `createOrUpdateObject`      | `updateObject` when the object exists, `createObject` otherwise                                                                         |
+| `createFolder(key)`         | 1 × folder lookup + 1 × `INSERT` of the missing `folder` rows + readback                                                                |
+| `removeAtoms([k₁…kₙ])`      | probes per key + 1 × `DELETE FROM table WHERE (type, parent, name) IN (…) SETTINGS lightweight_deletes_sync = 2`                        |
+| `listAtomSummaries(folder)` | `SELECT … FROM table FINAL WHERE parent = {parent:String} ORDER BY type, name, rowId LIMIT … OFFSET …` per level                        |
+| `getCapabilities()`         | no I/O                                                                                                                                  |
 
 SQL travels in the `query` URL parameter and `INSERT` rows travel in the body as NDJSON
 (`FORMAT JSONEachRow`). Reads ask for `JSONEachRow` too. `parseNdjson` and `serializeNdjson` are
@@ -122,15 +129,10 @@ exported for code that talks to the same tables directly.
   with `lightweight_deletes_sync = 2`, so the rows are gone on every replica when the call returns.
   Storage is reclaimed on a later background merge. A folder with something inside it is skipped
   with a recoverable `ForbiddenError`, the root likewise, and a missing key with a recoverable
-  `NotFoundError`. If the `DELETE` fails, every key in it is skipped with that error. The emptiness
-  check and the `DELETE` are separate statements, so an object created inside a folder in between is
-  left without its folder row.
+  `NotFoundError`. If the `DELETE` fails, every key in it is skipped with that error. An object's
+  `DELETE` takes every row of the key, whatever its extension or `rowId`.
 - **Revisions.** `metadata.revisionId` is the row's `version`. `updateObject` with a
-  `metadata.revisionId` that isn't the current version fails with `VersionMismatchError`. ClickHouse
-  has no compare-and-set, so the check and the `INSERT` are separate statements: two concurrent
-  updates from the same revision can both pass, and the higher `version` wins. Likewise there is no
-  unique constraint: `createObject` checks for an existing object first, but two concurrent creates
-  both succeed.
+  `metadata.revisionId` that isn't the current version fails with `VersionMismatchError`.
 - **`UInt64` values.** `version` is read whether the server writes 64-bit integers as JSON numbers
   or as strings (`output_format_json_quote_64bit_integers`).
 - **Listings page.** Each folder level is read in pages of 1000 rows until a page comes back empty,
@@ -146,3 +148,39 @@ exported for code that talks to the same tables directly.
   with `InvalidData`. Only an empty result is a `NotFoundError`.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full listing. Cursor
   pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value         | Why                                                                                                                                                                                                                                                                                       |
+| ------------ | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced`    | ClickHouse has no unique constraint, so `createObject` inserts, then verifies (below). Of two racing creates of one key at most one succeeds; both may fail.                                                                                                                              |
+| `ifVersion`  | `best-effort` | ClickHouse has no compare-and-set. `updateObject` checks the version, then inserts a newer row, in two statements: two updates from the same revision can both pass, and the higher `version` wins. A merge drops the replaced version, so a lost race can't be undone afterwards either. |
+| `ifEmpty`    | `best-effort` | A lightweight `DELETE` can't be made conditional on rows inserted while it runs. The emptiness check and the `DELETE` are separate statements, so an object created inside the folder in between is left without its folder row.                                                          |
+
+**Insert, then verify.** Each create inserts its object row with a fresh `rowId`. Once ClickHouse
+acknowledges the `INSERT`, the create reads the `rowId` of every live row for the key. If any row
+other than its own is there, it deletes its own row (by `rowId`) and fails with
+`EntryAlreadyExistsError`. Two creates can't both succeed: whichever reads second sees the other's
+row, because that row was acknowledged before its own `INSERT`, and so before its read. While both
+rows are live, every reader picks the one with the earliest `createdAt`, then the lowest `rowId`,
+and a listing shows the key once. If deleting its own row fails, the create still fails with
+`EntryAlreadyExistsError`, with the delete's error as its cause, and the row stays until
+`removeAtoms` removes the key. A create that doesn't find its own row in the read fails with
+`InternalError` instead of guessing, and removes the row.
+
+This holds when a read sees every `INSERT` acknowledged before it began:
+
+- **One server, `MergeTree` family:** it does. With `async_insert` on (the default on recent
+  versions), keep `wait_for_async_insert = 1`, its default, so the `INSERT` is only acknowledged
+  once its rows are in the table.
+- **`ReplicatedMergeTree`:** set `insert_quorum` (to `'auto'` or the number of replicas),
+  `insert_quorum_parallel = 0` and `select_sequential_consistency = 1`. Without
+  `insert_quorum_parallel = 0`, `select_sequential_consistency` has no effect. With it, a second
+  `INSERT` into the table fails while the previous one is still reaching its quorum.
+- **`SharedMergeTree` (ClickHouse Cloud):** inserts are quorum inserts already. Set
+  `select_sequential_consistency = 1`, because the HTTP endpoint can send the read to another
+  replica than the `INSERT`.
+
+Set these in the user's settings profile, or pass them to `ClickHouseDataSource` as `settings`.

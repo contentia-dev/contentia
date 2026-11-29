@@ -22,6 +22,9 @@ import { MongoStorageRepository } from '../mongodb-storage-repository.js';
 //
 // The aggregation pipeline evaluator handles $match, $sort, $project
 // (exclusion only), $limit and $skip.
+//
+// `onceBeforeWrite` runs a hook just before a write is applied, so a test can
+// land a concurrent write between the repository's check and its write.
 // ---------------------------------------------------------------------------
 
 type Predicate = (doc: StorageDoc) => boolean;
@@ -85,11 +88,33 @@ const evaluatePipeline = (docs: StorageDoc[], pipeline: PipelineStage[]): Storag
   return working;
 };
 
+/** A write the fake is about to apply. */
+export type MongoWrite =
+  | { readonly op: 'insertOne', readonly doc: StorageDoc }
+  | { readonly op: 'replaceOne', readonly filter: Filter, readonly doc: StorageDoc }
+  | { readonly op: 'deleteMany', readonly filter: Filter };
+
 export class InMemoryMongoCollection implements MongoCollectionLike<StorageDoc> {
   /** Documents keyed by `_id`. */
   readonly store = new Map<string, StorageDoc>();
   /** How many times each method was called. */
   readonly calls = { findOne: 0, insertOne: 0, replaceOne: 0, deleteMany: 0, countDocuments: 0, aggregate: 0 };
+  private readonly writeHooks: Array<{ when: (write: MongoWrite) => boolean, run: () => void }> = [];
+
+  /**
+   * Run `run` once, just before the first write that `when` accepts is applied. A change it makes
+   * to `store` lands between the repository's check and its write, as a concurrent writer's would.
+   */
+  onceBeforeWrite(when: (write: MongoWrite) => boolean, run: () => void): void {
+    this.writeHooks.push({ when, run });
+  }
+
+  private beforeWrite(write: MongoWrite): void {
+    const index = this.writeHooks.findIndex(hook => hook.when(write));
+    if (index === -1) return;
+    const [hook] = this.writeHooks.splice(index, 1);
+    hook!.run();
+  }
 
   async findOne(filter: Filter): Promise<StorageDoc | null> {
     this.calls.findOne += 1;
@@ -100,6 +125,7 @@ export class InMemoryMongoCollection implements MongoCollectionLike<StorageDoc> 
 
   async insertOne(doc: StorageDoc) {
     this.calls.insertOne += 1;
+    this.beforeWrite({ op: 'insertOne', doc });
     if (this.store.has(doc._id)) {
       const err = Object.assign(new Error(`E11000 duplicate key error: ${doc._id}`), { code: 11000 });
       throw err;
@@ -110,6 +136,7 @@ export class InMemoryMongoCollection implements MongoCollectionLike<StorageDoc> 
 
   async replaceOne(filter: Filter, doc: StorageDoc, options?: { upsert?: boolean }) {
     this.calls.replaceOne += 1;
+    this.beforeWrite({ op: 'replaceOne', filter, doc });
     const pred = makeFilterPredicate(filter);
     let matched = 0;
     for (const [id, d] of this.store) {
@@ -128,6 +155,7 @@ export class InMemoryMongoCollection implements MongoCollectionLike<StorageDoc> 
 
   async deleteMany(filter: Filter) {
     this.calls.deleteMany += 1;
+    this.beforeWrite({ op: 'deleteMany', filter });
     const pred = makeFilterPredicate(filter);
     let deletedCount = 0;
     for (const [id, doc] of [...this.store]) {

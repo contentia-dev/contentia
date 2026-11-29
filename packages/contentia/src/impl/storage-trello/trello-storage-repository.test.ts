@@ -4,6 +4,7 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
@@ -160,6 +161,24 @@ describe('TrelloStorageRepository', () => {
     );
     expect(error).toBeInstanceOf(VersionMismatchError);
     expect([...mock.cards.values()].find(c => c.name === 'x.md')?.desc).toBe('b');
+  });
+
+  it('declares every write precondition best-effort', async () => {
+    expect((await makeRepo().getCapabilities()).writePreconditions).toMatchObject({
+      ifAbsent: 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'best-effort',
+    });
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { a: 1 }, metadata: { extension: 'json' } }),
+    );
+    const card = [...mock.cards.values()].find(c => c.name === 'x.json')!;
+    mock.cards.set(card.id, { ...card, desc: '{not json' });
+    expect(await failureOf(ContentiaTask.runPromise(repo.getObject('notes/x')))).toBeInstanceOf(InvalidData);
   });
 
   it('createObject rejects duplicates via the resolveFile probe', async () => {

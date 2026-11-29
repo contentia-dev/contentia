@@ -44,27 +44,30 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const makeRepo = (overrides: { tableName?: string, json?: boolean } = {}) =>
+const jsonSerializer = {
+  format: { mediaType: 'application/json' } as never,
+  serializeDocumentFileContents: async (content: unknown) => JSON.stringify(content),
+  deserializeDocumentFileContents: async (raw: string) => JSON.parse(raw),
+};
+
+const mdSerializer = {
+  format: { mediaType: 'text/markdown' } as never,
+  serializeDocumentFileContents: async (content: unknown) => String((content as { body?: string }).body ?? ''),
+  deserializeDocumentFileContents: async (raw: string) => ({ body: raw }),
+};
+
+/** A repository on `mock`: `.md` only by default, `.json` only with `json`, both with `mdAndJson`. */
+const makeRepo = (overrides: { tableName?: string, json?: boolean, mdAndJson?: boolean } = {}) =>
   new PostgrestStorageRepository({
     url: MOCK_POSTGREST_URL,
     tableName: overrides.tableName ?? MOCK_POSTGREST_TABLE,
     auth: { anonKey: MOCK_POSTGREST_ANON_KEY },
     fetch: mock.fetch,
-    serializerRegistry: overrides.json
-      ? {
-        json: {
-          format: { mediaType: 'application/json' } as never,
-          serializeDocumentFileContents: async content => JSON.stringify(content),
-          deserializeDocumentFileContents: async raw => JSON.parse(raw),
-        },
-      }
-      : {
-        md: {
-          format: { mediaType: 'text/markdown' } as never,
-          serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
-          deserializeDocumentFileContents: async raw => ({ body: raw }),
-        },
-      },
+    serializerRegistry: overrides.mdAndJson
+      ? { md: mdSerializer, json: jsonSerializer }
+      : overrides.json
+      ? { json: jsonSerializer }
+      : { md: mdSerializer },
     defaultFileExtension: overrides.json ? 'json' : 'md',
   });
 
@@ -85,6 +88,23 @@ const create = (repo: PostgrestStorageRepository, key: string, body: string) =>
 
 const requestsOf = (method: string) => mock.requests.filter(r => r.method === method);
 
+/**
+ * Another writer commits `write` once, just before the first `method`
+ * request reaches the table: after the repository's lookup, before its
+ * write. Each PostgREST request is one transaction, so a concurrent write
+ * lands before or after it, never inside it.
+ */
+const raceBefore = (method: string, write: () => void): void => {
+  let done = false;
+  mock.setBefore(request => {
+    if (!done && request.method === method) {
+      done = true;
+      write();
+    }
+    return undefined;
+  });
+};
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -97,16 +117,16 @@ describe('PostgrestStorageRepository CRUD', () => {
     expect(created.key).toBe('hello');
     expect(created.content).toEqual({ body: 'hi' });
     expect(created.metadata?.extension).toBe('md');
-    expect(mock.rows.get('hello')?.Content).toBe('hi');
+    expect(mock.file('hello')?.Content).toBe('hi');
 
     const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'updated' } }));
     expect(updated.content).toEqual({ body: 'updated' });
-    expect(mock.rows.get('hello')?.Content).toBe('updated');
+    expect(mock.file('hello')?.Content).toBe('updated');
 
     const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['hello']));
     expect(removed.data).toEqual(['hello']);
     expect(removed.done).toEqual({ removed: 1, skipped: 0 });
-    expect(mock.rows.has('hello')).toBe(false);
+    expect(mock.file('hello')).toBeUndefined();
   });
 
   it('rejects a duplicate createObject for the same key', async () => {
@@ -121,7 +141,7 @@ describe('PostgrestStorageRepository CRUD', () => {
 
     const folders = [...mock.rows.values()].filter(r => r.Type === 'folder').map(r => r.Path).sort();
     expect(folders).toEqual(['a', 'a/b']);
-    expect(mock.rows.get('a/b/c')?.Content).toBe('deep');
+    expect(mock.file('a/b/c')?.Content).toBe('deep');
   });
 });
 
@@ -168,7 +188,7 @@ describe('PostgrestStorageRepository removeAtoms uses one IN-list DELETE', () =>
     const repo = makeRepo();
     await create(repo, 'gone', 'x');
     mock.setBefore(request => {
-      if (request.method === 'DELETE') mock.rows.delete('gone');
+      if (request.method === 'DELETE') mock.drop('file', 'gone');
       return undefined;
     });
 
@@ -193,7 +213,7 @@ describe('PostgrestStorageRepository row-level security', () => {
 
     const error = await failureOf(repo.updateObject({ key: 'locked', content: { body: 'changed' } }));
     expect(error).toBeInstanceOf(ForbiddenError);
-    expect(mock.rows.get('locked')?.Content).toBe('original');
+    expect(mock.file('locked')?.Content).toBe('original');
   });
 
   it('removeAtoms reports a row RLS kept as skipped with ForbiddenError', async () => {
@@ -207,7 +227,7 @@ describe('PostgrestStorageRepository row-level security', () => {
     expect(removed.done).toEqual({ removed: 1, skipped: 1 });
     expect(removed.recoverableErrors).toHaveLength(1);
     expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
-    expect(mock.rows.has('locked')).toBe(true);
+    expect(mock.file('locked')).toBeDefined();
   });
 
   it('createObject fails with ForbiddenError when RLS rejects the INSERT', async () => {
@@ -232,7 +252,7 @@ describe('PostgrestStorageRepository revisions', () => {
       }),
     );
     expect(error).toBeInstanceOf(VersionMismatchError);
-    expect(mock.rows.get('doc')?.Content).toBe('v2');
+    expect(mock.file('doc')?.Content).toBe('v2');
   });
 
   it('accepts an update against the current revisionId and reports a new one', async () => {
@@ -264,19 +284,50 @@ describe('PostgrestStorageRepository revisions', () => {
     expect(new Set(revisions).size).toBe(3);
   });
 
-  it('fails with VersionMismatchError when another writer changes the row between the read and the PATCH', async () => {
+  it('retries a blind update when another writer changes the row between the read and the PATCH', async () => {
     const repo = makeRepo();
-    const created = await create(repo, 'doc', 'v1');
+    await create(repo, 'doc', 'v1');
     let interfered = false;
     mock.setBefore(request => {
       if (request.method === 'PATCH' && !interfered) {
         interfered = true;
-        const row = mock.rows.get('doc')!;
-        mock.rows.set('doc', { ...row, Content: 'theirs', updated_at: '2030-01-01T00:00:00+00:00' });
+        mock.put({ ...mock.file('doc')!, Content: 'theirs', updated_at: '2030-01-01T00:00:00+00:00' });
       }
       return undefined;
     });
 
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'doc', content: { body: 'mine' } }));
+    expect(updated.content).toEqual({ body: 'mine' });
+    expect(updated.metadata?.revisionId).not.toBe('2030-01-01T00:00:00+00:00');
+    expect(mock.file('doc')?.Content).toBe('mine');
+  });
+});
+
+describe('PostgrestStorageRepository concurrent writers', () => {
+  it('ifAbsent: a create of the key with another extension, between lookup and INSERT, wins', async () => {
+    raceBefore('POST', () => {
+      mock.put({ Parent: '', Name: 'notes', Path: 'notes', Type: 'folder' });
+      mock.put({
+        Parent: 'notes',
+        Name: 'race.json',
+        Path: 'notes/race',
+        Type: 'file',
+        Extension: 'json',
+        Content: '"theirs"',
+      });
+    });
+    const repo = makeRepo({ mdAndJson: true });
+    const error = await failureOf(repo.createObject({ key: 'notes/race', content: { body: 'mine' } }));
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+    expect(mock.file('notes/race')).toMatchObject({ Name: 'race.json', Content: '"theirs"' });
+  });
+
+  it('ifVersion: an update between the read and the PATCH makes the stale update fail', async () => {
+    const repo = makeRepo();
+    const created = await create(repo, 'doc', 'v1');
+    raceBefore('PATCH', () => {
+      mock.put({ ...mock.file('doc')!, Content: 'theirs', updated_at: '2030-01-01T00:00:00+00:00' });
+    });
     const error = await failureOf(
       repo.updateObject({
         key: 'doc',
@@ -285,26 +336,69 @@ describe('PostgrestStorageRepository revisions', () => {
       }),
     );
     expect(error).toBeInstanceOf(VersionMismatchError);
-    expect(mock.rows.get('doc')?.Content).toBe('theirs');
+    expect(mock.file('doc')?.Content).toBe('theirs');
   });
 
-  it('retries a blind update when another writer changes the row between the read and the PATCH', async () => {
+  it('ifEmpty: an object created in a folder between the lookup and the DELETE keeps the folder', async () => {
     const repo = makeRepo();
-    await create(repo, 'doc', 'v1');
-    let interfered = false;
-    mock.setBefore(request => {
-      if (request.method === 'PATCH' && !interfered) {
-        interfered = true;
-        const row = mock.rows.get('doc')!;
-        mock.rows.set('doc', { ...row, Content: 'theirs', updated_at: '2030-01-01T00:00:00+00:00' });
-      }
-      return undefined;
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'box' }));
+    raceBefore('DELETE', () => {
+      mock.put({ Parent: 'box', Name: 'late.md', Path: 'box/late', Type: 'file', Extension: 'md', Content: 'x' });
     });
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['box']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(mock.folder('box')).toBeDefined();
+    expect(mock.file('box/late')).toBeDefined();
+  });
 
-    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'doc', content: { body: 'mine' } }));
-    expect(updated.content).toEqual({ body: 'mine' });
-    expect(updated.metadata?.revisionId).not.toBe('2030-01-01T00:00:00+00:00');
-    expect(mock.rows.get('doc')?.Content).toBe('mine');
+  it("ifEmpty: a folder removed between createObject's lookup and its INSERT is inserted again", async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'box' }));
+    raceBefore('POST', () => mock.drop('folder', 'box'));
+    await create(repo, 'box/a', 'x');
+    expect(mock.folder('box')).toBeDefined();
+    expect(mock.file('box/a')?.Content).toBe('x');
+  });
+
+  it('retries an INSERT that the foreign key failed because a folder above went away during it', async () => {
+    const repo = makeRepo();
+    let failed = false;
+    mock.setBefore(request => {
+      if (request.method !== 'POST' || failed) return undefined;
+      failed = true;
+      return new Response(JSON.stringify({ code: '23503', message: 'violates foreign key constraint' }), {
+        status: 409,
+      });
+    });
+    await create(repo, 'box/a', 'x');
+    expect(requestsOf('POST')).toHaveLength(2);
+    expect(mock.file('box/a')?.Content).toBe('x');
+  });
+});
+
+describe('PostgrestStorageRepository objects and folders with the same key', () => {
+  it('keeps an object and a folder at one key apart', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'shared' }));
+    await create(repo, 'shared', 'object');
+
+    const top = await ContentiaStream.runPromiseCollect(repo.listAtomSummaries('', { depth: 1, pagination: PAGE }));
+    expect(top.data).toHaveLength(2);
+    expect(top.data).toEqual(expect.arrayContaining([
+      { type: 'folder-summary', key: 'shared' },
+      { type: 'object-summary', key: 'shared' },
+    ]));
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'shared', content: { body: 'changed' } }));
+    expect(mock.file('shared')?.Content).toBe('changed');
+    expect(mock.folder('shared')?.Content).toBeNull();
+
+    // A key that is both resolves to the folder first; each removal takes one row.
+    expect((await ContentiaStream.runPromiseCollect(repo.removeAtoms(['shared']))).data).toEqual(['shared']);
+    expect(mock.folder('shared')).toBeUndefined();
+    expect(mock.file('shared')?.Content).toBe('changed');
+    expect((await ContentiaStream.runPromiseCollect(repo.removeAtoms(['shared']))).data).toEqual(['shared']);
+    expect(mock.file('shared')).toBeUndefined();
   });
 });
 
@@ -314,7 +408,7 @@ describe('PostgrestStorageRepository concurrent creates', () => {
     mock.setBefore(request => {
       if (request.method === 'POST' && !raced) {
         raced = true;
-        mock.rows.set(path, {
+        mock.put({
           id: 'other',
           Parent: '',
           Name: `${path}.md`,
@@ -334,7 +428,7 @@ describe('PostgrestStorageRepository concurrent creates', () => {
     raceOnInsert('race');
     const error = await failureOf(makeRepo().createObject({ key: 'race', content: { body: 'mine' } }));
     expect(error).toBeInstanceOf(EntryAlreadyExistsError);
-    expect(mock.rows.get('race')?.Content).toBe('theirs');
+    expect(mock.file('race')?.Content).toBe('theirs');
   });
 
   it('createOrUpdateObject updates instead when it loses the race', async () => {
@@ -343,7 +437,7 @@ describe('PostgrestStorageRepository concurrent creates', () => {
       makeRepo().createOrUpdateObject({ key: 'race', content: { body: 'mine' } }),
     );
     expect(written.content).toEqual({ body: 'mine' });
-    expect(mock.rows.get('race')?.Content).toBe('mine');
+    expect(mock.file('race')?.Content).toBe('mine');
   });
 });
 
@@ -390,12 +484,12 @@ describe('PostgrestStorageRepository listing', () => {
     );
     expect(collected.data.map(s => s.key)).toEqual(keys);
     expect(collected.done.total).toBe(8);
-    // Pages are ordered by the unique Path so they can't overlap.
+    // Pages are ordered by the unique (Path, Type) so they can't overlap.
     const pages = requestsOf('GET').filter(r =>
       r.url.searchParams.get('Parent') === 'eq.many' && r.url.searchParams.has('offset')
     );
     expect(pages.length).toBeGreaterThan(1);
-    expect(pages.every(r => r.url.searchParams.get('order') === 'Path.asc')).toBe(true);
+    expect(pages.every(r => r.url.searchParams.get('order') === 'Path.asc,Type.asc')).toBe(true);
   });
 });
 
@@ -433,7 +527,7 @@ describe('PostgrestStorageRepository errors', () => {
   it('stored content the serializer cannot parse is an InvalidData error', async () => {
     const repo = makeRepo({ json: true });
     await ContentiaTask.runPromise(repo.createObject({ key: 'doc', content: { ok: true } }));
-    mock.rows.set('doc', { ...mock.rows.get('doc')!, Content: '{not json' });
+    mock.put({ ...mock.file('doc')!, Content: '{not json' });
     expect(await failureOf(repo.getObject('doc'))).toBeInstanceOf(InvalidData);
   });
 });
@@ -456,7 +550,7 @@ describe('PostgrestStorageRepository folder semantics', () => {
     expect(attempt.done.skipped).toBe(1);
     expect(attempt.recoverableErrors).toHaveLength(1);
     expect(attempt.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
-    expect(mock.rows.get('notes')?.Type).toBe('folder');
+    expect(mock.folder('notes')?.Type).toBe('folder');
   });
 
   it('removes an empty folder', async () => {
@@ -465,7 +559,7 @@ describe('PostgrestStorageRepository folder semantics', () => {
 
     const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty']));
     expect(removed.done).toEqual({ removed: 1, skipped: 0 });
-    expect(mock.rows.has('empty')).toBe(false);
+    expect(mock.folder('empty')).toBeUndefined();
   });
 
   it('refuses to delete the storage root', async () => {

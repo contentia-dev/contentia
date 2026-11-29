@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto';
 
-import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError, ServiceUnavailableError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  InvalidData,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { beforeEach, describe, expect, it } from 'vitest';
 
@@ -178,6 +186,56 @@ describe('B2StorageRepository', () => {
     await create(repo, 'b', 'b');
     await create(repo, 'c', 'c');
     expect(fake.calls.get('b2_authorize_account')).toBe(1);
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    fake.seed('notes/broken.json', '{not json');
+    await expect(ContentiaTask.runPromise(makeRepo().getObject('notes/broken'))).rejects.toMatchObject({
+      code: InvalidData.CODE,
+    });
+  });
+});
+
+describe('B2StorageRepository write preconditions', () => {
+  it('declares every precondition best-effort: b2_upload_file has no conditional upload', async () => {
+    const { writePreconditions } = await ContentiaTask.runPromise(makeRepo().getCapabilities());
+    expect(writePreconditions).toMatchObject({
+      ifAbsent: 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'best-effort',
+    });
+  });
+
+  it('updateObject with a stale revisionId fails before uploading', async () => {
+    const repo = makeRepo();
+    const created = await create(repo, 'notes/x', 'v1');
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'v2' } }));
+    const uploads = fake.calls.get('upload');
+
+    await expect(
+      ContentiaTask.runPromise(
+        repo.updateObject({
+          key: 'notes/x',
+          content: { body: 'v3' },
+          metadata: { revisionId: created.metadata?.revisionId },
+        }),
+      ),
+    ).rejects.toMatchObject({ code: VersionMismatchError.CODE });
+    expect(fake.calls.get('upload')).toBe(uploads);
+    expect(fake.versions.get('notes/x.md')?.[0]?.content).toBe('v2');
+  });
+
+  it('updateObject with the current revisionId uploads a new version', async () => {
+    const repo = makeRepo();
+    const created = await create(repo, 'notes/x', 'v1');
+    const updated = await ContentiaTask.runPromise(
+      repo.updateObject({
+        key: 'notes/x',
+        content: { body: 'v2' },
+        metadata: { revisionId: created.metadata?.revisionId },
+      }),
+    );
+    expect(updated.content).toEqual({ body: 'v2' });
   });
 });
 

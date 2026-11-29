@@ -81,7 +81,6 @@ db._create('contentia_folders');
 db.contentia_files.ensureIndex({
   type: 'persistent',
   fields: ['type', 'parent', 'name'],
-  unique: true,
 });
 db.contentia_files.ensureIndex({
   type: 'persistent',
@@ -99,27 +98,25 @@ db.contentia_folders.ensureIndex({
 });
 ```
 
-A missing collection fails every call with `InternalError`, not `NotFoundError`.
-
-`createObject` checks for an existing object before it inserts. The `(type, parent, name)` unique
-index and the `_key` cover the race between two concurrent creates: the second insert fails with
-errorNum 1210 (`ERROR_ARANGO_UNIQUE_CONSTRAINT_VIOLATED`), which surfaces as
-`EntryAlreadyExistsError`.
+A missing collection fails every call with `InternalError`, not `NotFoundError`. The
+`(type, parent, name)` index makes extension-free key lookups an indexed read; uniqueness comes from
+`_key`, see [Concurrent writes](#concurrent-writes).
 
 ## `_key` encoding
 
 Arango `_key` values must match `[A-Za-z0-9_\-:.@()+,=;$!*'%]`, and `/` is reserved for `_id`
 (`collection/key`). The repository percent-encodes the path: every byte outside the allowed
 characters, plus `%` itself and `:` (reserved by SmartGraphs), is written as `%XX` in upper case
-hex. Two different paths never share a `_key`.
+hex. Two different paths never share a `_key`. An object's `_key` encodes its key without the
+extension, so a key holds one object whatever its extension; the `path` field keeps the extension.
 
-| Contentia path   | `_key`                   |
-| ---------------- | ------------------------ |
-| `notes/hello.md` | `notes%2Fhello.md`       |
-| `a/b/c/deep.md`  | `a%2Fb%2Fc%2Fdeep.md`    |
-| `a--b.md`        | `a--b.md`                |
-| `100%.md`        | `100%25.md`              |
-| `my notes/é.md`  | `my%20notes%2F%C3%A9.md` |
+| Contentia key | `_key`                |
+| ------------- | --------------------- |
+| `notes/hello` | `notes%2Fhello`       |
+| `a/b/c/deep`  | `a%2Fb%2Fc%2Fdeep`    |
+| `a--b`        | `a--b`                |
+| `100%`        | `100%25`              |
+| `my notes/é`  | `my%20notes%2F%C3%A9` |
 
 `pathToKey` and `keyToPath` are exported. ArangoDB caps a `_key` at 254 bytes; a path whose encoded
 form is longer fails with errorNum 1221 (`ERROR_ARANGO_DOCUMENT_KEY_BAD`), as `InternalError`.
@@ -166,6 +163,23 @@ AQL responses come back as a cursor envelope (`{ result, hasMore, id, … }`). W
   reads as "not found".
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full listing. Cursor
   pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+- **`ifAbsent`: `enforced`.** `createObject` is an AQL `INSERT` on `_key`, which encodes the key
+  without its extension. ArangoDB fails it with errorNum 1210 when the document exists, whatever its
+  extension, as `EntryAlreadyExistsError`.
+- **`ifVersion`: `enforced`.** `updateObject` with a `metadata.revisionId` sends it as `_rev` with
+  `ignoreRevs: false`, and ArangoDB checks it as part of the write: if the document changed, the
+  update fails with errorNum 1200, as `VersionMismatchError`. `_rev` changes on every write, a
+  re-created document included.
+- **`ifEmpty`: `best-effort`.** `removeAtoms` checks a folder for children, then deletes its
+  document in a separate query, so a child inserted in between goes unnoticed. Folding both into one
+  query wouldn't change that: ArangoDB runs queries at snapshot isolation and detects conflicts only
+  on the same document or unique index entry, and a new child is a different document. The child is
+  kept, and `getFolder` still finds the folder through it.
 
 ## What this does not do
 

@@ -1,4 +1,12 @@
-import { ContentiaStream, ContentiaTask, ForbiddenError, InternalError, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  InternalError,
+  InvalidData,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import * as Result from 'effect/Result';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -73,16 +81,71 @@ describe('AirtableStorageRepository CRUD', () => {
     expect([...mock.records.values()].some(r => r.fields.Name === 'hello.md')).toBe(false);
   });
 
-  it('reports no revisionId: Airtable records carry no version or modified time', async () => {
+  it('reports a revisionId that moves with the content, not with createdTime', async () => {
     const repo = makeRepo();
     const created = await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
     );
     const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'two' } }));
-    // `createdTime` is the only timestamp on a record and never moves, so
-    // reporting it would claim the content never changed.
-    expect(created.metadata?.revisionId).toBeUndefined();
-    expect(updated.metadata?.revisionId).toBeUndefined();
+    const reverted = await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'one' } }));
+    expect(created.metadata?.revisionId).toMatch(/^[0-9a-f]{32}$/);
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+    // Same content, same revision: the digest covers nothing but `Content`.
+    expect(reverted.metadata?.revisionId).toBe(created.metadata?.revisionId);
+  });
+
+  it('fails an update from a stale revisionId with VersionMismatchError and writes nothing', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'one' } }),
+    );
+    // Another writer edits the record straight in Airtable.
+    const record = [...mock.records.values()].find(r => r.fields.Path === 'hello')!;
+    mock.records.set(record.id, { ...record, fields: { ...record.fields, Content: 'theirs' } });
+
+    const result = await ContentiaTask.runPromiseResult(
+      repo.updateObject({
+        key: 'hello',
+        content: { body: 'mine' },
+        metadata: { revisionId: created.metadata?.revisionId },
+      }),
+    );
+    expect(Result.isFailure(result) && result.failure).toBeInstanceOf(VersionMismatchError);
+    expect(mock.calls.update).toBe(0);
+    expect((await ContentiaTask.runPromise(repo.getObject('hello'))).content).toEqual({ body: 'theirs' });
+  });
+
+  it('fails getObject with InvalidData when the stored content does not parse', async () => {
+    const repo = new AirtableStorageRepository({
+      baseId: BASE_ID,
+      tableName: TABLE,
+      auth: { token: 'pat-test' },
+      apiUrl: API_URL,
+      fetch: mock.fetch,
+      serializerRegistry: {
+        json: {
+          format: { mediaType: 'application/json' } as never,
+          serializeDocumentFileContents: async content => JSON.stringify(content),
+          deserializeDocumentFileContents: async raw => JSON.parse(raw),
+        },
+      },
+      defaultFileExtension: 'json',
+    });
+    mock.records.set('recBROKEN', {
+      id: 'recBROKEN',
+      createdTime: '2026-01-01T00:00:00.000Z',
+      fields: {
+        Parent: '',
+        Name: 'broken.json',
+        Path: 'broken',
+        Type: 'file',
+        Extension: 'json',
+        Content: '{not json',
+      },
+    });
+
+    const result = await ContentiaTask.runPromiseResult(repo.getObject('broken'));
+    expect(Result.isFailure(result) && result.failure).toBeInstanceOf(InvalidData);
   });
 
   it('fails a lookup whose response is not JSON with InternalError, not a defect or NotFoundError', async () => {

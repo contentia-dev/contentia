@@ -2,11 +2,14 @@ import {
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
 } from 'contentia/core';
+import type { StorageSerializerRegistry } from 'contentia/storage';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { beforeEach, describe, expect, it } from 'vitest';
 
@@ -33,16 +36,36 @@ const markdown = {
   },
 };
 
-const makeRepo = (rootPath = '', fetchImpl: typeof fetch = drop.fetch) =>
+const json = {
+  json: {
+    format: { mediaType: 'application/json' } as never,
+    serializeDocumentFileContents: async (content: unknown) => JSON.stringify(content),
+    deserializeDocumentFileContents: async (raw: string) => JSON.parse(raw) as Record<string, unknown>,
+  },
+};
+
+const makeRepo = (
+  rootPath = '',
+  fetchImpl: typeof fetch = drop.fetch,
+  serializerRegistry: StorageSerializerRegistry = markdown,
+) =>
   new DropboxStorageRepository({
     auth: { accessToken: ACCESS_TOKEN },
     apiUrl: API_URL,
     contentUrl: CONTENT_URL,
     rootPath,
     fetch: fetchImpl,
-    serializerRegistry: markdown,
-    defaultFileExtension: 'md',
+    serializerRegistry,
+    defaultFileExtension: Object.keys(serializerRegistry)[0]!,
   });
+
+/** The `Dropbox-API-Arg` of an upload request, or `undefined` for any other request. */
+const uploadArg = (input: RequestInfo | URL, init: RequestInit | undefined) => {
+  const url = typeof input === 'string' ? input : input.toString();
+  if (url !== `${CONTENT_URL}/files/upload`) return undefined;
+  const headers = (init?.headers ?? {}) as Record<string, string>;
+  return JSON.parse(headers['Dropbox-API-Arg'] ?? '{}') as { path: string, mode: unknown };
+};
 
 const PAGE = { offset: 0, limit: 100 };
 
@@ -152,6 +175,21 @@ describe('DropboxStorageRepository CRUD', () => {
     expect(drop.paths().some(p => p.endsWith('.keep'))).toBe(false);
   });
 
+  it('fails getObject with InvalidData when the stored file does not parse', async () => {
+    drop.seedFile('/broken.json', '{ not json');
+    const error = await ContentiaTask.runPromise(makeRepo('', drop.fetch, json).getObject('broken')).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidData);
+  });
+
+  it('fails createOrUpdateObject with InvalidData when content is missing, and uploads nothing', async () => {
+    const repo = makeRepo();
+    const error = await ContentiaTask.runPromise(
+      repo.createOrUpdateObject({ type: 'object', key: 'hello', content: undefined as never }),
+    ).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidData);
+    expect(drop.entry('/hello.md')).toBeUndefined();
+  });
+
   it('refuses to delete a non-empty folder (recoverable warning, not fatal)', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
@@ -164,6 +202,34 @@ describe('DropboxStorageRepository CRUD', () => {
     expect(attempt.done.skipped).toBe(1);
     expect(attempt.recoverableErrors).toHaveLength(1);
     expect(drop.entry('/notes')).toBeDefined();
+  });
+
+  it('checks a large folder for emptiness with one single-entry list_folder call', async () => {
+    drop = createMockDropbox({ pageSize: 2 });
+    for (const name of ['a', 'b', 'c', 'd', 'e']) drop.seedFile(`/notes/${name}.md`, name);
+
+    const attempt = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['notes']));
+    expect(attempt.done).toEqual({ removed: 0, skipped: 1 });
+    expect(attempt.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    const listCalls = drop.rpcCalls.filter(call => call.endpoint.startsWith('/files/list_folder'));
+    expect(listCalls).toEqual([{
+      endpoint: '/files/list_folder',
+      body: { path: '/notes', recursive: false, limit: 1 },
+    }]);
+  });
+
+  it('counts a file without a registered serializer as a child', async () => {
+    drop.seedFile('/notes/photo.png', 'binary');
+    const attempt = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['notes']));
+    expect(attempt.done).toEqual({ removed: 0, skipped: 1 });
+    expect(drop.content('/notes/photo.png')).toBe('binary');
+  });
+
+  it('deletes an empty folder', async () => {
+    drop.seedFolder('/notes');
+    const attempt = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['notes']));
+    expect(attempt.done).toEqual({ removed: 1, skipped: 0 });
+    expect(drop.entry('/notes')).toBeUndefined();
   });
 });
 
@@ -261,10 +327,48 @@ describe('DropboxStorageRepository write conflicts', () => {
     expect(updated.content).toEqual({ body: 'v2' });
   });
 
+  it('fails a stale updateObject without content, which writes nothing', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'v1' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'v2' } }));
+    await expect(
+      ContentiaTask.runPromise(
+        repo.updateObject({ key: 'hello', metadata: { revisionId: created.metadata?.revisionId } }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+  });
+
+  it('fails a revision-checked updateObject when another client writes between its read and its upload', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'v1' } }),
+    );
+    // Another client writes the file after the update has resolved it, as its upload is in flight.
+    let raced = false;
+    const racing: typeof fetch = async (input, init) => {
+      if (uploadArg(input, init) && !raced) {
+        raced = true;
+        drop.seedFile('/hello.md', 'theirs');
+      }
+      return drop.fetch(input, init);
+    };
+    await expect(
+      ContentiaTask.runPromise(
+        makeRepo('', racing).updateObject({
+          key: 'hello',
+          content: { body: 'ours' },
+          metadata: { revisionId: created.metadata?.revisionId },
+        }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(drop.content('/hello.md')).toBe('theirs');
+  });
+
   // Another client writes the file between createObject's existence probe and its upload.
   const racingUpload = (content: string): typeof fetch => async (input, init) => {
-    const url = typeof input === 'string' ? input : input.toString();
-    if (url === `${CONTENT_URL}/files/upload` && !drop.entry('/hello.md')) drop.seedFile('/hello.md', content);
+    if (uploadArg(input, init) && !drop.entry('/hello.md')) drop.seedFile('/hello.md', content);
     return drop.fetch(input, init);
   };
 
@@ -281,6 +385,19 @@ describe('DropboxStorageRepository write conflicts', () => {
     await expect(
       ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'hello', content: { body: 'same' } })),
     ).rejects.toBeInstanceOf(EntryAlreadyExistsError);
+  });
+
+  it('declares ifAbsent best-effort when a racing create could pick another extension', async () => {
+    const one = await ContentiaTask.runPromise(makeRepo().getCapabilities());
+    expect(one.writePreconditions).toMatchObject({
+      ifAbsent: 'enforced',
+      ifVersion: 'enforced',
+      ifEmpty: 'best-effort',
+    });
+    const two = await ContentiaTask.runPromise(
+      makeRepo('', drop.fetch, { ...markdown, txt: markdown.md }).getCapabilities(),
+    );
+    expect(two.writePreconditions.ifAbsent).toBe('best-effort');
   });
 
   it('maps an unreadable response to InternalError', async () => {

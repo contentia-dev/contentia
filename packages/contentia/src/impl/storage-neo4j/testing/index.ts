@@ -11,10 +11,18 @@ import { Neo4jStorageRepository } from '../neo4j-storage-repository.js';
 //
 // Each request body is one transaction: if any statement fails, the graph is
 // restored to what it was before the request, as the real endpoint does.
-// A duplicate file path fails with `ConstraintValidationFailed`, which is what
-// the uniqueness constraints in the README produce. Nodes may carry labels
-// this repository doesn't own (`Other`), to check that its queries filter by
-// label.
+// A ContentiaFile with a taken `path` or `(parent, name)` fails with
+// `ConstraintValidationFailed`, which is what the uniqueness constraints in
+// the README produce. Nodes may carry labels this repository doesn't own
+// (`Other`), to check that its queries filter by label.
+//
+// `raceBeforeWrite(write)` plays another transaction that commits at the last
+// moment Neo4j lets it before the next write. Reads take no locks (read
+// committed), so for a statement that checks in a `WHERE` and then writes,
+// that moment is between the check and the write. A statement that first
+// writes the node (`SET f._contentiaLock = true REMOVE f._contentiaLock`)
+// holds its lock from there on, so the other transaction commits before the
+// statement starts instead.
 // ---------------------------------------------------------------------------
 
 export const API = 'http://neo4j.test:7474';
@@ -47,6 +55,12 @@ export interface MockEdge {
 }
 
 const norm = (s: string): string => s.replace(/\s+/g, ' ').trim();
+
+/** The graph a concurrent write is applied to. */
+export interface MockGraph {
+  readonly nodes: Map<string, MockNode>;
+  readonly edges: MockEdge[];
+}
 export const nodeKey = (label: MockNodeLabel, path: string): string => `${label}:${path}`;
 
 class CypherError extends Error {
@@ -59,6 +73,18 @@ export const createMockNeo4j = () => {
   const nodes = new Map<string, MockNode>(); // keyed by `<label>:<path>`
   const edges: MockEdge[] = [];
   const batches: CypherStatement[][] = [];
+  let pendingRace: ((graph: MockGraph) => void) | undefined;
+  /** The graph as committed before the current request, which a rollback restores. */
+  let committed: MockGraph | undefined;
+
+  /** Let a queued concurrent write commit now: into the live graph and into what a rollback restores. */
+  const concurrentCommit = (): void => {
+    const write = pendingRace;
+    if (!write) return;
+    pendingRace = undefined;
+    write({ nodes, edges });
+    if (committed) write(committed);
+  };
 
   const isAtom = (n: MockNode): boolean => n.labels.has('ContentiaFile') || n.labels.has('ContentiaFolder');
   const hasOutgoingChildOf = (path: string): boolean => edges.some(e => e.from === path && e.type === 'CHILD_OF');
@@ -87,10 +113,17 @@ export const createMockNeo4j = () => {
       /^CREATE \(f:ContentiaFile \{path: \$path, parent: \$parent, name: \$name, extension: \$extension, content: \$content, revision: 1, createdAt: \$now, updatedAt: \$now\}\) RETURN f$/
         .test(s)
     ) {
+      // The constraint check is part of the write.
+      concurrentCommit();
       const key = nodeKey('ContentiaFile', str('path'));
-      if (nodes.has(key)) {
+      const sameKey = [...nodes.values()].some(
+        n => n.labels.has('ContentiaFile') && n.props.parent === str('parent') && n.props.name === str('name'),
+      );
+      if (nodes.has(key) || sameKey) {
         throw new CypherError(
-          `Node already exists with path ${str('path')}`,
+          `Node already exists with label \`ContentiaFile\` and properties \`parent\` = '${
+            str('parent')
+          }', \`name\` = '${str('name')}'`,
           'Neo.ClientError.Schema.ConstraintValidationFailed',
         );
       }
@@ -111,11 +144,12 @@ export const createMockNeo4j = () => {
       return { columns: ['f'], data: rows([node]) };
     }
 
-    // MATCH (f:<File|Folder> {path}) MERGE (p:ContentiaFolder {path: $parent}) ON CREATE SET … MERGE (f)-[:CHILD_OF]->(p)
+    // MATCH (f:<File|Folder> {path}) MERGE (p:ContentiaFolder {path: $parent}) ON CREATE SET … <lock p> MERGE (f)-[:CHILD_OF]->(p)
     const link = s.match(
-      /^MATCH \(f:(ContentiaFile|ContentiaFolder) \{path: \$path\}\) MERGE \(p:ContentiaFolder \{path: \$parent\}\) ON CREATE SET p\.name = \$parentName, p\.parent = \$parentParent, p\.createdAt = \$now, p\.updatedAt = \$now MERGE \(f\)-\[:CHILD_OF\]->\(p\)$/,
+      /^MATCH \(f:(ContentiaFile|ContentiaFolder) \{path: \$path\}\) MERGE \(p:ContentiaFolder \{path: \$parent\}\) ON CREATE SET p\.name = \$parentName, p\.parent = \$parentParent, p\.createdAt = \$now, p\.updatedAt = \$now SET p\._contentiaLock = true REMOVE p\._contentiaLock MERGE \(f\)-\[:CHILD_OF\]->\(p\)$/,
     );
     if (link) {
+      concurrentCommit();
       if (!nodes.has(nodeKey(link[1] as MockNodeLabel, str('path')))) return { columns: [], data: [] };
       mergeFolder(str('parent'), str('parentParent'), str('parentName'), str('now'));
       if (!edges.some(e => e.from === str('path') && e.to === str('parent'))) {
@@ -128,6 +162,7 @@ export const createMockNeo4j = () => {
       /^MERGE \(f:ContentiaFolder \{path: \$path\}\) ON CREATE SET f\.name = \$name, f\.parent = \$parent, f\.createdAt = \$now, f\.updatedAt = \$now$/
         .test(s)
     ) {
+      concurrentCommit();
       mergeFolder(str('path'), str('parent'), str('name'), str('now'));
       return { columns: [], data: [] };
     }
@@ -144,24 +179,48 @@ export const createMockNeo4j = () => {
       return { columns: ['f'], data: rows(found ? [found] : []) };
     }
 
-    if (
-      /^MATCH \(f:ContentiaFile \{path: \$path\}\) WHERE \$expected IS NULL OR f\.revision = \$expected SET f\.content = \$content, f\.updatedAt = \$now, f\.revision = coalesce\(f\.revision, 0\) \+ 1 RETURN f$/
-        .test(s)
-    ) {
-      const node = nodes.get(nodeKey('ContentiaFile', str('path')));
+    const update = s.match(
+      /^MATCH \(f:ContentiaFile \{path: \$path\}\) (SET f\._contentiaLock = true REMOVE f\._contentiaLock WITH f )?WHERE \$expected IS NULL OR f\.revision = \$expected SET f\.content = \$content, f\.updatedAt = \$now, f\.revision = coalesce\(f\.revision, 0\) \+ 1 RETURN f$/,
+    );
+    if (update) {
+      const locked = update[1] !== undefined;
+      if (locked) concurrentCommit();
+      const matched = nodes.get(nodeKey('ContentiaFile', str('path')));
       const expected = p['expected'];
-      if (!node || (expected !== null && expected !== undefined && node.props.revision !== expected)) {
-        return { columns: ['f'], data: [] };
-      }
+      const passes = matched !== undefined
+        && (expected === null || expected === undefined || matched.props.revision === expected);
+      // Without the lock, another update can commit between the WHERE and the SET.
+      if (!locked) concurrentCommit();
+      const node = nodes.get(nodeKey('ContentiaFile', str('path')));
+      if (!passes || !node) return { columns: ['f'], data: [] };
       node.props.content = str('content');
       node.props.updatedAt = str('now');
       node.props.revision = (node.props.revision ?? 0) + 1;
       return { columns: ['f'], data: rows([node]) };
     }
 
-    const del = s.match(/^MATCH \(f:(ContentiaFile|ContentiaFolder) \{path: \$path\}\) DETACH DELETE f$/);
+    const folderDelete = s.match(
+      /^MATCH \(f:ContentiaFolder \{path: \$path\}\) (SET f\._contentiaLock = true REMOVE f\._contentiaLock )?WITH f WHERE NOT EXISTS \{ MATCH \(c\) WHERE \(c:ContentiaFile OR c:ContentiaFolder\) AND c\.parent = \$path \} DETACH DELETE f RETURN count\(\*\) AS deleted$/,
+    );
+    if (folderDelete) {
+      const locked = folderDelete[1] !== undefined;
+      if (locked) concurrentCommit();
+      const matched = nodes.has(nodeKey('ContentiaFolder', str('path')));
+      const empty = ![...nodes.values()].some(n => isAtom(n) && n.props.parent === str('path'));
+      // Without the lock, a child can be committed between the check and the DETACH DELETE.
+      if (!locked) concurrentCommit();
+      if (!matched || !empty || !nodes.has(nodeKey('ContentiaFolder', str('path')))) {
+        return { columns: ['deleted'], data: [{ row: [0] }] };
+      }
+      nodes.delete(nodeKey('ContentiaFolder', str('path')));
+      removeEdgesOf(str('path'));
+      return { columns: ['deleted'], data: [{ row: [1] }] };
+    }
+
+    const del = s.match(/^MATCH \(f:ContentiaFile \{path: \$path\}\) DETACH DELETE f$/);
     if (del) {
-      nodes.delete(nodeKey(del[1] as MockNodeLabel, str('path')));
+      concurrentCommit();
+      nodes.delete(nodeKey('ContentiaFile', str('path')));
       removeEdgesOf(str('path'));
       return { columns: [], data: [] };
     }
@@ -210,16 +269,17 @@ export const createMockNeo4j = () => {
 
     const body = JSON.parse(init?.body as string) as { statements: CypherStatement[] };
     batches.push(body.statements);
-    const snapshot = {
+    const snapshot: MockGraph = {
       nodes: new Map([...nodes].map(([k, n]) => [k, { labels: new Set(n.labels), props: { ...n.props } }])),
       edges: edges.map(e => ({ ...e })),
     };
+    committed = snapshot;
     const results: CypherResult[] = [];
     const errors: Array<{ code: string, message: string }> = [];
     try {
       for (const stmt of body.statements) results.push(evalStatement(stmt));
     } catch (err) {
-      // The transaction rolls back as a whole.
+      // The transaction rolls back as a whole, keeping what other transactions committed.
       nodes.clear();
       for (const [k, n] of snapshot.nodes) nodes.set(k, n);
       edges.splice(0, edges.length, ...snapshot.edges);
@@ -227,10 +287,20 @@ export const createMockNeo4j = () => {
       errors.push({ code: e.code ?? 'Neo.DatabaseError.General.UnknownError', message: e.message });
       results.length = 0;
     }
+    committed = undefined;
     return Response.json({ results, errors });
   };
 
-  return { nodes, edges, batches, fetch: fetchImpl };
+  return {
+    nodes,
+    edges,
+    batches,
+    fetch: fetchImpl,
+    /** Queue `write` to commit as another transaction, at the last moment before the next write. */
+    raceBeforeWrite: (write: (graph: MockGraph) => void): void => {
+      pendingRace = write;
+    },
+  };
 };
 
 const makeSerializerRegistry = () => ({

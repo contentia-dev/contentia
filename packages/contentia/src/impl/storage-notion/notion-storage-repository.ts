@@ -11,6 +11,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -77,6 +78,16 @@ const blocksToBody = (blocks: ReadonlyArray<NotionBlock>): string => {
   return paragraphs.join('\n');
 };
 
+/**
+ * A page's revision: a digest of its body as {@link blocksToBody} renders
+ * it, so it changes exactly when the content does.
+ */
+const revisionOf = async (blocks: ReadonlyArray<NotionBlock>): Promise<string> => {
+  const bytes = new TextEncoder().encode(blocksToBody(blocks));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return [...digest.slice(0, 16)].map(b => b.toString(16).padStart(2, '0')).join('');
+};
+
 /** Does a block list contain any `child_page` blocks? Used to discriminate folders. */
 const hasChildPages = (blocks: ReadonlyArray<NotionBlock>): boolean =>
   blocks.some(b => b.type === 'child_page' && !b.archived);
@@ -104,9 +115,12 @@ const hasChildPages = (blocks: ReadonlyArray<NotionBlock>): boolean =>
  *   surfaces `x` as an `object-summary` until you put something in it.
  * - **Plain-text body only.** Rich-text formatting, headings, lists, embeds
  *   are lossy. Use a Notion-aware adapter on top if you need fidelity.
- * - **No revisions.** Notion pages have no version, and `last_edited_time`
- *   is rounded down to the minute, so it can't tell two edits apart. No
- *   `metadata.revisionId` is reported and updates are last-writer-wins.
+ * - **Revisions are body digests.** Notion pages have no version, and
+ *   `last_edited_time` is rounded down to the minute, so it can't tell two
+ *   edits apart. `metadata.revisionId` is a digest of the body instead.
+ * - **Preconditions are checked, then written.** Notion has no conditional
+ *   page writes, no unique titles, and no refusal to archive a page with
+ *   children, so each precondition is a read sent before the write.
  *
  * Runtime-agnostic — only depends on `fetch`. Caller owns OAuth refresh via
  * `auth.tokenProvider`.
@@ -169,12 +183,14 @@ export class NotionStorageRepository extends StorageRepository {
         if (!page) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         }
+        const revisionId = yield* Effect.promise(() => revisionOf(blocks));
         return {
           type: 'object',
           key: trimSlashes(key),
           createdAt: page.createdTime,
           updatedAt: page.lastEditedTime,
           content: { body: blocksToBody(blocks) },
+          metadata: { revisionId },
         } satisfies StorageObject;
       })
     );
@@ -249,6 +265,8 @@ export class NotionStorageRepository extends StorageRepository {
         yield* Effect.fromResult(paragraphsForBody(body));
         const parentId = yield* liftResult(this.ensureFolderChain(parent));
 
+        // Notion has no unique titles, so this lookup and the create are two
+        // requests; a sibling created between them goes unseen.
         const existing = yield* liftResult(this.dataSource.findChildByTitle(parentId, name));
         if (existing) {
           return yield* Effect.fail(
@@ -268,6 +286,18 @@ export class NotionStorageRepository extends StorageRepository {
         const resolved = yield* liftResult(this.resolvePath(update.key));
         if (resolved === null || resolved === this.rootPageId) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
+        }
+        // Notion takes no precondition on a block write, so this check and the
+        // write are separate requests; a change landing between them goes unseen.
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined) {
+          const blocks = yield* liftResult(this.dataSource.listBlockChildren(resolved));
+          const current = yield* Effect.promise(() => revisionOf(blocks));
+          if (current !== expected) {
+            return yield* Effect.fail(
+              new VersionMismatchError(`Object "${update.key}" is at revision ${current}, not ${expected}`),
+            );
+          }
         }
         if (update.content) {
           const body = String((update.content as { body?: unknown }).body ?? '');
@@ -355,6 +385,9 @@ export class NotionStorageRepository extends StorageRepository {
             continue;
           }
           // Refuse non-empty folder deletes for parity with every other StorageRepository.
+          // Notion does not refuse to archive a page with children, so this probe
+          // and the archive are separate requests; a child created between them
+          // ends up under an archived page.
           const blocks = yield* Effect.result(liftResult(this.dataSource.listBlockChildren(resolved.success)));
           if (Result.isFailure(blocks)) {
             yield* emit.recoverableError(blocks.failure);
@@ -484,6 +517,14 @@ export class NotionStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Notion has no conditional page writes, no unique titles, and no refusal to archive a page '
+          + 'with children, so each precondition is a read sent before the write, in a separate request. '
+          + 'revisionId is a digest of the page body.',
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

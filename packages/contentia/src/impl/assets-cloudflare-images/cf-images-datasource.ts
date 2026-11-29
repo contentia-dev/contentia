@@ -169,6 +169,29 @@ export class CloudflareImagesDataSource {
     return this.unwrapEnvelope<CloudflareImageResource | null>(await response.json());
   }
 
+  /**
+   * `PATCH /images/v1/{id}` with `metadata`. Cloudflare's schema says only
+   * that a field left out is unchanged; whether a given `metadata` replaces
+   * the stored one or merges into it is not documented. A missing image
+   * fails with `NotFoundError`.
+   */
+  async updateImage(
+    id: string,
+    patch: { metadata: Readonly<Record<string, string>> },
+  ): Promise<ContentiaResult<CloudflareImageResource>> {
+    let response: Response;
+    try {
+      response = await this.request('PATCH', this.imagesUrl(`/${encodeURIComponent(id)}`), {
+        body: JSON.stringify(patch),
+        headers: { 'Content-Type': 'application/json' },
+      });
+    } catch (cause) {
+      return Result.fail(new ServiceUnavailableError('Cloudflare Images unreachable', { cause }));
+    }
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), id);
+    return this.unwrapEnvelope(await response.json());
+  }
+
   /** Delete an image by id: `true` once deleted, `false` when Cloudflare has no image with that id (404). */
   async deleteImage(id: string): Promise<ContentiaResult<boolean>> {
     let response: Response;

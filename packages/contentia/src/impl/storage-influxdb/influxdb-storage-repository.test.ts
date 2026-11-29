@@ -4,8 +4,10 @@ import {
   ContentiaTask,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
+  VersionMismatchError,
 } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import * as Result from 'effect/Result';
@@ -475,5 +477,90 @@ describe('InfluxDbStorageRepository lookup failures', () => {
     const error = await ContentiaTask.runPromise(makeRepo(failsMidStream).getAtom('notes/a')).catch(e => e);
     expect(error).toBeInstanceOf(InternalError);
     expect((error as Error).message).toMatch(/out of memory/);
+  });
+});
+
+describe('InfluxDbStorageRepository timestamps', () => {
+  const at = (iso: string) => vi.spyOn(Date, 'now').mockReturnValue(Date.parse(iso));
+
+  it('updateObject keeps createdAt and moves updatedAt', async () => {
+    const repo = makeRepo();
+    at('2026-05-01T10:00:00.000Z');
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    at('2026-05-02T10:00:00.000Z');
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    at('2026-05-03T10:00:00.000Z');
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'c' } }));
+
+    expect(Date.parse(created.createdAt!)).toBe(Date.parse('2026-05-01T10:00:00.000Z'));
+    expect(updated.createdAt).toBe(created.createdAt);
+    expect(Date.parse(updated.updatedAt!)).toBe(Date.parse('2026-05-03T10:00:00.000Z'));
+    expect((await ContentiaTask.runPromise(repo.getObject('notes/x'))).createdAt).toBe(created.createdAt);
+  });
+
+  it('createOrUpdateObject over an existing object keeps its createdAt', async () => {
+    const repo = makeRepo();
+    at('2026-05-01T10:00:00.000Z');
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    at('2026-05-02T10:00:00.000Z');
+    const overwritten = await ContentiaTask.runPromise(
+      repo.createOrUpdateObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
+    );
+    expect(overwritten.content).toEqual({ body: 'b' });
+    expect(overwritten.createdAt).toBe(created.createdAt);
+    expect(overwritten.updatedAt).not.toBe(created.createdAt);
+  });
+});
+
+describe('InfluxDbStorageRepository write preconditions', () => {
+  it('declares every precondition best-effort: InfluxDB has no conditional write', async () => {
+    const { writePreconditions } = await ContentiaTask.runPromise(makeRepo().getCapabilities());
+    expect(writePreconditions).toMatchObject({
+      ifAbsent: 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'best-effort',
+    });
+  });
+
+  it('updateObject with a stale revisionId fails without writing', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'x', content: { body: 'b' } }));
+    mock.calls.write = 0;
+
+    const error = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'x', content: { body: 'c' }, metadata: { revisionId: created.metadata?.revisionId } }),
+    ).catch(e => e);
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(mock.calls.write).toBe(0);
+    expect((await ContentiaTask.runPromise(repo.getObject('x'))).content).toEqual({ body: 'b' });
+  });
+});
+
+describe('InfluxDbStorageRepository stored content', () => {
+  const seed = (content: string) =>
+    mock.points.push({
+      measurement: 'contentia_storage',
+      tags: { kind: 'file', parent: 'notes', name: 'broken', extension: 'json', path: 'notes/broken.json' },
+      fields: { content, revision: 'r1' },
+      timeNs: 1_800_000_000_000_000_000n,
+    });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    seed(JSON.stringify('{not json'));
+    const error = await ContentiaTask.runPromise(makeRepo().getObject('notes/broken')).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidData);
+  });
+
+  it('getObject fails with InvalidData when the content field is not a JSON string', async () => {
+    seed('not a json string');
+    const error = await ContentiaTask.runPromise(makeRepo().getObject('notes/broken')).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidData);
   });
 });

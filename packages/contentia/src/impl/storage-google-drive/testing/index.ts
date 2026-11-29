@@ -3,9 +3,15 @@ import type { StorageContractCase } from 'contentia/storage/testing';
 
 import { GoogleDriveStorageRepository } from '../drive-storage-repository.js';
 
-const ROOT_ID = 'root';
+// ---------------------------------------------------------------------------
+// Tiny in-memory Drive — just enough of the REST v3 surface to drive the
+// repository: file get (meta + media), search by `q=`, multipart upload,
+// media-only PATCH, metadata POST (for folders), and DELETE. Like Drive, it
+// takes no precondition on any write, lets names repeat in a folder, and
+// deletes a folder with all its descendants.
+// ---------------------------------------------------------------------------
 
-interface DriveItem {
+export interface DriveItem {
   id: string;
   name: string;
   mimeType: string;
@@ -16,7 +22,9 @@ interface DriveItem {
   version: string;
 }
 
-const createMockDrive = () => {
+export const ROOT_ID = 'root';
+
+export const createMockDrive = () => {
   const files = new Map<string, DriveItem>();
   let idCounter = 0;
   let versionCounter = 0;
@@ -30,16 +38,17 @@ const createMockDrive = () => {
     return String(versionCounter);
   };
 
+  /** Parse the subset of Drive's `q=` syntax we emit. */
   const matchesQuery = (item: DriveItem, q: string): boolean => {
-    if (/trashed\s*=\s*false/i.test(q) === false) return true;
+    if (/trashed\s*=\s*false/i.test(q) === false) return true; // unsupported in tests
     const nameMatch = q.match(/name\s*=\s*'((?:[^'\\]|\\.)*)'/);
     if (nameMatch) {
-      const wanted = nameMatch[1].replace(/\\'/g, "'").replace(/\\\\/g, '\\');
+      const wanted = nameMatch[1]!.replace(/\\'/g, "'").replace(/\\\\/g, '\\');
       if (item.name !== wanted) return false;
     }
     const parentMatch = q.match(/'([^']+)'\s+in\s+parents/);
     if (parentMatch) {
-      const wantedParent = parentMatch[1];
+      const wantedParent = parentMatch[1]!;
       if (!item.parents.includes(wantedParent)) return false;
     }
     return true;
@@ -59,21 +68,17 @@ const createMockDrive = () => {
   const parseMultipartRelated = (body: string): { metadata: Record<string, unknown>, content: string } => {
     const boundaryMatch = body.match(/^--([^\r\n]+)\r?\n/);
     if (!boundaryMatch) throw new Error('not multipart');
-    const boundary = boundaryMatch[1];
+    const boundary = boundaryMatch[1]!;
     const parts = body.split(`--${boundary}`).filter(p => p.trim() !== '' && p.trim() !== '--');
     let metadata: Record<string, unknown> = {};
     let content = '';
-    // multipart/related: first part is always metadata JSON, second is content.
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i]!;
+    // Drive's multipart upload: the metadata part comes first, the media part second.
+    for (const [i, part] of parts.entries()) {
       const split = part.indexOf('\r\n\r\n');
       if (split === -1) continue;
       const value = part.slice(split + 4).replace(/\r\n$/, '');
-      if (i === 0) {
-        metadata = JSON.parse(value) as Record<string, unknown>;
-      } else {
-        content = value;
-      }
+      if (i === 0) metadata = JSON.parse(value) as Record<string, unknown>;
+      else content = value;
     }
     return { metadata, content };
   };
@@ -83,9 +88,10 @@ const createMockDrive = () => {
     const method = (init?.method ?? 'GET').toUpperCase();
     const path = url.pathname;
 
+    // --- Single-file metadata or media GET ----------------------------------
     const fileMatch = path.match(/^\/drive\/v3\/files\/([^/]+)$/);
     if (fileMatch && method === 'GET') {
-      const id = decodeURIComponent(fileMatch[1]);
+      const id = decodeURIComponent(fileMatch[1]!);
       const item = files.get(id);
       if (!item) return new Response('{"error":"not found"}', { status: 404 });
       if (url.searchParams.get('alt') === 'media') {
@@ -97,12 +103,18 @@ const createMockDrive = () => {
       });
     }
     if (fileMatch && method === 'DELETE') {
-      const id = decodeURIComponent(fileMatch[1]);
+      const id = decodeURIComponent(fileMatch[1]!);
       if (!files.has(id)) return new Response(null, { status: 404 });
-      files.delete(id);
+      // "If the target is a folder, all descendants owned by the user are also deleted."
+      const doomed = [id];
+      for (let i = 0; i < doomed.length; i += 1) {
+        for (const f of files.values()) if (f.parents.includes(doomed[i]!)) doomed.push(f.id);
+      }
+      for (const d of doomed) files.delete(d);
       return new Response(null, { status: 204 });
     }
 
+    // --- Search / list ------------------------------------------------------
     if (path === '/drive/v3/files' && method === 'GET') {
       const q = url.searchParams.get('q') ?? '';
       const matched = [...files.values()].filter(item => matchesQuery(item, q));
@@ -112,6 +124,7 @@ const createMockDrive = () => {
       );
     }
 
+    // --- Create folder (or other metadata-only file) ------------------------
     if (path === '/drive/v3/files' && method === 'POST') {
       const metadata = JSON.parse((init?.body as string) ?? '{}') as {
         name: string,
@@ -137,6 +150,7 @@ const createMockDrive = () => {
       });
     }
 
+    // --- Multipart upload (POST) -------------------------------------------
     const uploadCreateMatch = path.match(/^\/upload\/drive\/v3\/files$/);
     if (uploadCreateMatch && method === 'POST') {
       const { metadata, content } = parseMultipartRelated((init?.body as string) ?? '');
@@ -159,9 +173,10 @@ const createMockDrive = () => {
       });
     }
 
+    // --- Media PATCH (replace content) -------------------------------------
     const uploadPatchMatch = path.match(/^\/upload\/drive\/v3\/files\/([^/]+)$/);
     if (uploadPatchMatch && method === 'PATCH') {
-      const id = decodeURIComponent(uploadPatchMatch[1]);
+      const id = decodeURIComponent(uploadPatchMatch[1]!);
       const item = files.get(id);
       if (!item) return new Response('{"error":"not found"}', { status: 404 });
       const body = typeof init?.body === 'string' ? init.body : '';

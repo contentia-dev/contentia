@@ -19,14 +19,15 @@ import {
   validateListFilters,
 } from 'contentia/assets';
 import {
+  BadRequestError,
   type ContentiaDone,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   ForbiddenError,
+  InternalError,
   NotFoundError,
-  NotImplementedError,
 } from 'contentia/core';
 import { applyPagination, type Folder, type FolderCreate, naturalCompare } from 'contentia/storage';
 
@@ -85,6 +86,11 @@ const trimSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
+
+const sameRecord = (a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean => {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(k => Object.hasOwn(b, k) && a[k] === b[k]);
+};
 
 /**
  * A {@link AssetsRepository} backed by Cloudflare Images.
@@ -191,18 +197,54 @@ export class CloudflareImagesAssetsRepository extends AssetsRepository {
   }
 
   /**
-   * Not supported. Cloudflare Images has no setting for an image's MIME type
-   * or `Cache-Control`, and its `PATCH` endpoint doesn't document whether new
-   * `metadata` replaces or merges the old, so an {@link AssetUpdate} can't be
-   * applied without guessing. To change an asset, delete it and create it
-   * again: an upload with an id that is already taken is refused.
+   * Replaces the image's `metadata` with `customMetadata`, through
+   * `PATCH /images/v1/{id}`. Cloudflare Images keeps no MIME type or
+   * `Cache-Control` of an image, so an update asking for either fails with
+   * `BadRequestError` and sends nothing.
+   *
+   * Cloudflare doesn't document whether a PATCHed `metadata` replaces the
+   * stored one or merges into it, so the update reads the image back and
+   * compares: a read-back that isn't exactly `customMetadata` fails with
+   * `InternalError`, naming the keys Cloudflare kept. When every stored key is
+   * also in `customMetadata` both readings give the same result.
    */
   updateAsset(update: AssetUpdate): ContentiaTask.ContentiaTask<Asset> {
-    return ContentiaTask.fail(
-      new NotImplementedError(
-        `\`updateAsset\` is not supported by Cloudflare Images ("${update.key}"). Delete the asset, then create it `
-          + 'again with the new content and metadata.',
-      ),
+    return ContentiaTask.make<Asset>(() =>
+      Effect.gen({ self: this }, function*() {
+        const unsupported = [
+          ...(update.mimeType === undefined ? [] : ['mimeType']),
+          ...(update.cacheControl === undefined ? [] : ['cacheControl']),
+        ];
+        if (unsupported.length > 0) {
+          return yield* Effect.fail(
+            new BadRequestError(
+              `Cloudflare Images keeps no ${unsupported.join(' or ')} for an image ("${update.key}"); `
+                + 'only customMetadata can be updated',
+            ),
+          );
+        }
+        const current = yield* liftResult(this.dataSource.getImage(update.key));
+        if (!current) return yield* Effect.fail(new NotFoundError(`No asset found at key "${update.key}"`));
+        const wanted = update.customMetadata;
+        if (wanted === undefined) return this.buildAsset(current);
+
+        yield* liftResult(this.dataSource.updateImage(update.key, { metadata: wanted }));
+        const after = yield* liftResult(this.dataSource.getImage(update.key));
+        if (!after) return yield* Effect.fail(new NotFoundError(`No asset found at key "${update.key}"`));
+        const stored = after.meta ?? {};
+        if (!sameRecord(stored, wanted)) {
+          const kept = Object.keys(stored).filter(k => !Object.hasOwn(wanted, k));
+          return yield* Effect.fail(
+            new InternalError(
+              `Cloudflare Images stored metadata for "${update.key}" that differs from the update`
+                + (kept.length > 0
+                  ? `: it kept ${kept.map(k => `"${k}"`).join(', ')}, which the update leaves out`
+                  : ''),
+            ),
+          );
+        }
+        return this.buildAsset(after);
+      })
     );
   }
 

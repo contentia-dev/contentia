@@ -1,10 +1,13 @@
 import {
   ContentiaStream,
   ContentiaTask,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
+  VersionMismatchError,
 } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -40,6 +43,20 @@ const serializerRegistry = {
 };
 
 const PAGE = { offset: 0, limit: 100 };
+
+/** The error a promise rejects with; fails the test when it resolves. */
+const failureOf = async (promise: PromiseLike<unknown>): Promise<unknown> => {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected a failure');
+};
+
+/** A stored file value, as the repository writes it. */
+const fileValue = (extension: string, content: string): string =>
+  JSON.stringify({ type: 'file', extension, content, createdAt: 'x', updatedAt: 'x' });
 
 const makeRepo = (basePath?: string, fetchImpl: typeof fetch = mockFetch): EtcdStorageRepository => {
   const ds = new EtcdDataSource({ url: API, fetch: fetchImpl });
@@ -97,6 +114,83 @@ describe('EtcdStorageRepository', () => {
         repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } }),
       ),
     ).rejects.toThrow(/already exists/i);
+  });
+
+  it('ifAbsent race: a create of the same key with another extension, committed first, fails ours', async () => {
+    const repo = makeRepo();
+    mock.raceBeforeWrite(etcd => etcd.put('/f/notes/x.json', fileValue('json', '{"theirs":true}')));
+    expect(
+      await failureOf(ContentiaTask.runPromise(
+        repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'ours' } }),
+      )),
+    ).toBeInstanceOf(EntryAlreadyExistsError);
+    expect([...store.keys()]).toEqual(['/f/notes/x.json']);
+  });
+
+  it('updateObject with the current revisionId puts through a Txn that compares mod_revision', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    const updated = await ContentiaTask.runPromise(
+      repo.updateObject({
+        key: 'notes/x',
+        content: { body: 'b' },
+        metadata: { revisionId: created.metadata?.revisionId },
+      }),
+    );
+    expect(updated.content).toEqual({ body: 'b' });
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+    expect(mock.calls.put).toBe(0);
+  });
+
+  it('updateObject with a stale revisionId fails with VersionMismatchError and writes nothing', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
+    expect(
+      await failureOf(ContentiaTask.runPromise(
+        repo.updateObject({ key: 'notes/x', content: { body: 'c' }, metadata: created.metadata }),
+      )),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(JSON.parse(store.get('/f/notes/x.md')!.value)).toMatchObject({ content: 'b' });
+  });
+
+  it('ifVersion race: an update committed between the read and our Txn fails ours', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    mock.raceBeforeWrite(etcd => etcd.put('/f/notes/x.md', fileValue('md', 'theirs')));
+    expect(
+      await failureOf(ContentiaTask.runPromise(
+        repo.updateObject({ key: 'notes/x', content: { body: 'ours' }, metadata: created.metadata }),
+      )),
+    ).toBeInstanceOf(VersionMismatchError);
+    expect(JSON.parse(store.get('/f/notes/x.md')!.value)).toMatchObject({ content: 'theirs' });
+  });
+
+  it('updateObject of an object deleted since the read fails with NotFoundError and writes nothing', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    mock.raceBeforeWrite(etcd => etcd.remove('/f/notes/x.md'));
+    expect(
+      await failureOf(ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'ours' } }))),
+    ).toBeInstanceOf(NotFoundError);
+    expect(store.size).toBe(0);
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    store.set('/f/notes/x.json', {
+      key: '/f/notes/x.json',
+      value: fileValue('json', '{not json'),
+      createRevision: '1',
+      modRevision: '1',
+      version: '1',
+    });
+    expect(await failureOf(ContentiaTask.runPromise(makeRepo().getObject('notes/x')))).toBeInstanceOf(InvalidData);
   });
 
   it('values cross the wire base64-encoded', async () => {
@@ -202,6 +296,17 @@ describe('EtcdStorageRepository', () => {
     const folderEtcdKey = [...store.keys()].find(k => k.includes('/d/notes'));
     expect(folderEtcdKey).toBeDefined();
     expect(store.has(folderEtcdKey!)).toBe(true);
+  });
+
+  it('ifEmpty race: a file committed into the folder after the lookup keeps the folder', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    mock.raceBeforeWrite(etcd => etcd.put('/f/notes/late.md', fileValue('md', 'theirs')));
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors.map(e => e.constructor)).toEqual([ForbiddenError]);
+    expect(store.has('/d/notes')).toBe(true);
+    expect(store.has('/f/notes/late.md')).toBe(true);
   });
 
   it('removeAtoms emits ForbiddenError for a non-empty etcd folder (has sub-folder children)', async () => {

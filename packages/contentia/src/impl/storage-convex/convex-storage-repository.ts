@@ -3,7 +3,7 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  ContentiaError,
+  type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
@@ -22,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -33,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -56,7 +57,7 @@ export interface ConvexFunctionPaths {
   readonly getFolder?: string;
   /** `query` — returns whether anything sits directly inside `parent`. */
   readonly hasDescendants?: string;
-  /** `mutation` — inserts a file at revision 1; `entry_already_exists` when the path is taken. */
+  /** `mutation` — inserts a file at revision 1; `entry_already_exists` when a file has its `(parent, name)`. */
   readonly createFile?: string;
   /** `mutation` — updates a file and bumps its revision; `not_found` or `version_mismatch` when it can't. */
   readonly updateFile?: string;
@@ -103,13 +104,6 @@ const DEFAULT_IGNORE_LIST = [
 
 const liftResult = <A>(promise: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => promise), Effect.fromResult);
-
-/** Run a serializer call. A `ContentiaError` it throws is kept; anything else becomes `InternalError`. */
-const attempt = <A>(thunk: () => Promise<A>, message: string): Effect.Effect<A, ContentiaError> =>
-  Effect.tryPromise({
-    try: thunk,
-    catch: cause => (cause instanceof ContentiaError ? cause : new InternalError(message, { cause })),
-  });
 
 const stripSlashes = (s: string): string => s.replace(/^\/+|\/+$/g, '');
 
@@ -175,10 +169,10 @@ interface ConvexChildRow {
  *    `removeAtoms(N)` invokes `contentia:removeFiles` with the full path
  *    array.
  *
- *  - **Transactional mutations.** Each mutation runs as one transaction,
- *    so the reference functions check and write in one step: `createFile`
- *    refuses a taken path, `updateFile` refuses a stale revision, and
- *    `removeFolder` refuses a folder with something in it.
+ *  - **Transactional mutations.** Each mutation runs as one serializable
+ *    transaction, so the reference functions check and write in one step:
+ *    `createFile` refuses a taken key, `updateFile` refuses a stale revision,
+ *    and `removeFolder` refuses a folder with something in it.
  *
  *  - **Typed failures.** The reference functions throw `ConvexError({ code })`
  *    with a Contentia error code; the data source maps that code, never the
@@ -236,30 +230,6 @@ export class ConvexStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   private filePath(key: string, extension: string): string {
     const stripped = stripSlashes(this.stripExtension(key));
     return `${stripped}.${extension}`;
@@ -301,10 +271,11 @@ export class ConvexStorageRepository extends StorageRepository {
   private toObject(key: string, row: ConvexFileRow): Effect.Effect<StorageObject, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const extension = row.extension ?? this.defaultFileExtension;
-      const content = yield* attempt(
-        () => this.deserialize(extension, row.content ?? ''),
-        `Could not deserialize Convex file ${key}`,
-      );
+      const content = yield* deserializeStorageContent(this.serializerRegistry, {
+        key,
+        extension,
+        raw: row.content ?? '',
+      });
       return {
         type: 'object',
         key: stripSlashes(key),
@@ -392,15 +363,16 @@ export class ConvexStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* attempt(
-          () => this.serialize(extension, create.content),
-          `Could not serialize Convex file ${create.key}`,
-        );
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const now = new Date().toISOString();
         yield* this.ensureFolders(parent);
-        // `createFile` checks the path again inside its transaction, so a concurrent
-        // create of the same key fails with `entry_already_exists`.
+        // `createFile` checks `(parent, name)` again inside its transaction, so a concurrent
+        // create of the same key, under any extension, fails with `entry_already_exists`.
         yield* liftResult(this.dataSource.mutation(this.functions.createFile, {
           path: this.filePath(create.key, extension),
           parent,
@@ -432,10 +404,11 @@ export class ConvexStorageRepository extends StorageRepository {
         if (update.content) {
           const content = update.content;
           const extension = existing.extension ?? this.defaultFileExtension;
-          const serialized = yield* attempt(
-            () => this.serialize(extension, content),
-            `Could not serialize Convex file ${update.key}`,
-          );
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension,
+            content,
+          });
           // `updateFile` compares `expectedRevision` inside its transaction, so a write
           // that lands between the read above and this call fails with `version_mismatch`.
           yield* liftResult(this.dataSource.mutation(this.functions.updateFile, {
@@ -457,7 +430,7 @@ export class ConvexStorageRepository extends StorageRepository {
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const content = create.content;
         const serialized = content
-          ? yield* attempt(() => this.serialize(extension, content), `Could not serialize Convex file ${create.key}`)
+          ? yield* serializeStorageContent(this.serializerRegistry, { key: create.key, extension, content })
           : '';
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const now = new Date().toISOString();
@@ -657,6 +630,14 @@ export class ConvexStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Each Convex mutation is one serializable transaction, and the reference functions check and '
+          + 'write in the same mutation: createFile refuses a taken (parent, name), updateFile a stale '
+          + 'expectedRevision, removeFolder a folder with something in it.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

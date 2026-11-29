@@ -12,6 +12,7 @@ import type {
   S3ListObjectsV2Input,
   S3ListObjectsV2Output,
   S3PutObjectInput,
+  S3PutObjectOutput,
 } from './infrastructure/datasources/s3-client.js';
 import { S3StorageRepository } from './infrastructure/repositories/s3-storage-repository.js';
 
@@ -36,8 +37,17 @@ export const inMemoryS3Commands = {
   ListObjectsV2Command: class ListObjectsV2Command extends Command<S3ListObjectsV2Input> {},
 } satisfies S3Commands;
 
-const noSuchKey = (name: 'NotFound' | 'NoSuchKey') =>
-  Object.assign(new Error(name), { name, $metadata: { httpStatusCode: 404 } });
+/** An error shaped like the AWS SDK's service exceptions. */
+const s3Error = (name: string, status: number) =>
+  Object.assign(new Error(name), { name, $metadata: { httpStatusCode: status } });
+
+const noSuchKey = (name: 'NotFound' | 'NoSuchKey') => s3Error(name, 404);
+
+/** The commands {@link InMemoryS3Client} handles, by class name. */
+export type InMemoryS3CommandName = keyof typeof inMemoryS3Commands;
+
+/** An ETag compared the way S3 compares `If-Match`: with or without its quotes. */
+const unquote = (etag: string): string => etag.replace(/^"(.*)"$/, '$1');
 
 /**
  * An in-memory S3 bucket behind an `S3ClientLike`, following S3's semantics
@@ -45,6 +55,14 @@ const noSuchKey = (name: 'NotFound' | 'NoSuchKey') =>
  * `NotFound`/`NoSuchKey`, DELETE is idempotent, user metadata is stored per
  * object, and `ListObjectsV2` honours `Prefix`, `Delimiter`, `MaxKeys`
  * (counting common prefixes, default 1000) and opaque continuation tokens.
+ *
+ * `PutObject` honours conditional writes as S3 documents them: `IfNoneMatch`
+ * takes only `*` (anything else is `501 NotImplemented`) and fails with
+ * `412 PreconditionFailed` when the key exists; `IfMatch` fails with
+ * `404 NoSuchKey` when the key is missing and `412 PreconditionFailed` when
+ * the ETag differs. Each command runs to completion before the next starts,
+ * so the check and the write are one step, as on S3. {@link beforeNext} runs
+ * another writer's request in between two of the repository's.
  */
 export class InMemoryS3Client implements S3ClientLike {
   /** Objects per bucket, keyed by full object key. */
@@ -53,6 +71,15 @@ export class InMemoryS3Client implements S3ClientLike {
   readonly sent: object[] = [];
   private clock = Date.parse('2026-01-01T00:00:00Z');
   private etags = 0;
+  private readonly pending = new Map<string, () => unknown>();
+
+  /**
+   * Run `action` once, just before the next `command` is applied: a write
+   * from another client racing the repository's check and its write.
+   */
+  beforeNext(command: InMemoryS3CommandName, action: () => unknown): void {
+    this.pending.set(command, action);
+  }
 
   bucket(name: string): Map<string, InMemoryS3Object> {
     let objects = this.buckets.get(name);
@@ -62,6 +89,11 @@ export class InMemoryS3Client implements S3ClientLike {
 
   async send(command: object): Promise<unknown> {
     this.sent.push(command);
+    const interloper = this.pending.get(command.constructor.name);
+    if (interloper) {
+      this.pending.delete(command.constructor.name);
+      await interloper();
+    }
     const c = inMemoryS3Commands;
     if (command instanceof c.HeadObjectCommand) return this.head(command.input);
     if (command instanceof c.GetObjectCommand) return this.get(command.input);
@@ -88,7 +120,16 @@ export class InMemoryS3Client implements S3ClientLike {
     return { ...this.head(input), Body: { transformToString: async () => object.body } };
   }
 
-  private put({ Bucket, Key, Body, ContentType, Metadata }: S3PutObjectInput): object {
+  private put({ Bucket, Key, Body, ContentType, Metadata, IfNoneMatch, IfMatch }: S3PutObjectInput): S3PutObjectOutput {
+    const current = this.bucket(Bucket).get(Key);
+    if (IfNoneMatch !== undefined) {
+      if (IfNoneMatch !== '*') throw s3Error('NotImplemented', 501);
+      if (current) throw s3Error('PreconditionFailed', 412);
+    }
+    if (IfMatch !== undefined) {
+      if (!current) throw noSuchKey('NoSuchKey');
+      if (unquote(IfMatch) !== unquote(current.etag)) throw s3Error('PreconditionFailed', 412);
+    }
     // Each write advances the clock so LastModified visibly changes.
     this.clock += 1000;
     const etag = `"etag-${++this.etags}"`;

@@ -11,6 +11,7 @@ import {
   ForbiddenError,
   InternalError,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -21,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,13 +32,15 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
 
-import { EtcdDataSource, type EtcdKv, type TxnOp } from './etcd-datasource.js';
+import { EtcdDataSource, type EtcdKv, prefixRangeEnd, type TxnCompare, type TxnOp } from './etcd-datasource.js';
 
 export interface EtcdStorageRepositoryOptions {
   readonly dataSource: EtcdDataSource;
@@ -105,10 +107,12 @@ interface StoredAtom {
  *    `prefix` — `/` → `0`). The helper {@link prefixRangeEnd} encapsulates
  *    that idiom.
  *
- *  - **Atomic multi-key delete via `Txn`.** `removeAtoms(N)` packs N
- *    `requestDeleteRange` ops into one `Txn.success` array. etcd
- *    transactions are linearisable — either all N deletes commit or none
- *    do. The HTTP wire shape is **one** POST regardless of N.
+ *  - **Conditional writes via `Txn`.** A create commits only while no file
+ *    has the key under any extension, an update with a `revisionId` only
+ *    while `mod_revision` still matches it, and a folder delete only while
+ *    no key sits under the folder. `removeAtoms(N)` packs the N object
+ *    deletes into one `Txn.success` array. etcd transactions are
+ *    linearisable.
  *
  *  - **Real MVCC revisions surface as `revisionId`.** Every etcd key
  *    carries `mod_revision` — a monotonic cluster-global revision
@@ -182,28 +186,20 @@ export class EtcdStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
+  /** Compares that hold while no key sits under the folder `k`, as a file or as a folder. */
+  private emptyFolderCompares(k: string): TxnCompare[] {
+    const filesBelow = `${this.filePrefix(k)}/`;
+    const foldersBelow = `${this.folderKey(k)}/`;
+    return [
+      { target: 'CREATE', key: filesBelow, rangeEnd: prefixRangeEnd(filesBelow), result: 'EQUAL', createRevision: '0' },
+      {
+        target: 'CREATE',
+        key: foldersBelow,
+        rangeEnd: prefixRangeEnd(foldersBelow),
+        result: 'EQUAL',
+        createRevision: '0',
+      },
+    ];
   }
 
   /**
@@ -256,7 +252,11 @@ export class EtcdStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`etcd key not found: ${key}`));
         }
         const stored = yield* parseStored(resolved.kv);
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, stored.content ?? ''));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw: stored.content ?? '',
+        });
         return {
           type: 'object',
           key: stripSlashes(key),
@@ -329,7 +329,11 @@ export class EtcdStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const now = new Date().toISOString();
         const etcdKey = this.fileKey(create.key, extension);
         const value: StoredAtom = {
@@ -339,11 +343,16 @@ export class EtcdStorageRepository extends StorageRepository {
           createdAt: now,
           updatedAt: now,
         };
-        // Use a `Txn` with `compare: createRevision == 0` to make this
-        // create-only at the cluster level — even if a concurrent writer
-        // raced past `resolveFile`, the Txn won't commit.
+        // The Txn commits only while the key is free under every registered
+        // extension, so a concurrent create of the same key that raced past
+        // `resolveFile` makes it fail, whatever its extension.
         const txn = yield* liftResult(this.dataSource.txn({
-          compare: [{ target: 'CREATE', key: etcdKey, result: 'EQUAL', createRevision: '0' }],
+          compare: this.availableExtensions.map(ext => ({
+            target: 'CREATE',
+            key: this.fileKey(create.key, ext),
+            result: 'EQUAL',
+            createRevision: '0',
+          })),
           success: [{ requestPut: { key: etcdKey, value: JSON.stringify(value) } }],
         }));
         if (!txn.succeeded) {
@@ -363,15 +372,44 @@ export class EtcdStorageRepository extends StorageRepository {
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`etcd key not found: ${update.key}`));
         }
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && expected !== existing.kv.modRevision) {
+          return yield* Effect.fail(
+            new VersionMismatchError(
+              `etcd object ${update.key} is at revision ${existing.kv.modRevision}, not ${expected}`,
+            ),
+          );
+        }
         if (update.content) {
           const stored = yield* parseStored(existing.kv);
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension,
+            content: update.content,
+          });
           const newValue: StoredAtom = {
             ...stored,
             content: serialized,
             updatedAt: new Date().toISOString(),
           };
-          yield* liftResult(this.dataSource.put(existing.etcdKey, JSON.stringify(newValue)));
+          // With a revisionId the put commits only while `mod_revision` is still that revision;
+          // without one, only while the key exists, so a deleted object is never written back.
+          const txn = yield* liftResult(this.dataSource.txn({
+            compare: [
+              expected === undefined
+                ? { target: 'CREATE', key: existing.etcdKey, result: 'NOT_EQUAL', createRevision: '0' }
+                : { target: 'MOD', key: existing.etcdKey, result: 'EQUAL', modRevision: expected },
+            ],
+            success: [{ requestPut: { key: existing.etcdKey, value: JSON.stringify(newValue) } }],
+          }));
+          if (!txn.succeeded) {
+            const now = yield* liftResult(this.resolveFile(update.key));
+            return yield* Effect.fail(
+              now
+                ? new VersionMismatchError(`etcd object ${update.key} changed since revision ${expected}`)
+                : new NotFoundError(`etcd key not found: ${update.key}`),
+            );
+          }
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -384,7 +422,11 @@ export class EtcdStorageRepository extends StorageRepository {
         const existing = yield* liftResult(this.resolveFile(create.key));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
         const now = new Date().toISOString();
         const etcdKey = existing?.etcdKey ?? this.fileKey(create.key, extension);
@@ -473,16 +515,44 @@ export class EtcdStorageRepository extends StorageRepository {
         );
 
         // ── Round-trip 2: ONE etcd Txn with N `requestDeleteRange` ops for
-        //    files and empty folders. etcd transactions are linearisable.
-        const deletable = [...fileEntries, ...emptyFolders];
-        if (deletable.length > 0) {
-          const ops: TxnOp[] = deletable.map(f => ({
+        //    the files. etcd transactions are linearisable.
+        if (fileEntries.length > 0) {
+          const ops: TxnOp[] = fileEntries.map(f => ({
             requestDeleteRange: { key: f.etcdKey },
           }));
           yield* liftResult(this.dataSource.txn({ success: ops }));
         }
 
-        for (const f of deletable) yield* emit.data(f.key);
+        // ── Round-trip 3: one Txn per empty folder, which deletes its marker
+        //    only while the marker exists and no key sits under the folder.
+        const removedFolders: string[] = [];
+        for (const f of emptyFolders) {
+          const txn = yield* Effect.result(liftResult(this.dataSource.txn({
+            compare: [
+              { target: 'CREATE', key: f.etcdKey, result: 'NOT_EQUAL', createRevision: '0' },
+              ...this.emptyFolderCompares(f.key),
+            ],
+            success: [{ requestDeleteRange: { key: f.etcdKey } }],
+          })));
+          if (Result.isFailure(txn)) {
+            failedEntries.push({ kind: 'failed', key: f.key, error: txn.failure });
+          } else if (txn.success.succeeded) {
+            removedFolders.push(f.key);
+          } else {
+            const stillThere = yield* Effect.result(liftResult(this.folderExists(f.key)));
+            if (Result.isFailure(stillThere)) {
+              failedEntries.push({ kind: 'failed', key: f.key, error: stillThere.failure });
+            } else if (stillThere.success) {
+              nonEmptyFolders.push({ kind: 'non-empty-folder', key: f.key });
+            } else missingEntries.push({ kind: 'missing', key: f.key });
+          }
+        }
+
+        const deletable = [
+          ...fileEntries.map(f => f.key),
+          ...removedFolders,
+        ];
+        for (const key of deletable) yield* emit.data(key);
         for (const f of nonEmptyFolders) {
           yield* emit.recoverableError(new ForbiddenError(`Refusing to delete non-empty folder "${f.key}"`));
         }
@@ -621,6 +691,15 @@ export class EtcdStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Every conditional write is one etcd Txn, whose compares and writes run as one linearisable '
+          + 'step: createObject compares create_revision 0 on the key under every registered extension, updateObject '
+          + 'compares mod_revision with the revisionId, and a folder delete compares create_revision 0 over the key '
+          + 'ranges below the folder.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

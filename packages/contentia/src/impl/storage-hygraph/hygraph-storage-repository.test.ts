@@ -3,6 +3,8 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
+  InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
@@ -47,9 +49,27 @@ const makeRepo = (options: { stage?: HygraphStage, fetch?: typeof fetch } = {}) 
         serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
         deserializeDocumentFileContents: async raw => ({ body: raw }),
       },
+      json: {
+        format: { mediaType: 'application/json' } as never,
+        serializeDocumentFileContents: async content => JSON.stringify(content),
+        deserializeDocumentFileContents: async raw => JSON.parse(raw),
+      },
     },
     defaultFileExtension: 'md',
   });
+
+/** A fetch that runs `before` ahead of the first `operationName` request: another writer landing after our probe. */
+const beforeFirst = (operationName: string, before: () => void): typeof fetch => {
+  let fired = false;
+  return async (input, init) => {
+    const op = (JSON.parse((init?.body as string) ?? '{}') as { operationName?: string }).operationName;
+    if (!fired && op === operationName) {
+      fired = true;
+      before();
+    }
+    return mock.fetch(input, init);
+  };
+};
 
 const failureOf = async (task: PromiseLike<unknown>): Promise<unknown> => {
   try {
@@ -138,6 +158,51 @@ describe('HygraphStorageRepository CRUD', () => {
     };
     const error = await failureOf(ContentiaTask.runPromise(makeRepo({ fetch: failing }).getAtom('notes')));
     expect(error).toBeInstanceOf(ServiceUnavailableError);
+  });
+});
+
+describe('HygraphStorageRepository concurrent writes', () => {
+  it('createObject that loses the race for the path fails with EntryAlreadyExistsError and keeps theirs', async () => {
+    const ts = new Date(0).toISOString();
+    const repo = makeRepo({
+      fetch: beforeFirst('CreateContentiaObject', () => {
+        mock.files.DRAFT.set('theirs', {
+          id: 'theirs',
+          parent: '',
+          name: 'x.json',
+          path: 'x',
+          extension: 'json',
+          content: '{"theirs":true}',
+          createdAt: ts,
+          updatedAt: ts,
+        });
+      }),
+    });
+    const error = await failureOf(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'x', content: { body: 'ours' } })),
+    );
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+    expect(draftFiles().filter(f => f.path === 'x').map(f => f.content)).toEqual(['{"theirs":true}']);
+  });
+
+  it('a schema whose ContentiaObject.path is not unique fails reads instead of allowing two entries per key', async () => {
+    useMock({ uniquePath: false });
+    expect(await failureOf(ContentiaTask.runPromise(makeRepo().getObject('x')))).toBeInstanceOf(InternalError);
+    const error = await failureOf(
+      ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'x', content: { body: 'a' } })),
+    );
+    expect(error).toBeInstanceOf(InternalError);
+    expect(draftFiles()).toHaveLength(0);
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'data', content: { a: 1 }, metadata: { extension: 'json' } }),
+    );
+    const node = draftFiles().find(f => f.path === 'data')!;
+    mock.files.DRAFT.set(node.id, { ...node, content: '{not json' });
+    expect(await failureOf(ContentiaTask.runPromise(repo.getObject('data')))).toBeInstanceOf(InvalidData);
   });
 });
 

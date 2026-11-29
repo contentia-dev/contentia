@@ -5,6 +5,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
@@ -65,6 +66,34 @@ const answer = (path: string, response: () => Response): void => {
 
 const paths = () => fake.calls.map(c => c.path);
 
+/**
+ * Play a concurrent mutation: run `write` once, just before the fake handles the first call to
+ * `path`, as if that mutation committed between the repository's lookup and its own mutation.
+ */
+const raceBefore = (path: string, write: () => void): void => {
+  let done = false;
+  fake.intercept(call => {
+    if (!done && call.path === path) {
+      done = true;
+      write();
+    }
+    return undefined;
+  });
+};
+
+const fileRow = (path: string, parent: string, name: string, extension: string, content: string) => ({
+  _id: `k-${path}`,
+  _creationTime: 1,
+  path,
+  parent,
+  name,
+  extension,
+  content,
+  revision: 1,
+  createdAt: 'x',
+  updatedAt: 'x',
+});
+
 beforeEach(() => {
   fake = createFakeConvex({ url: API, authorization: 'Bearer token', production: true });
 });
@@ -110,6 +139,23 @@ describe('ConvexStorageRepository', () => {
     expect(
       await failureOf(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'b' } })),
     ).toBeInstanceOf(EntryAlreadyExistsError);
+  });
+
+  it('ifAbsent race: a create of the same key with another extension, committed first, fails ours', async () => {
+    const repo = makeRepo();
+    raceBefore('contentia:createFile', () => {
+      fake.files.set('notes/x.json', fileRow('notes/x.json', 'notes', 'x', 'json', '{"theirs":true}'));
+    });
+    expect(
+      await failureOf(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'ours' } })),
+    ).toBeInstanceOf(EntryAlreadyExistsError);
+    expect([...fake.files.keys()]).toEqual(['notes/x.json']);
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const repo = makeRepo();
+    fake.files.set('notes/x.json', fileRow('notes/x.json', 'notes', 'x', 'json', '{not json'));
+    expect(await failureOf(repo.getObject('notes/x'))).toBeInstanceOf(InvalidData);
   });
 
   it('a function error maps by errorData.code only, never by the words in its message', async () => {
@@ -291,6 +337,19 @@ describe('ConvexStorageRepository', () => {
     expect(result.done).toEqual({ removed: 0, skipped: 1 });
     expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
     expect(fake.folders.has('notes')).toBe(true);
+  });
+
+  it('ifEmpty race: a file written into the folder after the lookup keeps the folder', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    raceBefore('contentia:removeFolder', () => {
+      fake.files.set('notes/late.md', fileRow('notes/late.md', 'notes', 'late', 'md', 'theirs'));
+    });
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors.map(e => e.constructor)).toEqual([ForbiddenError]);
+    expect(fake.folders.has('notes')).toBe(true);
+    expect(fake.files.get('notes/late.md')).toMatchObject({ content: 'theirs' });
   });
 
   it('removeAtoms refuses a folder that has children but no folder row', async () => {

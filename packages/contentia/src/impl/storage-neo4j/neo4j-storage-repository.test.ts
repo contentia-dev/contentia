@@ -3,6 +3,7 @@ import {
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
@@ -12,7 +13,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 
 import { Neo4jDataSource } from './neo4j-datasource.js';
 import { Neo4jStorageRepository } from './neo4j-storage-repository.js';
-import { API, createMockNeo4j, DATABASE, neo4jContractCase, PASS, USER } from './testing/index.js';
+import { API, createMockNeo4j, DATABASE, type MockNode, neo4jContractCase, PASS, USER } from './testing/index.js';
 
 runStorageRepositoryContract(neo4jContractCase);
 
@@ -59,6 +60,11 @@ const failureOf = async (task: PromiseLike<unknown>): Promise<unknown> => {
 
 /** The Cypher of a statement, whitespace collapsed. */
 const cypherOf = (s: { statement: string }): string => s.statement.replace(/\s+/g, ' ').trim();
+
+const fileNode = (path: string, parent: string, name: string, extension: string, content: string): MockNode => ({
+  labels: new Set(['ContentiaFile']),
+  props: { path, parent, name, extension, content, revision: 1, createdAt: 'x', updatedAt: 'x' },
+});
 
 beforeEach(() => {
   mock = createMockNeo4j();
@@ -127,6 +133,23 @@ describe('Neo4jStorageRepository', () => {
     expect(error).toBeInstanceOf(EntryAlreadyExistsError);
   });
 
+  it('ifAbsent race: a create of the same key with another extension, committed first, fails ours', async () => {
+    const repo = makeRepo();
+    mock.raceBeforeWrite(graph => {
+      graph.nodes.set('ContentiaFile:notes/x.json', fileNode('notes/x.json', 'notes', 'x', 'json', '{"theirs":true}'));
+    });
+    const error = await failureOf(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'ours' } })),
+    );
+    expect(error).toBeInstanceOf(EntryAlreadyExistsError);
+    expect([...mock.nodes.keys()]).toEqual(['ContentiaFile:notes/x.json']);
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    mock.nodes.set('ContentiaFile:notes/x.json', fileNode('notes/x.json', 'notes', 'x', 'json', '{not json'));
+    expect(await failureOf(ContentiaTask.runPromise(makeRepo().getObject('notes/x')))).toBeInstanceOf(InvalidData);
+  });
+
   it('updateObject SETs the content and raises the revision', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
@@ -154,25 +177,35 @@ describe('Neo4jStorageRepository', () => {
     expect(mock.nodes.get('ContentiaFile:notes/x.md')?.props.content).toBe('b');
   });
 
-  it('updateObject that loses a race with another write fails with VersionMismatchError', async () => {
-    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
-    // Another writer updates the node after our read, before our write.
-    let raced = false;
-    const racing: typeof fetch = async (input, init) => {
-      const body = JSON.parse(init!.body as string) as { statements: Array<{ statement: string }> };
-      if (!raced && body.statements.some(s => cypherOf(s).includes('SET f.content'))) {
-        raced = true;
-        const node = mock.nodes.get('ContentiaFile:notes/x.md')!;
-        node.props.content = 'theirs';
-        node.props.revision = (node.props.revision ?? 0) + 1;
-      }
-      return mock.fetch(input, init);
-    };
+  it('ifVersion race: an update committed before our write fails ours with VersionMismatchError', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    mock.raceBeforeWrite(graph => {
+      const node = graph.nodes.get('ContentiaFile:notes/x.md')!;
+      node.props.content = 'theirs';
+      node.props.revision = 2;
+    });
     const error = await failureOf(
-      ContentiaTask.runPromise(makeRepo(racing).updateObject({ key: 'notes/x', content: { body: 'ours' } })),
+      ContentiaTask.runPromise(
+        repo.updateObject({ key: 'notes/x', content: { body: 'ours' }, metadata: created.metadata }),
+      ),
     );
     expect(error).toBeInstanceOf(VersionMismatchError);
-    expect(mock.nodes.get('ContentiaFile:notes/x.md')?.props.content).toBe('theirs');
+    expect(mock.nodes.get('ContentiaFile:notes/x.md')?.props).toMatchObject({ content: 'theirs', revision: 2 });
+  });
+
+  it('updateObject of a node deleted since the read fails with NotFoundError', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }));
+    mock.raceBeforeWrite(graph => {
+      graph.nodes.delete('ContentiaFile:notes/x.md');
+    });
+    const error = await failureOf(
+      ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'ours' } })),
+    );
+    expect(error).toBeInstanceOf(NotFoundError);
   });
 
   it('a failing lookup propagates instead of reading as "not found"', async () => {
@@ -227,6 +260,20 @@ describe('Neo4jStorageRepository', () => {
     expect(result.data).toEqual(['empty-folder']);
     expect(result.recoverableErrors).toHaveLength(0);
     expect(mock.nodes.has('ContentiaFolder:empty-folder')).toBe(false);
+  });
+
+  it('ifEmpty race: a file committed into the folder after the probe keeps the folder', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
+    mock.raceBeforeWrite(graph => {
+      graph.nodes.set('ContentiaFile:notes/late.md', fileNode('notes/late.md', 'notes', 'late', 'md', 'theirs'));
+      graph.edges.push({ from: 'notes/late.md', to: 'notes', type: 'CHILD_OF' });
+    });
+    const result = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['notes']));
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors.map(e => e.constructor)).toEqual([ForbiddenError]);
+    expect(mock.nodes.has('ContentiaFolder:notes')).toBe(true);
+    expect(mock.edges).toEqual([{ from: 'notes/late.md', to: 'notes', type: 'CHILD_OF' }]);
   });
 
   it('removeAtoms refuses a folder with a file or a sub-folder in it', async () => {

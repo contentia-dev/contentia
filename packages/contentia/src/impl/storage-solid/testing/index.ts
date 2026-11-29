@@ -32,8 +32,12 @@ export interface MockSolid {
  * - every request needs `Authorization: Bearer <TOKEN>`, otherwise 401;
  * - `HEAD` and `GET` on a resource send its strong `ETag`; a `GET` on a container returns Turtle
  *   with an `ldp:contains` triple per child;
- * - `PUT` honours `If-None-Match: *` and `If-Match` (RFC 9110), answering 412 when they fail;
+ * - `PUT` honours `If-None-Match: *` and `If-Match` (RFC 9110, which the protocol requires servers to
+ *   conform to), answering 412 when they fail;
  * - `DELETE` on a container that still contains resources is 409, which the protocol requires.
+ *
+ * Every check and the write it guards run in one turn of the event loop, as on a server that
+ * evaluates preconditions just before it writes.
  */
 export const createMockSolid = (): MockSolid => {
   const resources = new Map<string, MockSolidResource>();

@@ -1,10 +1,13 @@
 import {
   ContentiaStream,
   ContentiaTask,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
+  VersionMismatchError,
 } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -165,8 +168,79 @@ describe('VercelBlobStorageRepository uploads', () => {
       if ((init?.method ?? 'GET').toUpperCase() === 'PUT') fake.seed('notes/x.json', '{"winner":true}');
       return fake.fetch(input, init);
     };
-    await expect(create(makeRepo(undefined, racing), 'notes/x', { v: 1 })).rejects.toThrow(/already exists/i);
+    await expect(create(makeRepo(undefined, racing), 'notes/x', { v: 1 })).rejects.toMatchObject({
+      code: EntryAlreadyExistsError.CODE,
+    });
     expect(fake.store.get('notes/x.json')?.body).toBe('{"winner":true}');
+  });
+
+  it('an update from a revisionId sends it as x-if-match', async () => {
+    const repo = makeRepo();
+    const created = await create(repo, 'notes/x', { v: 1 });
+    await ContentiaTask.runPromise(
+      repo.updateObject({
+        key: 'notes/x',
+        content: { v: 2 } as never,
+        metadata: { revisionId: created.metadata?.revisionId },
+      }),
+    );
+    expect(fake.lastPut?.headers).toMatchObject({
+      'x-if-match': created.metadata?.revisionId,
+      'x-allow-overwrite': '1',
+    });
+  });
+
+  it('an update that races another write fails with VersionMismatchError instead of overwriting', async () => {
+    const repo = makeRepo();
+    const created = await create(repo, 'notes/x', { v: 1 });
+    // The other write lands after the update's listing saw the old ETag, just before its upload.
+    const racing: typeof fetch = async (input, init) => {
+      if ((init?.method ?? 'GET').toUpperCase() === 'PUT') fake.seed('notes/x.json', '{"winner":true}');
+      return fake.fetch(input, init);
+    };
+    await expect(
+      ContentiaTask.runPromise(
+        makeRepo(undefined, racing).updateObject({
+          key: 'notes/x',
+          content: { v: 2 } as never,
+          metadata: { revisionId: created.metadata?.revisionId },
+        }),
+      ),
+    ).rejects.toMatchObject({ code: VersionMismatchError.CODE });
+    expect(fake.store.get('notes/x.json')?.body).toBe('{"winner":true}');
+  });
+
+  it('an update without a revisionId overwrites unconditionally', async () => {
+    const repo = makeRepo();
+    await create(repo, 'notes/x', { v: 1 });
+    fake.seed('notes/x.json', '{"v":"other"}');
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { v: 2 } as never }));
+    expect(fake.lastPut?.headers['x-if-match']).toBeUndefined();
+    expect(updated.content).toEqual({ v: 2 });
+  });
+});
+
+describe('VercelBlobStorageRepository write preconditions', () => {
+  it('declares ifAbsent and ifVersion enforced and ifEmpty best-effort', async () => {
+    const { writePreconditions } = await ContentiaTask.runPromise(makeRepo().getCapabilities());
+    expect(writePreconditions).toMatchObject({ ifAbsent: 'enforced', ifVersion: 'enforced', ifEmpty: 'best-effort' });
+  });
+
+  it('declares ifAbsent best-effort with more than one extension, since a key then has several pathnames', async () => {
+    const repo = new VercelBlobStorageRepository({
+      dataSource: fakeVercelBlobDataSource(fake),
+      serializerRegistry: { ...serializerRegistry, txt: serializerRegistry.json } as never,
+      defaultFileExtension: 'json',
+    });
+    const { writePreconditions } = await ContentiaTask.runPromise(repo.getCapabilities());
+    expect(writePreconditions.ifAbsent).toBe('best-effort');
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    fake.seed('notes/broken.json', '{not json');
+    await expect(ContentiaTask.runPromise(makeRepo().getObject('notes/broken'))).rejects.toMatchObject({
+      code: InvalidData.CODE,
+    });
   });
 });
 

@@ -11,6 +11,7 @@ import type {
   DynamoDBPutInput,
   DynamoDBQueryInput,
   DynamoDBQueryOutput,
+  DynamoDBTransactWriteInput,
 } from '../ddb-client.js';
 import { DdbStorageRepository } from '../ddb-storage-repository.js';
 
@@ -24,6 +25,7 @@ export const inMemoryDynamoDBCommands = {
   PutCommand: class PutCommand extends Command<DynamoDBPutInput> {},
   QueryCommand: class QueryCommand extends Command<DynamoDBQueryInput> {},
   DeleteCommand: class DeleteCommand extends Command<DynamoDBDeleteInput> {},
+  TransactWriteCommand: class TransactWriteCommand extends Command<DynamoDBTransactWriteInput> {},
 } satisfies DynamoDBCommands;
 
 /** Attribute names of a table's composite primary key. Both keys are strings. */
@@ -115,9 +117,41 @@ class Placeholders {
 
 const PATH = String.raw`#?[A-Za-z0-9_]+`;
 const VALUE = String.raw`:[A-Za-z0-9_]+`;
-const CONDITION = new RegExp(String.raw`^\s*(attribute_exists|attribute_not_exists)\(\s*(${PATH})\s*\)\s*$`);
+const CONDITION = new RegExp(
+  String.raw`^\s*(?:(attribute_exists|attribute_not_exists)\(\s*(${PATH})\s*\)|(${PATH})\s*=\s*(${VALUE}))\s*$`,
+);
 const KEY_CONDITION = new RegExp(String.raw`^\s*(${PATH})\s*=\s*(${VALUE})\s*(?:AND\s+(.+?))?\s*$`, 'i');
 const BEGINS_WITH = new RegExp(String.raw`^begins_with\(\s*(${PATH})\s*,\s*(${VALUE})\s*\)$`);
+
+/** DynamoDB's cap on the actions in one `TransactWriteItems` request. */
+const MAX_TRANSACT_ITEMS = 100;
+
+type Condition = (item: DynamoDBItem | undefined) => boolean;
+
+/**
+ * Compile a `ConditionExpression`: `attribute_exists(<path>)`,
+ * `attribute_not_exists(<path>)` or `<path> = <value>`, evaluated against the
+ * item as it is when the write applies (`undefined` when there is none, so
+ * `=` is false). Placeholders resolve now, so unused ones fail validation
+ * before any condition is checked, as on DynamoDB.
+ */
+const compileCondition = (expression: string, placeholders: Placeholders): Condition => {
+  const match = CONDITION.exec(expression);
+  if (!match) throw new Error(`InMemoryDynamoDBDocumentClient: unsupported ConditionExpression ${expression}`);
+  if (match[1] !== undefined) {
+    const attribute = placeholders.name(match[2]!);
+    const wantPresent = match[1] === 'attribute_exists';
+    return item => (item !== undefined && attribute in item) === wantPresent;
+  }
+  const attribute = placeholders.name(match[3]!);
+  const value = placeholders.value(match[4]!);
+  if (typeof value !== 'string' && typeof value !== 'number') {
+    throw new Error('InMemoryDynamoDBDocumentClient: `=` is only modelled for string and number values');
+  }
+  return item => item !== undefined && item[attribute] === value;
+};
+
+const conditionalCheckFailed = () => awsError('ConditionalCheckFailedException', 'The conditional request failed');
 
 /**
  * An in-memory DynamoDB table behind a `DynamoDBDocumentClientLike`, following
@@ -127,8 +161,13 @@ const BEGINS_WITH = new RegExp(String.raw`^begins_with\(\s*(${PATH})\s*,\s*(${VA
  *   strings; anything else is a `ValidationException`. Unknown tables fail
  *   with `ResourceNotFoundException`.
  * - `Get` returns `{ Item }` or `{}`; `Delete` is idempotent.
- * - `Put` honours `attribute_exists(…)` / `attribute_not_exists(…)` conditions,
- *   failing with `ConditionalCheckFailedException`.
+ * - `Put` honours `attribute_exists(…)`, `attribute_not_exists(…)` and
+ *   `<path> = :value` conditions, failing with
+ *   `ConditionalCheckFailedException`.
+ * - `TransactWrite` takes 1–100 `Put` / `ConditionCheck` actions on distinct
+ *   items. It checks every condition first and applies every put or none;
+ *   a failed condition cancels it with `TransactionCanceledException`,
+ *   whose `CancellationReasons` hold one `Code` per action.
  * - `Query` takes `<pk> = :v`, optionally `AND begins_with(<sk>, :v)`, returns
  *   rows in UTF-8 sort-key order and pages through `ExclusiveStartKey` /
  *   `LastEvaluatedKey`. Like DynamoDB, a full page carries a
@@ -138,6 +177,9 @@ const BEGINS_WITH = new RegExp(String.raw`^begins_with\(\s*(${PATH})\s*,\s*(${VA
  * Any other expression or command throws, so a datasource change that relies
  * on more of DynamoDB fails loudly here instead of passing against a fake that
  * silently ignores it.
+ *
+ * {@link beforeNextWrite} races a conflicting write in between a caller's
+ * read and its write.
  */
 export class InMemoryDynamoDBDocumentClient implements DynamoDBDocumentClientLike {
   /** Rows per table. */
@@ -146,6 +188,7 @@ export class InMemoryDynamoDBDocumentClient implements DynamoDBDocumentClientLik
   readonly sent: object[] = [];
   private readonly schemas: Record<string, InMemoryDynamoDBKeySchema>;
   private readonly maxPageItems: number;
+  private nextWriteHook: (() => Promise<void> | void) | undefined;
 
   constructor(options: InMemoryDynamoDBOptions) {
     this.schemas = options.tables;
@@ -160,13 +203,31 @@ export class InMemoryDynamoDBDocumentClient implements DynamoDBDocumentClientLik
     return table;
   }
 
+  /**
+   * Run `hook` once, just before the next `Put`, `Delete` or `TransactWrite`
+   * is applied: a write the hook makes lands between the caller's reads and
+   * its write. The hook is cleared before it runs, so its own writes go
+   * straight through.
+   */
+  beforeNextWrite(hook: () => Promise<void> | void): void {
+    this.nextWriteHook = hook;
+  }
+
   async send(command: object): Promise<unknown> {
     this.sent.push(command);
     const c = inMemoryDynamoDBCommands;
+    const isWrite = command instanceof c.PutCommand || command instanceof c.DeleteCommand
+      || command instanceof c.TransactWriteCommand;
+    if (isWrite && this.nextWriteHook) {
+      const hook = this.nextWriteHook;
+      this.nextWriteHook = undefined;
+      await hook();
+    }
     if (command instanceof c.GetCommand) return this.get(command.input);
     if (command instanceof c.PutCommand) return this.put(command.input);
     if (command instanceof c.QueryCommand) return this.query(command.input);
     if (command instanceof c.DeleteCommand) return this.delete(command.input);
+    if (command instanceof c.TransactWriteCommand) return this.transactWrite(command.input);
     throw new Error(`InMemoryDynamoDBDocumentClient: unsupported command ${command.constructor.name}`);
   }
 
@@ -201,26 +262,95 @@ export class InMemoryDynamoDBDocumentClient implements DynamoDBDocumentClientLik
     return item ? { Item: structuredClone(item) } : {};
   }
 
-  private put({ TableName, Item, ConditionExpression, ExpressionAttributeNames }: DynamoDBPutInput): object {
-    const { table, schema } = this.resolve(TableName);
-    const [pk, sk] = this.keyOf(schema, Item, false);
-    const placeholders = new Placeholders(ExpressionAttributeNames);
-    const existing = table.get(pk)?.get(sk);
-    if (ConditionExpression !== undefined) {
-      const match = CONDITION.exec(ConditionExpression);
-      if (!match) {
-        throw new Error(`InMemoryDynamoDBDocumentClient: unsupported ConditionExpression ${ConditionExpression}`);
-      }
-      const attribute = placeholders.name(match[2]);
-      const present = existing !== undefined && attribute in existing;
-      if (present !== (match[1] === 'attribute_exists')) {
-        throw awsError('ConditionalCheckFailedException', 'The conditional request failed');
-      }
-    }
+  /** Validate one conditional action and return its target key and compiled condition. */
+  private prepare(
+    input: {
+      TableName: string,
+      ConditionExpression?: string,
+      ExpressionAttributeNames?: Record<string, string>,
+      ExpressionAttributeValues?: DynamoDBItem,
+    },
+    key: DynamoDBItem,
+    exactKey: boolean,
+  ): { table: InMemoryDynamoDBTable, pk: string, sk: string, condition: Condition } {
+    const { table, schema } = this.resolve(input.TableName);
+    const [pk, sk] = this.keyOf(schema, key, exactKey);
+    const placeholders = new Placeholders(input.ExpressionAttributeNames, input.ExpressionAttributeValues);
+    const condition = input.ConditionExpression === undefined
+      ? () => true
+      : compileCondition(input.ConditionExpression, placeholders);
     placeholders.assertAllUsed();
+    return { table, pk, sk, condition };
+  }
+
+  private write(table: InMemoryDynamoDBTable, pk: string, sk: string, item: DynamoDBItem): void {
     let partition = table.get(pk);
     if (!partition) table.set(pk, partition = new Map());
-    partition.set(sk, structuredClone(Item));
+    partition.set(sk, structuredClone(item));
+  }
+
+  private put(input: DynamoDBPutInput): object {
+    const { table, pk, sk, condition } = this.prepare(input, input.Item, false);
+    if (!condition(table.get(pk)?.get(sk))) throw conditionalCheckFailed();
+    this.write(table, pk, sk, input.Item);
+    return {};
+  }
+
+  private transactWrite({ TransactItems }: DynamoDBTransactWriteInput): object {
+    if (!Array.isArray(TransactItems) || TransactItems.length < 1 || TransactItems.length > MAX_TRANSACT_ITEMS) {
+      throw validation(
+        `1 validation error detected: Value at 'transactItems' failed to satisfy constraint: `
+          + `Member must have length between 1 and ${MAX_TRANSACT_ITEMS}`,
+      );
+    }
+    const targets = new Set<string>();
+    const actions = TransactItems.map(action => {
+      const kinds = Object.entries(action).filter(([, value]) => value !== undefined).map(([kind]) => kind);
+      if (kinds.length !== 1) {
+        throw validation('TransactItems can only contain one of Check, Put, Update or Delete');
+      }
+      let prepared: ReturnType<InMemoryDynamoDBDocumentClient['prepare']>;
+      let tableName: string;
+      let item: DynamoDBItem | undefined;
+      if (action.Put) {
+        prepared = this.prepare(action.Put, action.Put.Item, false);
+        tableName = action.Put.TableName;
+        item = action.Put.Item;
+      } else if (action.ConditionCheck) {
+        if (!action.ConditionCheck.ConditionExpression) {
+          throw validation('ConditionExpression is required for a ConditionCheck');
+        }
+        prepared = this.prepare(action.ConditionCheck, action.ConditionCheck.Key, true);
+        tableName = action.ConditionCheck.TableName;
+      } else {
+        throw new Error(`InMemoryDynamoDBDocumentClient: unsupported transaction action ${kinds[0]}`);
+      }
+      const target = JSON.stringify([tableName, prepared.pk, prepared.sk]);
+      if (targets.has(target)) {
+        throw validation('Transaction request cannot include multiple operations on one item');
+      }
+      targets.add(target);
+      return { ...prepared, item };
+    });
+    const reasons = actions.map(({ table, pk, sk, condition }) =>
+      condition(table.get(pk)?.get(sk))
+        ? { Code: 'None' }
+        : { Code: 'ConditionalCheckFailed', Message: 'The conditional request failed' }
+    );
+    if (reasons.some(reason => reason.Code !== 'None')) {
+      throw Object.assign(
+        awsError(
+          'TransactionCanceledException',
+          `Transaction cancelled, please refer cancellation reasons for specific reasons [${
+            reasons.map(reason => reason.Code).join(', ')
+          }]`,
+        ),
+        { CancellationReasons: reasons },
+      );
+    }
+    for (const { table, pk, sk, item } of actions) {
+      if (item) this.write(table, pk, sk, item);
+    }
     return {};
   }
 

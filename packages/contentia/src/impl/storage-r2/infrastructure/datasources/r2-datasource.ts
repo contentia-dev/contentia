@@ -1,9 +1,45 @@
 import type { ContentiaResult } from 'contentia/core';
-import { InternalError, NotFoundError } from 'contentia/core';
+import {
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
 import type { Key } from 'contentia/storage';
 import * as Cause from 'effect/Cause';
 import * as Result from 'effect/Result';
 import type { R2Entry } from '../../domain/entities/r2-object.js';
+
+/** Custom-metadata key holding an object's creation time; R2 resets `uploaded` on every put. */
+export const CREATED_AT_METADATA_KEY = 'x-contentia-created-at';
+
+/** Marks an otherwise-empty folder so it shows up in listings. */
+const FOLDER_MARKER = '.keep';
+
+/**
+ * What a conditional write checks: that nothing is stored at the key, or that
+ * the stored object's etag is `etag` (R2's unquoted `R2Object.etag`).
+ */
+export type R2WriteCondition = { readonly kind: 'absent' } | { readonly kind: 'version', readonly etag: string };
+
+/** What {@link R2DataSource.getObjectContents} reads: the body and metadata of one `get`. */
+export interface R2ObjectContents {
+  content: string;
+  /** Key without its extension. */
+  key: string;
+  extension: string;
+  /** R2's unquoted etag of the object read. */
+  etag: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** `createdAt` from the stored custom metadata, falling back to R2's `uploaded`. */
+const createdAtOf = (object: { uploaded: Date, customMetadata?: Record<string, string> }): Date => {
+  const stored = object.customMetadata?.[CREATED_AT_METADATA_KEY];
+  return stored ? new Date(stored) : object.uploaded;
+};
 
 /**
  * R2DataSource provides low-level operations for interacting with Cloudflare R2 storage.
@@ -81,25 +117,44 @@ export class R2DataSource {
   }
 
   /**
-   * Delete multiple objects from R2
+   * Remove each key: an object is deleted; a folder is removed only when
+   * nothing but its `.keep` marker (or a `folder/` placeholder) is in it, and
+   * a folder with anything else in it fails with a `ForbiddenError`. A key
+   * that is neither fails with a `NotFoundError`.
+   *
+   * The check and the delete are separate requests. Only marker objects are
+   * ever deleted, so an object written into the folder in between survives.
    */
   async *deleteObjects(keys: readonly string[]): AsyncGenerator<ContentiaResult<Key>> {
     for (const key of keys) {
       try {
         const resolvedKey = await this.resolveKeyWithExtension(key);
+        if (resolvedKey) {
+          await this.bucket.delete(resolvedKey);
+          yield Result.succeed(this.stripExtension(resolvedKey));
+          continue;
+        }
 
-        if (!resolvedKey) {
+        const folder = this.normalizeKey(key);
+        const prefix = folder ? `${folder}/` : '';
+        // Two marker keys exist at most, so a third key proves the folder has content.
+        const listed = await this.bucket.list({ prefix, limit: 3 });
+        const listedKeys = listed.objects.map(object => object.key);
+        const markers = listedKeys.filter(k => k === prefix || k === `${prefix}${FOLDER_MARKER}`);
+        if (listed.truncated || markers.length < listedKeys.length) {
+          yield Result.fail(new ForbiddenError(`Folder "${key}" is not empty`));
+          continue;
+        }
+        if (markers.length === 0) {
           yield Result.fail(
-            new NotFoundError(`Object at ${key} does not exist`, {
+            new NotFoundError(`Nothing exists at ${key}`, {
               translation: { message: 'storage.r2.fileNotFound' },
             }),
           );
           continue;
         }
-
-        await this.bucket.delete(resolvedKey);
-        const keyWithoutExt = this.stripExtension(resolvedKey);
-        yield Result.succeed(keyWithoutExt);
+        await this.bucket.delete(markers);
+        yield Result.succeed(folder);
       } catch (error) {
         yield Result.fail(
           new InternalError(`Failed to delete object at ${key}`, {
@@ -112,9 +167,10 @@ export class R2DataSource {
   }
 
   /**
-   * Get the contents of an object
+   * Get the contents of an object. The body, etag and timestamps come from
+   * the same `get`, so the etag always belongs to the content returned.
    */
-  async getObjectContents(key: string): Promise<ContentiaResult<{ content: string, key: string, extension: string }>> {
+  async getObjectContents(key: string): Promise<ContentiaResult<R2ObjectContents>> {
     try {
       const normalizedKey = this.normalizeKey(key);
       const resolvedKey = await this.resolveKeyWithExtension(normalizedKey);
@@ -146,7 +202,14 @@ export class R2DataSource {
       // Return key without extension for the interface
       const keyWithoutExt = this.stripExtension(resolvedKey);
 
-      return Result.succeed({ content, key: keyWithoutExt, extension });
+      return Result.succeed({
+        content,
+        key: keyWithoutExt,
+        extension,
+        etag: object.etag,
+        createdAt: createdAtOf(object),
+        updatedAt: object.uploaded,
+      });
     } catch (error) {
       return Result.fail(
         new InternalError(`Failed to get object contents`, {
@@ -199,16 +262,10 @@ export class R2DataSource {
       // Return key without extension for the interface
       const keyWithoutExt = this.stripExtension(resolvedKey);
 
-      // Prefer the stored creation timestamp from custom metadata (set on first write).
-      // Falling back to uploaded is intentional for objects written before this fix.
-      const createdAtStr = object.customMetadata?.['x-contentia-created-at'];
-      const uploadedDate = object.uploaded;
-      const createdAt = createdAtStr ? new Date(createdAtStr) : uploadedDate;
-
       return Result.succeed({
         size: object.size,
-        createdAt,
-        updatedAt: uploadedDate,
+        createdAt: createdAtOf(object),
+        updatedAt: object.uploaded,
         key: keyWithoutExt,
         extension,
         etag: object.etag,
@@ -332,28 +389,35 @@ export class R2DataSource {
    * Create or update an object in R2.
    * Pass `customMetadata` to embed fields that survive subsequent writes (e.g.
    * `x-contentia-created-at` set once on creation so `createdAt` never drifts).
+   *
+   * With a `condition`, R2 checks it as part of the write (`onlyIf`) and
+   * stores nothing when it fails: an `absent` check fails with
+   * `EntryAlreadyExistsError`, a `version` check with `VersionMismatchError`.
+   * Resolves to the key without extension and the new etag.
    */
   async createOrUpdate(
     key: string,
     content: string,
     extension: string,
     customMetadata?: Record<string, string>,
-  ): Promise<ContentiaResult<{ key: string }>> {
+    condition?: R2WriteCondition,
+  ): Promise<ContentiaResult<{ key: string, etag?: string }>> {
     const normalizedKey = this.normalizeKey(key);
     // Strip any extension user may have added and use the provided extension
     const keyWithoutExt = this.stripExtension(normalizedKey);
     const keyWithExt = extension ? `${keyWithoutExt}.${extension}` : keyWithoutExt;
 
+    let stored: R2Object | null;
     try {
-      await this.bucket.put(keyWithExt, content, {
+      stored = await this.bucket.put(keyWithExt, content, {
         httpMetadata: {
           contentType: this.getContentType(extension),
         },
         customMetadata,
+        // `*` is R2's wildcard: "does not match any etag" holds only when no object exists.
+        ...(condition?.kind === 'absent' ? { onlyIf: { etagDoesNotMatch: '*' } } : {}),
+        ...(condition?.kind === 'version' ? { onlyIf: { etagMatches: condition.etag } } : {}),
       });
-
-      // Return key without extension for the interface
-      return Result.succeed({ key: keyWithoutExt });
     } catch (error) {
       return Result.fail(
         new InternalError(`Failed to create or update object`, {
@@ -362,6 +426,19 @@ export class R2DataSource {
         }),
       );
     }
+
+    // A put whose `onlyIf` fails resolves to null instead of an object.
+    if (condition && stored === null) {
+      return Result.fail(
+        condition.kind === 'absent'
+          ? new EntryAlreadyExistsError(`An object with key "${keyWithoutExt}" already exists`, {
+            translation: { message: 'storage.r2.entryAlreadyExists' },
+          })
+          : new VersionMismatchError(`Object "${keyWithoutExt}" changed since revision ${condition.etag}`),
+      );
+    }
+    // Return key without extension for the interface
+    return Result.succeed({ key: keyWithoutExt, etag: stored?.etag });
   }
 
   /**

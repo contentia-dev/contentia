@@ -63,7 +63,7 @@ await repo.removeAtoms(['notes/hello']).collect();
 ```json
 // File: key = "notes/hello"
 {
-  "uri": "at://did:plc:abc/dev.contentia.file/notes:hello.md",
+  "uri": "at://did:plc:abc/dev.contentia.file/notes:hello",
   "cid": "bafyrei…",
   "value": {
     "$type":     "dev.contentia.file",
@@ -103,24 +103,27 @@ uses `:` as the path delimiter instead:
 - Contentia key `notes/hello` → rkey `notes:hello`
 - Contentia key `a/b/c` → rkey `a:b:c`
 
+A file's rkey has no extension; the record value's `extension` field says which serializer reads it.
+So a key is one record, whatever its extension.
+
 Keys must therefore not contain `:`, and characters outside the rkey alphabet are rejected by the
 PDS. The exported `pathToRkey()` and `rkeyToPath()` do the conversion for code that reads the
 records directly.
 
 ## Operation mapping
 
-| Contentia operation         | AT Protocol call(s)                                                                                                                                                                                                                                   |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `getObject(key)`            | One `getRecord` per registered extension, in parallel.                                                                                                                                                                                                |
-| `createObject(key, …)`      | `getRecord` probes, then `putRecord` with `swapRecord: null`, which only writes if the rkey is still free.                                                                                                                                            |
-| `updateObject(key, …)`      | `getRecord` probes, then `putRecord` with `swapRecord` set to the CID it read.                                                                                                                                                                        |
-| `createOrUpdateObject`      | `getRecord` probes, then `putRecord` without `swapRecord`.                                                                                                                                                                                            |
-| `createFolder(key)`         | `getRecord` on the folder collection, then `putRecord` if it is missing.                                                                                                                                                                              |
-| `getFolder(key)`            | `getRecord` on the folder collection; on a miss, a full read of both collections to look for anything under the key.                                                                                                                                  |
-| `removeAtoms([k₁…kₙ])`      | Each key is resolved in turn: file probes, then, on a miss, a folder `getRecord` and (once per call) a full read of both collections to check for children. Then **one `applyWrites`** with a `#delete` action for every file and empty folder found. |
-| `listAtomSummaries(folder)` | A full read of both collections, then the tree is built in memory.                                                                                                                                                                                    |
-| `listAtoms(folder)`         | The same read; objects are built from the records it returned, with no further requests.                                                                                                                                                              |
-| `getCapabilities()`         | No I/O.                                                                                                                                                                                                                                               |
+| Contentia operation         | AT Protocol call(s)                                                                                                                                                                                                                                  |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getObject(key)`            | One `getRecord`.                                                                                                                                                                                                                                     |
+| `createObject(key, …)`      | `getRecord`, then `putRecord` with `swapRecord: null`, which only writes if the rkey is still free.                                                                                                                                                  |
+| `updateObject(key, …)`      | `getRecord`, then `putRecord` with `swapRecord` set to the CID it read.                                                                                                                                                                              |
+| `createOrUpdateObject`      | `getRecord`, then `putRecord` without `swapRecord`.                                                                                                                                                                                                  |
+| `createFolder(key)`         | `getRecord` on the folder collection, then `putRecord` if it is missing.                                                                                                                                                                             |
+| `getFolder(key)`            | `getRecord` on the folder collection; on a miss, a full read of both collections to look for anything under the key.                                                                                                                                 |
+| `removeAtoms([k₁…kₙ])`      | Each key is resolved in turn: a file `getRecord`, then, on a miss, `getLatestCommit` (once), a folder `getRecord` and (once) a full read of both collections to check for children. Then **one `applyWrites`** deleting every file and empty folder. |
+| `listAtomSummaries(folder)` | A full read of both collections, then the tree is built in memory.                                                                                                                                                                                   |
+| `listAtoms(folder)`         | The same read; objects are built from the records it returned, with no further requests.                                                                                                                                                             |
+| `getCapabilities()`         | No I/O.                                                                                                                                                                                                                                              |
 
 `applyWrites` commits the whole batch or none of it. A non-empty folder (one with files or
 sub-folders under it) is not deleted and is reported as a recoverable `ForbiddenError`; a key that
@@ -137,17 +140,30 @@ with no warning.
 
 The cost of a listing grows with the size of the whole repo, not of the folder.
 
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares all three preconditions `enforced`. The PDS checks
+each one inside the commit it writes:
+
+| Precondition | Value      | How                                                                                                                                                                                                   |
+| ------------ | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` | `createObject` writes with `swapRecord: null`, so the PDS only writes if the rkey is free. The rkey has no extension, so a racing create under another extension loses too.                           |
+| `ifVersion`  | `enforced` | `updateObject` writes with `swapRecord` set to the CID it read, after checking a `metadata.revisionId` you pass against that CID.                                                                     |
+| `ifEmpty`    | `enforced` | `removeAtoms` reads the repo's commit before it checks a folder for children, and deletes the folder in an `applyWrites` with that commit as `swapCommit`. Any write to the repo in between fails it. |
+
+A lost swap comes back as `InvalidSwap`: `createObject` then fails with `EntryAlreadyExistsError`
+and `updateObject` with `VersionMismatchError`. `removeAtoms` resolves its keys again and retries,
+three times in all; a repo that changes before every attempt fails it with `VersionMismatchError`,
+and nothing is removed. `swapCommit` covers the whole repo, so an unrelated write to it also costs a
+retry. A batch that deletes only files sends no `swapCommit`. `createOrUpdateObject` is last write
+wins.
+
 ## Caveats
 
 - **Records are public.** Anything in an AT Protocol repo can be read by anyone who can reach the
   PDS.
 - **Unknown lexicons.** `dev.contentia.*` is not a published lexicon, so the PDS stores these
   records without validating them against a schema.
-- **Concurrency.** `updateObject` writes with `swapRecord` set to the CID it read, and checks a
-  `metadata.revisionId` you pass against that CID first. A stale revision, or a concurrent write
-  that lands between the read and the write (`InvalidSwap`), fails with `VersionMismatchError`.
-  `createObject` writes with `swapRecord: null`, so losing a race for the key fails with
-  `EntryAlreadyExistsError`. `createOrUpdateObject` is last write wins.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full read. Cursor
   pagination and `subscribeChanges` are not supported.
 - **Errors.** The lexicon error name wins over the status: `RecordNotFound` → `NotFoundError` (from
@@ -155,4 +171,7 @@ The cost of a listing grows with the size of the whole repo, not of the folder.
   `AuthenticationError`, 403 → `ForbiddenError`, 404 → `NotFoundError`, 409 →
   `EntryAlreadyExistsError`, 429 → `TooManyRequestsError`, 5xx → `ServiceUnavailableError`, a body
   that isn't JSON or anything else → `InternalError`. A failed probe is never read as "not found":
-  `getObject`, `createObject`, `removeAtoms` and the rest fail with the probe's error.
+  `getObject`, `createObject`, `removeAtoms` and the rest fail with the probe's error. Stored
+  content that doesn't parse fails `getObject` with `InvalidData`, and a record whose extension has
+  no registered serializer with `UnsupportedFileTypeError`; `listAtoms` reports either as a
+  recoverable warning and goes on.

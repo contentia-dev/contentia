@@ -21,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +31,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -57,6 +58,15 @@ export interface Neo4jStorageRepositoryOptions {
 const DEFAULT_FILE_LABEL = 'ContentiaFile';
 const DEFAULT_FOLDER_LABEL = 'ContentiaFolder';
 const DEFAULT_RELATIONSHIP_TYPE = 'CHILD_OF';
+
+/**
+ * Cypher reads run at read committed and take no locks, so a check in a `WHERE` can be stale by the
+ * time the write lands. Writing a property takes the node's write lock until the transaction ends,
+ * and reads after it see what other transactions committed. This dummy write is the lock idiom from
+ * Neo4j's "Concurrent data access" docs; the property is removed again in the same statement.
+ */
+const lockNode = (variable: string): string =>
+  `SET ${variable}._contentiaLock = true REMOVE ${variable}._contentiaLock`;
 
 const DEFAULT_IGNORE_LIST = [
   '**/.keep',
@@ -201,30 +211,6 @@ export class Neo4jStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   private filePath(key: string, extension: string): string {
     const stripped = stripSlashes(this.stripExtension(key));
     return `${stripped}.${extension}`;
@@ -277,13 +263,18 @@ export class Neo4jStorageRepository extends StorageRepository {
     return statements;
   }
 
-  /** Link the node at `path` to the folder at `parent`, creating that folder if needed. */
+  /**
+   * Link the node at `path` to the folder at `parent`, creating that folder if needed. The folder's
+   * write lock is taken before the edge is created, so this transaction and a `removeAtoms` of the
+   * folder run one after the other: on a dense node, creating an edge alone takes no node lock.
+   */
   private linkToParentStatement(label: string, path: string, parent: string, now: string): CypherStatement {
     const names = folderNames(parent);
     return {
       statement: `MATCH (f:${label} {path: $path})
              MERGE (p:${this.folderLabel} {path: $parent})
                ON CREATE SET p.name = $parentName, p.parent = $parentParent, p.createdAt = $now, p.updatedAt = $now
+             ${lockNode('p')}
              MERGE (f)-[:${this.relationshipType}]->(p)`,
       parameters: { path, parent, parentName: names.name, parentParent: names.parent, now },
     };
@@ -299,7 +290,11 @@ export class Neo4jStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`Neo4j file node not found: ${key}`));
         }
         const extension = node.extension ?? this.defaultFileExtension;
-        const content = yield* Effect.promise(() => this.deserialize(extension, node.content ?? ''));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension,
+          raw: node.content ?? '',
+        });
         return {
           type: 'object',
           key: stripSlashes(key),
@@ -380,7 +375,11 @@ export class Neo4jStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const { parent, name } = splitPath(this.stripExtension(create.key));
         const fullPath = this.filePath(create.key, extension);
         const now = new Date().toISOString();
@@ -388,7 +387,8 @@ export class Neo4jStorageRepository extends StorageRepository {
         // One `tx/commit` body: CREATE the file node, MERGE every folder above
         // it (each linked to its own parent), then link the file to its
         // folder. The whole thing is atomic at the endpoint — partial
-        // failures roll back.
+        // failures roll back. A concurrent create of the same key fails the
+        // CREATE on the `(parent, name)` uniqueness constraint.
         const statements: CypherStatement[] = [
           {
             statement:
@@ -424,12 +424,20 @@ export class Neo4jStorageRepository extends StorageRepository {
         }
         if (update.content) {
           const extension = existing.extension ?? this.defaultFileExtension;
-          const serialized = yield* Effect.promise(() => this.serialize(extension, update.content!));
-          // The revision check sits in the same statement as the write, so a
-          // concurrent update between our read and this write is caught:
-          // the WHERE matches nothing and no row comes back.
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension,
+            content: update.content,
+          });
+          // The node is locked before its revision is read, so the WHERE sees the
+          // latest committed revision and nothing can change it before the SET:
+          // an update that landed since our read matches nothing.
           const result = yield* liftResult(this.dataSource.run(
-            `MATCH (f:${this.fileLabel} {path: $path}) WHERE $expected IS NULL OR f.revision = $expected SET f.content = $content, f.updatedAt = $now, f.revision = coalesce(f.revision, 0) + 1 RETURN f`,
+            `MATCH (f:${this.fileLabel} {path: $path})
+             ${lockNode('f')}
+             WITH f WHERE $expected IS NULL OR f.revision = $expected
+             SET f.content = $content, f.updatedAt = $now, f.revision = coalesce(f.revision, 0) + 1
+             RETURN f`,
             {
               path: existing.path,
               expected: expected ?? existing.revision ?? null,
@@ -437,7 +445,12 @@ export class Neo4jStorageRepository extends StorageRepository {
               now: new Date().toISOString(),
             },
           ));
-          if (result.data.length === 0) return yield* Effect.fail(mismatch());
+          if (result.data.length === 0) {
+            const stillThere = yield* liftResult(this.findFileNode(update.key));
+            return yield* Effect.fail(
+              stillThere ? mismatch() : new NotFoundError(`Neo4j file node not found: ${update.key}`),
+            );
+          }
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -533,16 +546,33 @@ export class Neo4jStorageRepository extends StorageRepository {
           ));
         }
 
-        // ── Round-trip 3: delete empty folder nodes one by one.
+        // ── Round-trip 3: delete empty folder nodes one by one. Each statement
+        // locks the folder before it looks for children, and a transaction that
+        // links a child to the folder locks it too, so a child written after the
+        // probe above keeps the folder.
+        const removedFolders: string[] = [];
         for (const ef of emptyFolders) {
-          yield* liftResult(this.dataSource.run(
-            `MATCH (f:${this.folderLabel} {path: $path}) DETACH DELETE f`,
+          const result = yield* liftResult(this.dataSource.run(
+            `MATCH (f:${this.folderLabel} {path: $path})
+             ${lockNode('f')}
+             WITH f WHERE NOT EXISTS {
+               MATCH (c) WHERE (c:${this.fileLabel} OR c:${this.folderLabel}) AND c.parent = $path
+             }
+             DETACH DELETE f
+             RETURN count(*) AS deleted`,
             { path: ef.key },
           ));
+          if (Number(result.data[0]?.row[0] ?? 0) > 0) {
+            removedFolders.push(ef.key);
+          } else if (yield* this.hasChild(ef.key)) {
+            nonEmptyFolders.push(ef);
+          } else {
+            trulyMissing.push(ef);
+          }
         }
 
         for (const f of found) yield* emit.data(f.key);
-        for (const ef of emptyFolders) yield* emit.data(ef.key);
+        for (const key of removedFolders) yield* emit.data(key);
         for (const nef of nonEmptyFolders) {
           yield* emit.recoverableError(new ForbiddenError(`Cannot remove non-empty folder: ${nef.key}`));
         }
@@ -550,7 +580,7 @@ export class Neo4jStorageRepository extends StorageRepository {
           yield* emit.recoverableError(new NotFoundError(`Neo4j node not found: ${m.key}`));
         }
         const skipped = skipped0 + nonEmptyFolders.length + trulyMissing.length;
-        return { removed: found.length + emptyFolders.length, skipped };
+        return { removed: found.length + removedFolders.length, skipped };
       })
     );
   }
@@ -656,6 +686,14 @@ export class Neo4jStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: "Each tx/commit is one transaction. createObject relies on the README's uniqueness "
+          + 'constraint on (parent, name). updateObject and the delete of an empty folder lock the node before '
+          + 'they read it, so their check and their write see the same committed state.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

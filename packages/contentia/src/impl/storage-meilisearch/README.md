@@ -87,7 +87,8 @@ with Meilisearch's filter syntax (`parent = "notes"`). `eqFilter`, `andFilter` a
   until `taskTimeoutMs` passes, so a write has been applied when the repository call returns.
 - **Timestamps and revisions.** `createdAt` and `updatedAt` are stored on the document; `createdAt`
   survives updates. `metadata.revisionId` is the document's `revision`, a random token written with
-  every write.
+  every write. `updateObject` with a `metadata.revisionId` that is no longer current fails with
+  `VersionMismatchError`.
 - **Folders.** Creating an object or a folder also writes a folder document for every ancestor that
   doesn't have one, so `a/b/leaf` makes `a` and `a/b` show up in listings and `getFolder`.
   `createFolder` on an existing folder writes nothing. Listing a folder that doesn't exist completes
@@ -102,6 +103,20 @@ with Meilisearch's filter syntax (`parent = "notes"`). `eqFilter`, `andFilter` a
   with a recoverable `NotFoundError`. Deleting an object leaves its folders in place.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full listing. Cursor
   pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` reports how each write precondition holds up when two writers
+race. Meilisearch adds, replaces and deletes documents with no condition on their current state:
+`skipCreation` only skips documents that don't exist, and the edit-by-function route is an
+experimental feature. So every precondition is a lookup, then a queued write task, and a write that
+lands in between goes undetected:
+
+| Precondition | Value         | Why                                                                                                    |
+| ------------ | ------------- | ------------------------------------------------------------------------------------------------------ |
+| `ifAbsent`   | `best-effort` | `createObject` looks the key up under every registered extension, then enqueues the add.               |
+| `ifVersion`  | `best-effort` | `updateObject` compares the document's `revision` with `metadata.revisionId`, then enqueues the write. |
+| `ifEmpty`    | `best-effort` | `removeAtoms` fetches one child of the folder, then enqueues the delete.                               |
 
 ## Errors
 

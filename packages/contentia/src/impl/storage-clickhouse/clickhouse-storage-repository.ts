@@ -3,13 +3,13 @@ import * as Result from 'effect/Result';
 
 import {
   BadRequestError,
-  ContentiaError,
+  type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
   ForbiddenError,
-  InvalidData,
+  InternalError,
   NotFoundError,
   VersionMismatchError,
 } from 'contentia/core';
@@ -22,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -33,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -95,6 +96,8 @@ interface StorageRow {
   parent: string;
   name: string;
   type: 'file' | 'folder';
+  /** Fresh per created object and kept by its updates; `''` for folders. Part of the ORDER BY key. */
+  rowId?: string;
   extension?: string;
   content?: string;
   /** `UInt64`. ClickHouse writes it as a JSON number or, with `output_format_json_quote_64bit_integers = 1`, a string. */
@@ -111,6 +114,17 @@ const revisionOf = (row: StorageRow): string | undefined =>
 /** A version newer than `previous`, so every write to a key changes its revision. */
 const nextVersion = (previous?: StorageRow): number => Math.max(Date.now(), previous ? versionOf(previous) + 1 : 0);
 
+/** A fresh random row id for a created object. */
+const newRowId = (): string => {
+  if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}${
+    Math.random().toString(36).slice(2, 12)
+  }`;
+};
+
+/** `(a, b, …)` of ClickHouse string literals. */
+const tuple = (values: readonly string[]): string => `(${values.map(sqlString).join(', ')})`;
+
 /**
  * A {@link StorageRepository} backed by a ClickHouse `ReplacingMergeTree`
  * table. Every write is an INSERT of a whole row with a higher `version`;
@@ -125,6 +139,7 @@ const nextVersion = (previous?: StorageRow): number => Math.max(Date.now(), prev
  *   parent     String,
  *   name       String,
  *   type       LowCardinality(String),
+ *   rowId      String DEFAULT '',
  *   extension  String DEFAULT '',
  *   content    String DEFAULT '',
  *   version    UInt64 DEFAULT toUnixTimestamp64Milli(now64()),
@@ -132,8 +147,19 @@ const nextVersion = (previous?: StorageRow): number => Math.max(Date.now(), prev
  *   updatedAt  String DEFAULT toString(now64())
  * ) ENGINE = ReplacingMergeTree(version)
  * PRIMARY KEY (type, parent, name)
- * ORDER BY (type, parent, name);
+ * ORDER BY (type, parent, name, rowId);
  * ```
+ *
+ * ClickHouse has no unique constraint, so `createObject` inserts, then
+ * verifies: each created object gets a fresh `rowId`, which is part of the
+ * ORDER BY key so neither a merge nor `FINAL` folds two creates of one key
+ * into one row. After its INSERT is acknowledged, a create reads every live
+ * row for the key; if any row but its own is there, it deletes its own and
+ * fails with `EntryAlreadyExistsError`. Of two racing creates at most one
+ * succeeds, given that a read sees every INSERT acknowledged before it began
+ * (true on a single node; see the README for replicated tables). While two
+ * rows for a key exist, readers pick the one with the earliest `createdAt`,
+ * then the lowest `rowId`.
  *
  * Wire format:
  *
@@ -194,44 +220,6 @@ export class ClickHouseStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private serializerFor(
-    extension: string,
-  ): Effect.Effect<NonNullable<StorageSerializerRegistry[string]>, ContentiaError> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      return Effect.fail(
-        new BadRequestError(
-          `No serializer found for file extension: .${ext}. `
-            + `Available formats: ${this.availableExtensions.join(', ')}`,
-        ),
-      );
-    }
-    return Effect.succeed(serializer);
-  }
-
-  private serialize(extension: string, content: StorageObjectContent): Effect.Effect<string, ContentiaError> {
-    return Effect.flatMap(this.serializerFor(extension), serializer =>
-      Effect.tryPromise({
-        try: () => serializer.serializeDocumentFileContents(content, {}),
-        catch: cause =>
-          cause instanceof ContentiaError
-            ? cause
-            : new InvalidData(`Could not serialize content as .${extension}`, { cause }),
-      }));
-  }
-
-  private deserialize(extension: string, raw: string): Effect.Effect<StorageObjectContent, ContentiaError> {
-    return Effect.flatMap(this.serializerFor(extension), serializer =>
-      Effect.tryPromise({
-        try: () => serializer.deserializeDocumentFileContents(raw, {}),
-        catch: cause =>
-          cause instanceof ContentiaError
-            ? cause
-            : new InvalidData(`Could not parse stored .${extension} content`, { cause }),
-      }));
-  }
-
   private filePath(key: string, extension: string): string {
     const stripped = stripSlashes(this.stripExtension(key));
     return `${stripped}.${extension}`;
@@ -239,20 +227,45 @@ export class ClickHouseStorageRepository extends StorageRepository {
 
   /**
    * Resolve an extension-free key to its object row, or `null` when there is
-   * none. A failed query fails the effect; it never reads as a missing row.
+   * none. When two creates of the key race, both rows are live until the
+   * loser removes its own; every reader then picks the same one, the earliest
+   * `createdAt` and then the lowest `rowId`. A failed query fails the effect;
+   * it never reads as a missing row.
    */
   private findFileRow(key: string): Effect.Effect<StorageRow | null, ContentiaError> {
     const { parent, name } = splitPath(this.stripExtension(key));
     return Effect.map(
       liftResult(this.dataSource.query<StorageRow>(
-        `SELECT path, parent, name, type, extension, content, version, createdAt, updatedAt
+        `SELECT path, parent, name, type, rowId, extension, content, version, createdAt, updatedAt
          FROM ${this.tableName} FINAL
          WHERE type = {type:String} AND parent = {parent:String} AND name = {name:String}
+         ORDER BY createdAt, rowId
          LIMIT 1`,
         { type: TYPE_FILE, parent, name },
       )),
       rows => rows[0] ?? null,
     );
+  }
+
+  /** The `rowId` of every live object row for the key at (`parent`, `name`). */
+  private liveRowIds(parent: string, name: string): Effect.Effect<string[], ContentiaError> {
+    return Effect.map(
+      liftResult(this.dataSource.query<{ rowId: string }>(
+        `SELECT rowId FROM ${this.tableName} FINAL
+         WHERE type = {type:String} AND parent = {parent:String} AND name = {name:String}`,
+        { type: TYPE_FILE, parent, name },
+      )),
+      rows => rows.map(row => String(row.rowId)),
+    );
+  }
+
+  /** Delete the object row a create inserted, and nothing else. */
+  private deleteOwnRow(parent: string, name: string, rowId: string): Effect.Effect<void, ContentiaError> {
+    return liftResult(this.dataSource.exec(
+      `DELETE FROM ${this.tableName}
+       WHERE (type, parent, name, rowId) IN (${tuple([TYPE_FILE, parent, name, rowId])})
+       SETTINGS lightweight_deletes_sync = 2`,
+    ));
   }
 
   /** The folder row at `path`, or `null` when there is none. */
@@ -311,6 +324,8 @@ export class ClickHouseStorageRepository extends StorageRepository {
           parent,
           name,
           type: TYPE_FOLDER,
+          // One id for every folder row, so two writers creating the same folder fold into one row.
+          rowId: '',
           extension: '',
           content: '',
           version: nextVersion(),
@@ -324,7 +339,11 @@ export class ClickHouseStorageRepository extends StorageRepository {
   private toObject(key: string, row: StorageRow): Effect.Effect<StorageObject, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const extension = row.extension || this.defaultFileExtension;
-      const content = yield* this.deserialize(extension, row.content ?? '');
+      const content = yield* deserializeStorageContent(this.serializerRegistry, {
+        key,
+        extension,
+        raw: row.content ?? '',
+      });
       return {
         type: 'object',
         key: stripSlashes(key),
@@ -336,16 +355,21 @@ export class ClickHouseStorageRepository extends StorageRepository {
     });
   }
 
-  /** What `removeAtoms` deletes for `key`: its object row, or its folder row when the folder is empty. */
-  private resolveRemoval(key: string): Effect.Effect<{ type: 'file' | 'folder', path: string }, ContentiaError> {
+  /**
+   * What `removeAtoms` deletes for `key`: every row of its object (both, while
+   * two creates race), or its folder row when the folder is empty.
+   */
+  private resolveRemoval(
+    key: string,
+  ): Effect.Effect<{ type: 'file' | 'folder', parent: string, name: string }, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const file = yield* this.findFileRow(key);
-      if (file) return { type: TYPE_FILE, path: file.path } as const;
+      if (file) return { type: TYPE_FILE, parent: file.parent, name: file.name } as const;
       if (yield* this.hasChildren(key)) {
         return yield* Effect.fail(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
       }
       const folder = yield* this.findFolderRow(key);
-      if (folder) return { type: TYPE_FOLDER, path: key } as const;
+      if (folder) return { type: TYPE_FOLDER, ...splitPath(key) } as const;
       return yield* Effect.fail(new NotFoundError(`ClickHouse row not found: ${key}`));
     });
   }
@@ -407,8 +431,13 @@ export class ClickHouseStorageRepository extends StorageRepository {
     );
   }
 
+  /**
+   * Insert, then verify: the object row goes in with a fresh `rowId`, then
+   * the create reads every live row for the key. If another create's row is
+   * there too, it deletes its own and fails with `EntryAlreadyExistsError`.
+   */
   createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(emit =>
+    return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
         if (!create.content) {
           return yield* Effect.fail(new BadRequestError('Object content is required for creation'));
@@ -428,21 +457,51 @@ export class ClickHouseStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* this.serialize(extension, create.content);
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const now = new Date().toISOString();
         const folders = yield* this.missingFolderRows(parent, now);
-        yield* liftResult(this.dataSource.insertRows(this.tableName, [...folders, {
+        const row = {
           path: this.filePath(create.key, extension),
           parent,
           name,
           type: TYPE_FILE,
+          rowId: newRowId(),
           extension,
           content: serialized,
           version: nextVersion(),
           createdAt: now,
           updatedAt: now,
-        }]));
-        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
+        } satisfies StorageRow;
+        yield* liftResult(this.dataSource.insertRows(this.tableName, [...folders, row]));
+
+        const live = yield* this.liveRowIds(parent, name);
+        if (!live.includes(row.rowId)) {
+          // Reads don't see acknowledged inserts, so the check below would prove nothing.
+          yield* Effect.ignore(this.deleteOwnRow(parent, name, row.rowId));
+          return yield* Effect.fail(
+            new InternalError(
+              `ClickHouse did not return the row just inserted for "${create.key}"; a create can't be verified. `
+                + 'Replicated tables need insert_quorum and select_sequential_consistency.',
+            ),
+          );
+        }
+        if (live.some(id => id !== row.rowId)) {
+          const cleanup = yield* Effect.result(this.deleteOwnRow(parent, name, row.rowId));
+          return yield* Effect.fail(
+            new EntryAlreadyExistsError(
+              Result.isSuccess(cleanup)
+                ? `A concurrent create of "${create.key}" got there first`
+                : `A concurrent create of "${create.key}" got there first, and removing this create's row failed: `
+                  + cleanup.failure.message,
+              Result.isFailure(cleanup) ? { cause: cleanup.failure } : undefined,
+            ),
+          );
+        }
+        return yield* this.toObject(create.key, row);
       })
     );
   }
@@ -465,13 +524,18 @@ export class ClickHouseStorageRepository extends StorageRepository {
         }
         if (!update.content) return yield* this.toObject(update.key, existing);
         const extension = existing.extension || this.defaultFileExtension;
-        const serialized = yield* this.serialize(extension, update.content);
-        // A newer version replaces the row; FINAL reads see it at once.
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: update.key,
+          extension,
+          content: update.content,
+        });
+        // A newer version of the same row id replaces the row; FINAL reads see it at once.
         yield* liftResult(this.dataSource.insertRows(this.tableName, [{
           path: existing.path,
           parent: existing.parent,
           name: existing.name,
           type: TYPE_FILE,
+          rowId: existing.rowId ?? '',
           extension,
           content: serialized,
           version: nextVersion(existing),
@@ -514,7 +578,7 @@ export class ClickHouseStorageRepository extends StorageRepository {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
         let skipped = 0;
-        const targets: Array<{ key: string, type: 'file' | 'folder', path: string }> = [];
+        const targets: Array<{ key: string, type: 'file' | 'folder', parent: string, name: string }> = [];
         for (const key of keys) {
           const k = stripSlashes(key);
           if (k === '') {
@@ -532,12 +596,13 @@ export class ClickHouseStorageRepository extends StorageRepository {
         }
         if (targets.length === 0) return { removed: 0, skipped };
 
-        // One lightweight DELETE for every resolved row. `(type, path)`
-        // keeps an object path from matching a folder of the same name.
-        const tuples = targets.map(t => `(${sqlString(t.type)}, ${sqlString(t.path)})`).join(', ');
+        // One lightweight DELETE for every resolved key. `(type, parent, name)`
+        // keeps an object from matching a folder of the same name, and takes
+        // every row of the key, whatever its extension or row id.
+        const tuples = targets.map(t => tuple([t.type, t.parent, t.name])).join(', ');
         const deleted = yield* Effect.result(liftResult(this.dataSource.exec(
           `DELETE FROM ${this.tableName}
-           WHERE (type, path) IN (${tuples})
+           WHERE (type, parent, name) IN (${tuples})
            SETTINGS lightweight_deletes_sync = 2`,
         )));
         if (Result.isFailure(deleted)) {
@@ -600,6 +665,8 @@ export class ClickHouseStorageRepository extends StorageRepository {
    * in pages of {@link LIST_PAGE_SIZE}, until a page comes back empty. A
    * short page doesn't end the listing: a server profile with
    * `max_result_rows` and `result_overflow_mode = 'break'` cuts pages short.
+   * Pages are ordered by the whole ORDER BY key, so they can't overlap, and a
+   * key with two racing object rows is listed once.
    */
   private listFolderLevel(folderKey: string): Effect.Effect<AtomSummary[], ContentiaError> {
     return Effect.gen({ self: this }, function*() {
@@ -610,19 +677,25 @@ export class ClickHouseStorageRepository extends StorageRepository {
           `SELECT path, parent, name, type, extension
            FROM ${this.tableName} FINAL
            WHERE parent = {parent:String}
-           ORDER BY type, name
+           ORDER BY type, name, rowId
            LIMIT ${LIST_PAGE_SIZE} OFFSET ${rows.length}`,
           { parent },
         ));
         if (page.length === 0) break;
         rows.push(...page);
       }
-      const summaries: AtomSummary[] = rows.map(row => {
+      const seen = new Set<string>();
+      const summaries: AtomSummary[] = [];
+      for (const row of rows) {
         const callerKey = row.parent === '' ? row.name : `${row.parent}/${row.name}`;
-        return row.type === TYPE_FILE
+        const summary: AtomSummary = row.type === TYPE_FILE
           ? { type: 'object-summary', key: callerKey }
           : { type: 'folder-summary', key: callerKey };
-      });
+        const identity = `${summary.type}\u0000${summary.key}`;
+        if (seen.has(identity)) continue;
+        seen.add(identity);
+        summaries.push(summary);
+      }
       return summaries.filter(s => !this.isIgnored(s.key));
     });
   }
@@ -642,6 +715,18 @@ export class ClickHouseStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'ifAbsent: ClickHouse has no unique constraint, so a create inserts its row under a fresh '
+          + "row id, then reads every live row of the key and backs out when another create's row is there. Of "
+          + 'two racing creates at most one succeeds, as long as a read sees every insert acknowledged before it '
+          + 'began: true on one node, and on replicated tables with insert_quorum, insert_quorum_parallel = 0 and '
+          + 'select_sequential_consistency = 1. ifVersion: no compare-and-set; the version is checked, then a '
+          + 'newer row is inserted, and a merge drops the replaced version, so a lost race cannot be undone. '
+          + 'ifEmpty: the emptiness check and the lightweight DELETE are separate statements.',
+        ifAbsent: 'enforced',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

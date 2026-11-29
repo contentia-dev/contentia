@@ -72,11 +72,21 @@ export class UpstashRedisDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Upstash Redis unreachable', { cause }));
     }
-    if (!response.ok) return this.mapStatus(response.status, command.join(' '));
+    // The command name only: the arguments can hold a whole script and an object's content.
+    const name = String(command[0]);
+    // A command that is rejected or fails answers HTTP 400 with `{ error }`.
+    if (!response.ok && response.status !== 400) return this.mapStatus(response.status, name);
 
-    const data = (await response.json()) as RedisCommandResult<T>;
-    if (data.error) {
-      return Result.fail(new InternalError(`Upstash Redis error for ${command[0]}: ${data.error}`));
+    let data: RedisCommandResult<T>;
+    try {
+      data = (await response.json()) as RedisCommandResult<T>;
+    } catch (cause) {
+      return Result.fail(new InternalError(`Upstash returned a response that is not JSON for ${name}`, { cause }));
+    }
+    if (data.error !== undefined || !response.ok) {
+      return Result.fail(
+        new InternalError(`Upstash Redis error for ${name}: ${data.error ?? `HTTP ${response.status}`}`),
+      );
     }
     return Result.succeed(data.result as T);
   }
@@ -101,36 +111,11 @@ export class UpstashRedisDataSource {
       return Result.fail(new ServiceUnavailableError('Upstash Redis unreachable', { cause }));
     }
     if (!response.ok) return this.mapStatus(response.status, 'pipeline');
-    const data = (await response.json()) as RedisCommandResult<T>[];
-    return Result.succeed(data);
-  }
-
-  /**
-   * Iterate `SCAN` until the cursor wraps back to `0`. Returns every key
-   * matching `pattern`. The default `count` of 500 is a hint to Redis, not
-   * a hard limit on returned keys.
-   */
-  async scanAll(pattern: string, count = 500): Promise<ContentiaResult<string[]>> {
-    const seen: string[] = [];
-    let cursor: string | number = 0;
-    while (true) {
-      const stepResult = await this.run<[string, string[]]>([
-        'SCAN',
-        cursor,
-        'MATCH',
-        pattern,
-        'COUNT',
-        count,
-      ]);
-      if (Result.isFailure(stepResult)) return Result.fail(stepResult.failure);
-      const tuple = stepResult.success;
-      const nextCursor: string = tuple[0];
-      const keys: string[] = tuple[1];
-      if (keys && keys.length > 0) seen.push(...keys);
-      if (nextCursor === '0' || nextCursor === '') break;
-      cursor = nextCursor;
+    try {
+      return Result.succeed((await response.json()) as RedisCommandResult<T>[]);
+    } catch (cause) {
+      return Result.fail(new InternalError('Upstash returned a response that is not JSON for pipeline', { cause }));
     }
-    return Result.succeed(seen);
   }
 
   private mapStatus<T>(status: number, context: string): ContentiaResult<T> {

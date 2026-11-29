@@ -223,7 +223,7 @@ const schemas: Record<string, OpenApiSchema> = {
   },
   Capabilities: {
     type: 'object',
-    required: ['compatibilityDate', 'fileExtensions', 'pagination', 'changes'],
+    required: ['compatibilityDate', 'fileExtensions', 'pagination', 'changes', 'writePreconditions'],
     properties: {
       compatibilityDate: {
         type: 'string',
@@ -254,6 +254,35 @@ const schemas: Record<string, OpenApiSchema> = {
         ],
       },
       pagination: ref('PaginationCapability'),
+      writePreconditions: ref('WritePreconditionsCapability'),
+    },
+  },
+  PreconditionEnforcement: {
+    type: 'string',
+    enum: ['enforced', 'best-effort'],
+    description: '`enforced`: the backing service checks the precondition as part of the write, so of two racing '
+      + 'writes that conflict, one fails. `best-effort`: the backend checks the precondition, then writes, in '
+      + 'separate requests; a write that lands between the two goes undetected.',
+  },
+  WritePreconditionsCapability: {
+    type: 'object',
+    description: 'How the backend guards writes against concurrent writers.',
+    required: ['description', 'ifAbsent', 'ifVersion', 'ifEmpty'],
+    properties: {
+      description: { type: 'string' },
+      ifAbsent: {
+        ...ref('PreconditionEnforcement'),
+        description: 'Creating an object fails with 409 `entry_already_exists` when one exists at the key.',
+      },
+      ifVersion: {
+        oneOf: [ref('PreconditionEnforcement'), { const: 'unsupported' }],
+        description: 'Updating an object with the `metadata.revisionId` of an earlier read fails with 409 '
+          + '`version_mismatch` when the object changed since. `unsupported`: not checked; the last write wins.',
+      },
+      ifEmpty: {
+        ...ref('PreconditionEnforcement'),
+        description: 'Removing a folder with anything in it is refused with a `forbidden` warning.',
+      },
     },
   },
   CapabilitiesResource: {

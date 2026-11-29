@@ -22,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -33,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -64,6 +65,12 @@ export interface AtprotoStorageRepositoryOptions {
 
 const DEFAULT_FILE_COLLECTION = 'dev.contentia.file';
 const DEFAULT_FOLDER_COLLECTION = 'dev.contentia.folder';
+
+/**
+ * How many times `removeAtoms` reads the repo again after its `swapCommit`
+ * lost to a concurrent write, before it gives up.
+ */
+const REMOVE_ATTEMPTS = 3;
 
 const DEFAULT_IGNORE_LIST = [
   '**/.keep',
@@ -114,14 +121,22 @@ const isStoredAtom = (record: AtprotoRecord<Record<string, unknown>>): record is
 
 const isUnder = (path: string, folderKey: string): boolean => folderKey === '' || path.startsWith(`${folderKey}/`);
 
+type Resolution =
+  | { readonly kind: 'file', readonly key: string, readonly rkey: string }
+  | { readonly kind: 'folder', readonly key: string, readonly rkey: string }
+  | { readonly kind: 'missing', readonly key: string }
+  | { readonly kind: 'forbidden', readonly key: string };
+
 /**
  * A {@link StorageRepository} backed by an AT Protocol repo on a PDS
  * (Personal Data Server). Records live in two custom collections:
  *
- *   - `dev.contentia.file`   — one record per Contentia file, rkey = `path:with:colons.ext`
+ *   - `dev.contentia.file`   — one record per Contentia file, rkey = `path:with:colons`
  *   - `dev.contentia.folder` — one record per Contentia folder, rkey = `path:with:colons`
  *
- * Both collection names are configurable.
+ * Both collection names are configurable. A file's rkey is its key without
+ * the extension, which the record value carries instead, so one key is one
+ * record whatever its extension.
  *
  * Three traits shape it:
  *
@@ -133,10 +148,11 @@ const isUnder = (path: string, folderKey: string): boolean => folderKey === '' |
  *    the entire repo *is* a DID like `did:plc:abc...`. Multi-tenancy
  *    falls out for free: every tenant has their own DID.
  *
- *  - **`applyWrites` with discriminated-union actions.** `removeAtoms(N)`
- *    ships as one `applyWrites` call with N
- *    `com.atproto.repo.applyWrites#delete` actions. Atomic at the repo
- *    level — partial failures roll back.
+ *  - **Compare-and-swap writes.** `putRecord` takes `swapRecord` (the CID
+ *    the record must be at, or `null` for "must not exist") and
+ *    `applyWrites` takes `swapCommit` (the commit the whole repo must be at).
+ *    The PDS checks both inside the commit, so every write precondition is
+ *    enforced by the PDS.
  *
  * `listRecords` has no key-range filter, so a listing reads both collections
  * in full (following `cursor` to the last page) and builds the folder tree
@@ -185,6 +201,11 @@ export class AtprotoStorageRepository extends StorageRepository {
     return key;
   }
 
+  /** The extension-free path of a key, which is also its file record's path. */
+  private pathOf(key: string): string {
+    return stripSlashes(this.stripExtension(stripSlashes(key)));
+  }
+
   private resolveExtension(key: string, metadata: StorageObject['metadata'] | undefined): string {
     const requested = this.determineExtension(key, {
       metadata,
@@ -194,56 +215,12 @@ export class AtprotoStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   /**
-   * Resolve an extension-free key to its `(record, extension)` pair by
-   * trying each known serializer extension in parallel. Each is a single
-   * `getRecord` round-trip; we resolve in parallel so wall-clock latency
-   * is one round-trip's worth. Any failure other than "record not found"
-   * is returned, never read as a miss.
+   * The file record at a key, in one `getRecord`. `null` when there is none;
+   * any failure other than "record not found" is returned, never read as a miss.
    */
-  private async resolveFile(
-    key: string,
-  ): Promise<ContentiaResult<{ record: StoredRecord, extension: string } | null>> {
-    const rkeyBase = pathToRkey(this.stripExtension(stripSlashes(key)));
-    const probes = await Promise.all(
-      this.availableExtensions.map(async extension => ({
-        extension,
-        result: await this.dataSource.getRecord<StoredAtomValue>(this.fileCollection, `${rkeyBase}.${extension}`),
-      })),
-    );
-    for (const { result } of probes) {
-      if (Result.isFailure(result)) return Result.fail(result.failure);
-    }
-    for (const { extension, result } of probes) {
-      if (Result.isSuccess(result) && result.success !== null) {
-        return Result.succeed({ record: result.success, extension });
-      }
-    }
-    return Result.succeed(null);
+  private resolveFile(key: string): Promise<ContentiaResult<StoredRecord | null>> {
+    return this.dataSource.getRecord<StoredAtomValue>(this.fileCollection, pathToRkey(this.pathOf(key)));
   }
 
   /** Both collections in full. Records without the Contentia fields are skipped. */
@@ -264,20 +241,20 @@ export class AtprotoStorageRepository extends StorageRepository {
     return [...snapshot.files, ...snapshot.folders].some(r => isUnder(r.value.path, folderKey));
   }
 
-  /** The extension a file record was written with: the `extension` field, else the rkey tail. */
-  private extensionOf(record: StoredRecord): string | undefined {
-    const candidates = [record.value.extension, record.uri.slice(record.uri.lastIndexOf('.') + 1)];
-    return candidates.find((ext): ext is string => typeof ext === 'string' && this.availableExtensions.includes(ext));
-  }
-
-  private toStorageObject(
-    key: string,
-    record: StoredRecord,
-    extension: string,
-  ): Effect.Effect<StorageObject, ContentiaError> {
+  /**
+   * The object a file record holds. A record whose extension has no
+   * registered serializer fails with `UnsupportedFileTypeError`, and content
+   * that does not parse with `InvalidData`.
+   */
+  private toStorageObject(key: string, record: StoredRecord): Effect.Effect<StorageObject, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
       const v = record.value;
-      const content = yield* Effect.promise(() => this.deserialize(extension, v.content ?? ''));
+      const extension = v.extension ?? '';
+      const content = yield* deserializeStorageContent(this.serializerRegistry, {
+        key,
+        extension,
+        raw: v.content ?? '',
+      });
       return {
         type: 'object',
         key,
@@ -309,11 +286,11 @@ export class AtprotoStorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const resolved = yield* liftResult(this.resolveFile(key));
-        if (!resolved) {
+        const record = yield* liftResult(this.resolveFile(key));
+        if (!record) {
           return yield* Effect.fail(new NotFoundError(`AT Protocol record not found: ${key}`));
         }
-        return yield* this.toStorageObject(stripSlashes(key), resolved.record, resolved.extension);
+        return yield* this.toStorageObject(stripSlashes(key), record);
       })
     );
   }
@@ -345,8 +322,8 @@ export class AtprotoStorageRepository extends StorageRepository {
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
     return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const file = yield* liftResult(this.resolveFile(key));
-        if (file) return yield* this.toStorageObject(stripSlashes(key), file.record, file.extension);
+        const record = yield* liftResult(this.resolveFile(key));
+        if (record) return yield* this.toStorageObject(stripSlashes(key), record);
         return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
       })
     );
@@ -362,19 +339,22 @@ export class AtprotoStorageRepository extends StorageRepository {
         if (existing) {
           return yield* Effect.fail(
             new EntryAlreadyExistsError(
-              `An object with key "${create.key}" already exists with extension .${existing.extension}`,
+              `An object with key "${create.key}" already exists with extension .${existing.value.extension ?? '?'}`,
             ),
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
-        const { parent, name } = splitPath(this.stripExtension(create.key));
-        const k = stripSlashes(this.stripExtension(create.key));
-        const rkey = `${pathToRkey(k)}.${extension}`;
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
+        const path = this.pathOf(create.key);
+        const { parent, name } = splitPath(path);
         const now = new Date().toISOString();
         const value: StoredAtomValue = {
           $type: this.fileCollection,
-          path: k,
+          path,
           parent,
           name,
           extension,
@@ -383,8 +363,11 @@ export class AtprotoStorageRepository extends StorageRepository {
           updatedAt: now,
         };
         // `swapRecord: null` makes the put create-only: if another writer took
-        // the rkey since the probe, the PDS rejects it with InvalidSwap.
-        yield* liftResult(this.dataSource.putRecord(this.fileCollection, rkey, value, { swapRecord: null })).pipe(
+        // the rkey since the probe, whatever its extension, the PDS rejects it
+        // with InvalidSwap.
+        yield* liftResult(
+          this.dataSource.putRecord(this.fileCollection, pathToRkey(path), value, { swapRecord: null }),
+        ).pipe(
           Effect.mapError(error =>
             error instanceof VersionMismatchError
               ? new EntryAlreadyExistsError(`An object with key "${create.key}" already exists`)
@@ -404,17 +387,19 @@ export class AtprotoStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`AT Protocol record not found: ${update.key}`));
         }
         const expected = update.metadata?.revisionId;
-        if (expected !== undefined && expected !== existing.record.cid) {
+        if (expected !== undefined && expected !== existing.cid) {
           return yield* Effect.fail(
-            new VersionMismatchError(`AT Protocol record ${update.key} is at ${existing.record.cid}, not ${expected}`),
+            new VersionMismatchError(`AT Protocol record ${update.key} is at ${existing.cid}, not ${expected}`),
           );
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
-          const k = stripSlashes(this.stripExtension(update.key));
-          const rkey = `${pathToRkey(k)}.${existing.extension}`;
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.value.extension ?? '',
+            content: update.content,
+          });
           const newValue: StoredAtomValue = {
-            ...existing.record.value,
+            ...existing.value,
             content: serialized,
             updatedAt: new Date().toISOString(),
           };
@@ -423,9 +408,9 @@ export class AtprotoStorageRepository extends StorageRepository {
           // the data source maps to VersionMismatchError.
           yield* liftResult(this.dataSource.putRecord(
             this.fileCollection,
-            rkey,
+            pathToRkey(this.pathOf(update.key)),
             newValue,
-            { swapRecord: existing.record.cid },
+            { swapRecord: existing.cid },
           ));
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
@@ -437,25 +422,28 @@ export class AtprotoStorageRepository extends StorageRepository {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const existing = yield* liftResult(this.resolveFile(create.key));
-        const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
+        const extension = existing?.value.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
-        const { parent, name } = splitPath(this.stripExtension(create.key));
-        const k = stripSlashes(this.stripExtension(create.key));
-        const rkey = `${pathToRkey(k)}.${extension}`;
+        const path = this.pathOf(create.key);
+        const { parent, name } = splitPath(path);
         const now = new Date().toISOString();
         const value: StoredAtomValue = {
           $type: this.fileCollection,
-          path: k,
+          path,
           parent,
           name,
           extension,
           content: serialized,
-          createdAt: existing?.record.value.createdAt ?? now,
+          createdAt: existing?.value.createdAt ?? now,
           updatedAt: now,
         };
-        yield* liftResult(this.dataSource.putRecord(this.fileCollection, rkey, value));
+        yield* liftResult(this.dataSource.putRecord(this.fileCollection, pathToRkey(path), value));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -488,6 +476,14 @@ export class AtprotoStorageRepository extends StorageRepository {
     );
   }
 
+  /**
+   * Resolves every key, then deletes the files and empty folders found in ONE
+   * atomic `applyWrites`. When it deletes a folder, the batch carries the
+   * commit the repo was at before the emptiness check as `swapCommit`, so a
+   * write landing between the check and the delete makes the PDS reject the
+   * batch; the keys are then resolved again, up to {@link REMOVE_ATTEMPTS}
+   * times.
+   */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
@@ -500,78 +496,100 @@ export class AtprotoStorageRepository extends StorageRepository {
           return { removed: 0, skipped: skipped0 };
         }
 
-        // ── Round-trip 1: resolve every key to its (collection, rkey) pair.
-        // For keys that don't resolve as files, probe the folder collection.
-        type ResolvedFile = { kind: 'file', key: string, rkey: string };
-        type ResolvedFolder = { kind: 'folder', key: string, rkey: string };
-        type MissingKey = { kind: 'missing', key: string };
-        type ForbiddenFolder = { kind: 'forbidden', key: string };
-        type Resolution = ResolvedFile | ResolvedFolder | MissingKey | ForbiddenFolder;
-
-        // Read lazily, and only once, the first time a key turns out not to be a file.
-        let snapshot: RepoSnapshot | undefined;
-        const resolved: Resolution[] = [];
-        for (const k of cleanKeys) {
-          const fileResult = yield* liftResult(this.resolveFile(k));
-          if (fileResult) {
-            const rkey = `${pathToRkey(stripSlashes(this.stripExtension(k)))}.${fileResult.extension}`;
-            resolved.push({ kind: 'file', key: k, rkey });
+        for (let attempt = 1;; attempt += 1) {
+          const { resolved, swapCommit } = yield* this.resolveForRemoval(cleanKeys);
+          const deletes = resolved.filter(
+            (r): r is Extract<Resolution, { kind: 'file' | 'folder' }> => r.kind === 'file' || r.kind === 'folder',
+          );
+          const writes: ApplyWritesAction[] = deletes.map(d => ({
+            $type: 'com.atproto.repo.applyWrites#delete',
+            collection: d.kind === 'file' ? this.fileCollection : this.folderCollection,
+            rkey: d.rkey,
+          }));
+          // Only a folder delete has a precondition the repo state can break.
+          const deletesFolder = deletes.some(d => d.kind === 'folder');
+          const applied = yield* Effect.result(liftResult(this.dataSource.applyWrites(
+            writes,
+            deletesFolder && swapCommit !== undefined ? { swapCommit } : {},
+          )));
+          if (Result.isFailure(applied)) {
+            if (!(deletesFolder && applied.failure instanceof VersionMismatchError)) {
+              return yield* Effect.fail(applied.failure);
+            }
+            if (attempt === REMOVE_ATTEMPTS) {
+              return yield* Effect.fail(
+                new VersionMismatchError(
+                  `AT Protocol repo kept changing while removing ${cleanKeys.length} key(s); nothing was removed`,
+                ),
+              );
+            }
             continue;
           }
-          const folderRkey = pathToRkey(k);
-          const folderRecord = yield* liftResult(this.dataSource.getRecord(this.folderCollection, folderRkey));
-          snapshot ??= yield* this.loadSnapshot();
-          // Files and sub-folders both count: a folder with either is not empty.
-          if (this.hasDescendants(snapshot, k)) {
-            resolved.push({ kind: 'forbidden', key: k });
-          } else if (folderRecord) {
-            resolved.push({ kind: 'folder', key: k, rkey: folderRkey });
-          } else {
-            resolved.push({ kind: 'missing', key: k });
-          }
-        }
 
-        const foundFiles = resolved.filter((r): r is ResolvedFile => r.kind === 'file');
-        const foundFolders = resolved.filter((r): r is ResolvedFolder => r.kind === 'folder');
-        const missing = resolved.filter((r): r is MissingKey => r.kind === 'missing');
-        const forbidden = resolved.filter((r): r is ForbiddenFolder => r.kind === 'forbidden');
-
-        // ── Round-trip 2: ONE applyWrites call with all #delete actions.
-        // Combine file and empty-folder deletes into a single atomic write.
-        const allDeletes: Array<ResolvedFile | ResolvedFolder> = [...foundFiles, ...foundFolders];
-        if (allDeletes.length > 0) {
-          const writes: ApplyWritesAction[] = allDeletes.map(f => ({
-            $type: 'com.atproto.repo.applyWrites#delete',
-            collection: f.kind === 'file' ? this.fileCollection : this.folderCollection,
-            rkey: f.rkey,
-          }));
-          const results = yield* liftResult(this.dataSource.applyWrites(writes));
           // applyWrites returns one result per write — surface per-write
           // validation failures as recoverable errors.
-          for (let i = 0; i < results.length; i += 1) {
-            const r = results[i];
+          for (let i = 0; i < applied.success.length; i += 1) {
+            const r = applied.success[i];
             if (r && r.validationStatus && r.validationStatus !== 'valid') {
               yield* emit.recoverableError(
                 new InternalError(
-                  `AT Protocol applyWrites validation failed for ${allDeletes[i]!.key}: ${r.validationStatus}`,
+                  `AT Protocol applyWrites validation failed for ${deletes[i]!.key}: ${r.validationStatus}`,
                 ),
               );
             }
           }
+          let skipped = skipped0;
+          for (const d of deletes) yield* emit.data(d.key);
+          for (const r of resolved) {
+            if (r.kind === 'forbidden') {
+              yield* emit.recoverableError(new ForbiddenError(`Cannot remove non-empty folder: ${r.key}`));
+              skipped += 1;
+            } else if (r.kind === 'missing') {
+              yield* emit.recoverableError(new NotFoundError(`AT Protocol record not found: ${r.key}`));
+              skipped += 1;
+            }
+          }
+          return { removed: deletes.length, skipped };
         }
-
-        for (const f of allDeletes) yield* emit.data(f.key);
-        for (const fb of forbidden) {
-          yield* emit.recoverableError(
-            new ForbiddenError(`Cannot remove non-empty folder: ${fb.key}`),
-          );
-        }
-        for (const m of missing) {
-          yield* emit.recoverableError(new NotFoundError(`AT Protocol record not found: ${m.key}`));
-        }
-        return { removed: allDeletes.length, skipped: skipped0 + missing.length + forbidden.length };
       })
     );
+  }
+
+  /**
+   * Resolve each key to a file, an empty folder, a non-empty folder or
+   * nothing. The first key that is not a file reads the repo's commit, then
+   * the folder record and (once per call) both collections in full; the
+   * commit comes first, so `swapCommit` covers everything the emptiness
+   * check read.
+   */
+  private resolveForRemoval(
+    cleanKeys: readonly string[],
+  ): Effect.Effect<{ resolved: Resolution[], swapCommit?: string }, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      let swapCommit: string | undefined;
+      let snapshot: RepoSnapshot | undefined;
+      const resolved: Resolution[] = [];
+      for (const k of cleanKeys) {
+        const file = yield* liftResult(this.resolveFile(k));
+        if (file) {
+          resolved.push({ kind: 'file', key: k, rkey: pathToRkey(this.pathOf(k)) });
+          continue;
+        }
+        swapCommit ??= (yield* liftResult(this.dataSource.getLatestCommit())).cid;
+        const folderRkey = pathToRkey(k);
+        const folderRecord = yield* liftResult(this.dataSource.getRecord(this.folderCollection, folderRkey));
+        snapshot ??= yield* this.loadSnapshot();
+        // Files and sub-folders both count: a folder with either is not empty.
+        if (this.hasDescendants(snapshot, k)) {
+          resolved.push({ kind: 'forbidden', key: k });
+        } else if (folderRecord) {
+          resolved.push({ kind: 'folder', key: k, rkey: folderRkey });
+        } else {
+          resolved.push({ kind: 'missing', key: k });
+        }
+      }
+      return swapCommit === undefined ? { resolved } : { resolved, swapCommit };
+    });
   }
 
   listAtomSummaries(
@@ -603,12 +621,13 @@ export class AtprotoStorageRepository extends StorageRepository {
             continue;
           }
           const record = filesByPath.get(summary.key);
-          const extension = record ? this.extensionOf(record) : undefined;
-          if (!record || !extension) {
+          if (!record) {
             yield* emit.recoverableError(new NotFoundError(`AT Protocol record not readable: ${summary.key}`));
             continue;
           }
-          yield* emit.data(yield* this.toStorageObject(summary.key, record, extension));
+          const object = yield* Effect.result(this.toStorageObject(summary.key, record));
+          if (Result.isFailure(object)) yield* emit.recoverableError(object.failure);
+          else yield* emit.data(object.success);
         }
         return { total: aggregateTotal };
       })
@@ -665,7 +684,7 @@ export class AtprotoStorageRepository extends StorageRepository {
       fileExtensions: {
         supported: true,
         description:
-          'Each object is one AT Protocol record in the file collection; the extension is encoded into the rkey tail and stored in the record value.',
+          'Each object is one AT Protocol record in the file collection, keyed by its extension-free path; the extension is stored in the record value.',
         supportedExtensions: this.serializerRegistry,
       },
       pagination: {
@@ -675,6 +694,15 @@ export class AtprotoStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'The PDS checks every precondition inside the commit. createObject writes with '
+          + 'swapRecord: null on the extension-free rkey, updateObject with swapRecord set to the CID it read, '
+          + 'and removeAtoms deletes a folder in an applyWrites whose swapCommit is the commit it checked the '
+          + 'folder at.',
+        ifAbsent: 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

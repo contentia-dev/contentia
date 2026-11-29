@@ -1,7 +1,15 @@
 import * as Result from 'effect/Result';
 
-import type { ContentiaResult } from 'contentia/core';
-import { EntryAlreadyExistsError, InternalError, NotFoundError, ServiceUnavailableError } from 'contentia/core';
+import type { ContentiaError, ContentiaResult } from 'contentia/core';
+import {
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  NotFoundError,
+  NotImplementedError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 
 // ---------------------------------------------------------------------------
 // LDAP — structural `LdapOps` abstraction
@@ -74,6 +82,23 @@ export interface LdapModifyChange {
 export interface LdapBulkResult {
   readonly status: 'OK' | 'ERR';
   readonly message?: string;
+  /**
+   * For `ERR`, the `name` the operation's error would carry if it were thrown
+   * (`LdapNotAllowedOnNonLeaf`, `LdapNoSuchObject`, …), so the data source can
+   * map it to a typed error. Without it the failure maps to `InternalError`.
+   */
+  readonly name?: string;
+}
+
+/** Options for {@link LdapOps.modify}. */
+export interface LdapModifyOptions {
+  /**
+   * An RFC 4515 filter the entry must match for the modify to apply. Send it
+   * as the RFC 4528 Assertion Control (OID `1.3.6.1.1.12`, criticality TRUE):
+   * the server evaluates it and applies the changes in one operation, and
+   * refuses with `assertionFailed` (122) when the entry no longer matches.
+   */
+  readonly assertion?: string;
 }
 
 export interface LdapSearchOptions {
@@ -116,11 +141,24 @@ export interface LdapSearchOptions {
  *   - Throw an Error tagged with `name: 'LdapEntryAlreadyExists'` on
  *     `add` against an existing DN (mapped to
  *     {@link EntryAlreadyExistsError}).
+ *   - Throw an Error tagged with `name: 'LdapNotAllowedOnNonLeaf'` on `del`
+ *     of an entry that has children (mapped to {@link ForbiddenError}).
+ *   - Send `options.assertion` of `modify` as the Assertion Control, and
+ *     throw an Error tagged with `name: 'LdapAssertionFailed'` when the
+ *     server answers `assertionFailed` (mapped to {@link VersionMismatchError}).
+ *     A server without the control answers `unavailableCriticalExtension`:
+ *     throw `name: 'LdapUnavailableCriticalExtension'` (mapped to
+ *     {@link NotImplementedError}).
  */
 export interface LdapOps {
   search(options: LdapSearchOptions): Promise<LdapEntry[]>;
   add(dn: string, attributes: Record<string, string | string[]>): Promise<void>;
-  modify(dn: string, changes: ReadonlyArray<LdapModifyChange>): Promise<void>;
+  /**
+   * Applies `changes` atomically. An implementation that ignores
+   * `options.assertion` turns the repository's revision check into a lost
+   * update; see {@link LdapModifyOptions}.
+   */
+  modify(dn: string, changes: ReadonlyArray<LdapModifyChange>, options?: LdapModifyOptions): Promise<void>;
   del(dn: string): Promise<void>;
   /**
    * Atomic batch. Real LDAP doesn't have a native multi-entry transaction
@@ -262,20 +300,35 @@ const isErrorWithName = (err: unknown, name: string): boolean => {
   return e.name === name;
 };
 
-const mapError = (
-  err: unknown,
-  context: string,
-): NotFoundError | EntryAlreadyExistsError | ServiceUnavailableError | InternalError => {
+const mapError = (err: unknown, context: string): ContentiaError => {
   if (isErrorWithName(err, 'LdapNoSuchObject')) {
     return new NotFoundError(`LDAP entry not found: ${context}`, { cause: err });
   }
   if (isErrorWithName(err, 'LdapEntryAlreadyExists')) {
     return new EntryAlreadyExistsError(`LDAP entry already exists: ${context}`, { cause: err });
   }
+  if (isErrorWithName(err, 'LdapNotAllowedOnNonLeaf')) {
+    return new ForbiddenError(`LDAP entry has children: ${context}`, { cause: err });
+  }
+  if (isErrorWithName(err, 'LdapAssertionFailed')) {
+    return new VersionMismatchError(`LDAP entry no longer matches the assertion: ${context}`, { cause: err });
+  }
+  if (isErrorWithName(err, 'LdapUnavailableCriticalExtension')) {
+    return new NotImplementedError(`LDAP server does not support a critical control sent with ${context}`, {
+      cause: err,
+    });
+  }
   if (isErrorWithName(err, 'LdapConnectionFailed')) {
     return new ServiceUnavailableError(`LDAP server unreachable for ${context}`, { cause: err });
   }
   return new InternalError(`LDAP operation failed for ${context}`, { cause: err });
+};
+
+/** A per-op bulk failure as the error it would have thrown, for {@link mapError}. */
+const bulkFailure = (result: LdapBulkResult): Error => {
+  const err = new Error(result.message ?? 'bulk operation failed');
+  if (result.name !== undefined) err.name = result.name;
+  return err;
 };
 
 export interface LdapDataSourceOptions {
@@ -287,8 +340,10 @@ export interface LdapDataSourceOptions {
  * implementation. Adds:
  *
  *  - ContentiaResult-shaped failure mapping (`LdapNoSuchObject`,
- *    `LdapEntryAlreadyExists`, `LdapConnectionFailed` → typed Contentia
- *    errors).
+ *    `LdapEntryAlreadyExists`, `LdapNotAllowedOnNonLeaf`,
+ *    `LdapAssertionFailed`, `LdapUnavailableCriticalExtension`,
+ *    `LdapConnectionFailed` → typed Contentia errors), for thrown errors and
+ *    for per-op `bulkOps` results alike.
  *  - DN/filter helpers re-exported.
  *
  * Use this directly if you want lower-level access; otherwise the
@@ -318,9 +373,13 @@ export class LdapDataSource {
     }
   }
 
-  async modify(dn: string, changes: ReadonlyArray<LdapModifyChange>): Promise<ContentiaResult<void>> {
+  async modify(
+    dn: string,
+    changes: ReadonlyArray<LdapModifyChange>,
+    options: LdapModifyOptions = {},
+  ): Promise<ContentiaResult<void>> {
     try {
-      await this.ops.modify(dn, changes);
+      await this.ops.modify(dn, changes, options);
       return Result.succeed(undefined);
     } catch (err) {
       return Result.fail(mapError(err, dn));
@@ -336,12 +395,27 @@ export class LdapDataSource {
     }
   }
 
-  async bulkOps(operations: ReadonlyArray<LdapBulkOp>): Promise<ContentiaResult<LdapBulkResult[]>> {
+  /**
+   * Runs `operations` as one {@link LdapOps.bulkOps} call. The outer result
+   * fails when the call itself does; each inner result is one operation's
+   * outcome, its failure mapped by the result's `name`. An operation with no
+   * result counts as failed.
+   */
+  async bulkOps(
+    operations: ReadonlyArray<LdapBulkOp>,
+  ): Promise<ContentiaResult<ReadonlyArray<ContentiaResult<void>>>> {
     if (operations.length === 0) return Result.succeed([]);
+    let results: LdapBulkResult[];
     try {
-      return Result.succeed(await this.ops.bulkOps(operations));
+      results = await this.ops.bulkOps(operations);
     } catch (err) {
       return Result.fail(mapError(err, `bulkOps(${operations.length})`));
     }
+    return Result.succeed(operations.map((op, i): ContentiaResult<void> => {
+      const result = results[i] ?? { status: 'ERR', message: 'no result for this operation' };
+      return result.status === 'OK'
+        ? Result.succeed(undefined)
+        : Result.fail(mapError(bulkFailure(result), `${op.kind} ${op.dn}`));
+    }));
   }
 }

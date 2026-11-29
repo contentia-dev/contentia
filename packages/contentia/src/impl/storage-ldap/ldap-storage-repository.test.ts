@@ -1,16 +1,29 @@
 import {
   ContentiaStream,
   ContentiaTask,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
+  NotImplementedError,
   ServiceUnavailableError,
   VersionMismatchError,
 } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { andFilter, buildDn, eqFilter, LdapDataSource, type LdapOps, orFilter, parseDn } from './ldap-datasource.js';
+import {
+  andFilter,
+  buildDn,
+  eqFilter,
+  LdapDataSource,
+  type LdapModifyOptions,
+  type LdapOps,
+  type LdapSearchOptions,
+  orFilter,
+  parseDn,
+} from './ldap-datasource.js';
 import { LdapStorageRepository, type LdapStorageRepositoryOptions } from './ldap-storage-repository.js';
 import {
   BASE_DN,
@@ -24,13 +37,13 @@ import {
 runStorageRepositoryContract(ldapContractCase);
 
 // The repository runs against the shared in-memory fake in `./testing`,
-// wrapped to count calls and record the last search filter.
+// wrapped to count calls and record the last search.
 
 let entries: Map<string, FakeLdapEntry>; // keyed by normalised DN
 let mockOps: LdapOps;
 let searchCount: number;
 let bulkOpsCount: number;
-let lastFilter: string | null = null;
+let lastSearch: LdapSearchOptions | null = null;
 
 // ---------------------------------------------------------------------------
 // Serializer registry
@@ -77,12 +90,12 @@ beforeEach(async () => {
   entries = fake.entries;
   searchCount = 0;
   bulkOpsCount = 0;
-  lastFilter = null;
+  lastSearch = null;
   mockOps = {
     ...fake.ops,
     search: options => {
       searchCount += 1;
-      lastFilter = options.filter;
+      lastSearch = options;
       return fake.ops.search(options);
     },
     bulkOps: operations => {
@@ -146,14 +159,14 @@ describe('LdapStorageRepository', () => {
     expect(created.key).toBe('notes/hello');
     expect(created.metadata?.extension).toBe('md');
     // The entry's entryCSN surfaces as revisionId.
-    const csn = entries.get(normaliseDn(`cn=hello.md,ou=notes,${BASE_DN}`))?.operational['entryCSN'];
+    const csn = entries.get(normaliseDn(`cn=hello,ou=notes,${BASE_DN}`))?.operational['entryCSN'];
     expect(csn).toBeDefined();
     expect(created.metadata?.revisionId).toBe(csn);
 
     // Verify the on-wire entry.
-    const stored = entries.get(normaliseDn(`cn=hello.md,ou=notes,${BASE_DN}`));
+    const stored = entries.get(normaliseDn(`cn=hello,ou=notes,${BASE_DN}`));
     expect(stored?.attributes['objectClass']).toEqual(['top', 'contentiaFile']);
-    expect(stored?.attributes['cn']).toEqual(['hello.md']);
+    expect(stored?.attributes['cn']).toEqual(['hello']);
     expect(stored?.attributes['contentiaParent']).toEqual(['notes']);
     expect(stored?.attributes['contentiaExtension']).toEqual(['md']);
     expect(stored?.attributes['contentiaContent']).toEqual(['hi']);
@@ -172,20 +185,23 @@ describe('LdapStorageRepository', () => {
     expect(entries.has(normaliseDn(`ou=b,ou=a,${BASE_DN}`))).toBe(true);
     expect(entries.has(normaliseDn(`ou=c,ou=b,ou=a,${BASE_DN}`))).toBe(true);
     // And the leaf file.
-    expect(entries.has(normaliseDn(`cn=deep.md,ou=c,ou=b,ou=a,${BASE_DN}`))).toBe(true);
+    expect(entries.has(normaliseDn(`cn=deep,ou=c,ou=b,ou=a,${BASE_DN}`))).toBe(true);
   });
 
-  it('extension-free key resolution uses a single OR-filter search', async () => {
+  it('a key resolves with one base-scope search on its DN, whatever the extension', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(
-      repo.createObject({ type: 'object', key: 'notes/hello', content: { body: 'hi' } }),
+      repo.createObject({ type: 'object', key: 'notes/hello', content: { a: 1 }, metadata: { extension: 'json' } }),
     );
     searchCount = 0;
-    lastFilter = null;
-    await ContentiaTask.runPromise(repo.getObject('notes/hello'));
-    // The repository emits a single search with the OR'd cn filter.
-    // We have md + json registered as extensions.
-    expect(lastFilter).toBe('(&(objectClass=contentiaFile)(|(cn=hello.md)(cn=hello.json)))');
+    lastSearch = null;
+    const fetched = await ContentiaTask.runPromise(repo.getObject('notes/hello'));
+    expect(fetched).toMatchObject({ content: { a: 1 }, metadata: { extension: 'json' } });
+    expect(lastSearch).toMatchObject({
+      base: `cn=hello,ou=notes,${BASE_DN}`,
+      scope: 'base',
+      filter: '(objectClass=contentiaFile)',
+    });
     expect(searchCount).toBe(1);
   });
 
@@ -209,7 +225,7 @@ describe('LdapStorageRepository', () => {
     await ContentiaTask.runPromise(
       repo.updateObject({ key: 'notes/x', content: { body: 'b' } }),
     );
-    const stored = entries.get(normaliseDn(`cn=x.md,ou=notes,${BASE_DN}`));
+    const stored = entries.get(normaliseDn(`cn=x,ou=notes,${BASE_DN}`));
     expect(stored?.attributes['contentiaContent']).toEqual(['b']);
   });
 
@@ -229,7 +245,7 @@ describe('LdapStorageRepository', () => {
     // *The* distinctive trait — exactly one bulkOps call regardless of N.
     expect(bulkOpsCount).toBe(1);
     // Files gone; ancestor OUs preserved.
-    expect(entries.has(normaliseDn(`cn=a.md,ou=notes,${BASE_DN}`))).toBe(false);
+    expect(entries.has(normaliseDn(`cn=a,ou=notes,${BASE_DN}`))).toBe(false);
     expect(entries.has(normaliseDn(`ou=notes,${BASE_DN}`))).toBe(true);
   });
 
@@ -326,22 +342,13 @@ describe('LdapStorageRepository', () => {
     await expect(ContentiaTask.runPromise(repo.getFolder('nowhere'))).rejects.toThrow(/not found/i);
   });
 
-  it('filter escaping protects against LDAP injection via filenames', async () => {
-    // A filename with parens / asterisk / backslash should be escaped per
-    // RFC 4515 in the filter sent over the wire.
+  it('a key with filter metacharacters is read by its DN, never matched as a wildcard', async () => {
     const repo = makeRepo();
-    await ContentiaTask.runPromise(
-      // Note: cn doesn't allow special chars by default in some LDAP servers;
-      // but we *test* the filter escaping behaviour by including a
-      // *star* in the name. Our escape produces \2a — the parser decodes it.
-      repo.createObject({ type: 'object', key: 'a*b', content: { body: 'x' } }),
-    );
-    searchCount = 0;
-    lastFilter = null;
-    await ContentiaTask.runPromise(repo.getObject('a*b'));
-    // The wire filter must escape `*` so it isn't interpreted as wildcard.
-    expect(lastFilter).toContain('\\2a');
-    expect(lastFilter).not.toMatch(/cn=a\*b\./); // unescaped form must not appear
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'aXb', content: { body: 'x' } }));
+    await expect(ContentiaTask.runPromise(repo.getObject('a*b'))).rejects.toBeInstanceOf(NotFoundError);
+
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'a*b', content: { body: 'star' } }));
+    expect((await ContentiaTask.runPromise(repo.getObject('a*b'))).content).toEqual({ body: 'star' });
   });
 });
 
@@ -352,9 +359,9 @@ describe('LdapStorageRepository: root-level entries', () => {
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'top' }));
     await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'top/nested', content: { body: 'n' } }));
 
-    expect(entries.get(normaliseDn(`cn=hello.md,${BASE_DN}`))?.attributes).not.toHaveProperty('contentiaParent');
+    expect(entries.get(normaliseDn(`cn=hello,${BASE_DN}`))?.attributes).not.toHaveProperty('contentiaParent');
     expect(entries.get(normaliseDn(`ou=top,${BASE_DN}`))?.attributes).not.toHaveProperty('contentiaParent');
-    expect(entries.get(normaliseDn(`cn=nested.md,ou=top,${BASE_DN}`))?.attributes['contentiaParent']).toEqual([
+    expect(entries.get(normaliseDn(`cn=nested,ou=top,${BASE_DN}`))?.attributes['contentiaParent']).toEqual([
       'top',
     ]);
 
@@ -400,7 +407,7 @@ describe('LdapStorageRepository: failed lookups', () => {
     await expect(ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['notes/x']))).rejects.toBeInstanceOf(
       ServiceUnavailableError,
     );
-    expect(entries.has(normaliseDn(`cn=x.md,ou=notes,${BASE_DN}`))).toBe(true);
+    expect(entries.has(normaliseDn(`cn=x,ou=notes,${BASE_DN}`))).toBe(true);
   });
 
   it('a depth listing fails with the mapped error when a nested search fails', async () => {
@@ -451,7 +458,7 @@ describe('LdapStorageRepository: revisions', () => {
         repo.updateObject({ key: 'notes/x', content: { body: 'c' }, metadata: created.metadata }),
       ),
     ).rejects.toBeInstanceOf(VersionMismatchError);
-    const stored = entries.get(normaliseDn(`cn=x.md,ou=notes,${BASE_DN}`));
+    const stored = entries.get(normaliseDn(`cn=x,ou=notes,${BASE_DN}`));
     expect(stored?.attributes['contentiaContent']).toEqual(['b']);
   });
 
@@ -463,5 +470,178 @@ describe('LdapStorageRepository: revisions', () => {
     expect(created.metadata?.revisionId).toBeUndefined();
     const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
     expect(updated.content).toEqual({ body: 'b' });
+  });
+});
+
+describe('LdapStorageRepository: concurrent writes', () => {
+  // Each test lets a rival writer, on the same directory, land its write
+  // between this repository's lookups and its own write.
+
+  const xDn = normaliseDn(`cn=x,ou=notes,${BASE_DN}`);
+
+  it('ifAbsent: a create that loses the race fails, and the rival object is kept, whatever its extension', async () => {
+    const rival = makeRepo();
+    let raced = false;
+    const add = mockOps.add;
+    mockOps = {
+      ...mockOps,
+      add: async (dn, attributes) => {
+        if (!raced && normaliseDn(dn) === xDn) {
+          raced = true;
+          await ContentiaTask.runPromise(
+            rival.createObject({
+              type: 'object',
+              key: 'notes/x',
+              content: { rival: true },
+              metadata: { extension: 'json' },
+            }),
+          );
+        }
+        return add(dn, attributes);
+      },
+    };
+
+    const repo = makeRepo();
+    await expect(
+      ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'mine' } })),
+    ).rejects.toBeInstanceOf(EntryAlreadyExistsError);
+    expect(raced).toBe(true);
+    const kept = await ContentiaTask.runPromise(repo.getObject('notes/x'));
+    expect(kept).toMatchObject({ content: { rival: true }, metadata: { extension: 'json' } });
+    expect([...entries.keys()].filter(dn => dn.endsWith(`,ou=notes,${normaliseDn(BASE_DN)}`))).toEqual([xDn]);
+  });
+
+  it('ifVersion: an update that loses the race fails, and the rival update is kept', async () => {
+    const created = await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    const rival = makeRepo();
+    let raced = false;
+    const modify = mockOps.modify;
+    mockOps = {
+      ...mockOps,
+      modify: async (dn, changes, options) => {
+        if (!raced) {
+          raced = true;
+          await ContentiaTask.runPromise(
+            rival.updateObject({ key: 'notes/x', content: { body: 'rival' }, metadata: created.metadata }),
+          );
+        }
+        return modify(dn, changes, options);
+      },
+    };
+
+    await expect(
+      ContentiaTask.runPromise(
+        makeRepo().updateObject({ key: 'notes/x', content: { body: 'mine' }, metadata: created.metadata }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+    expect(raced).toBe(true);
+    expect(entries.get(xDn)?.attributes['contentiaContent']).toEqual(['rival']);
+  });
+
+  it('ifEmpty: a folder that gains a child after the lookup is refused, and the child is kept', async () => {
+    await ContentiaTask.runPromise(makeRepo().createFolder({ type: 'folder', key: 'notes' }));
+    const rival = makeRepo();
+    let raced = false;
+    const bulkOps = mockOps.bulkOps;
+    mockOps = {
+      ...mockOps,
+      bulkOps: async operations => {
+        if (!raced) {
+          raced = true;
+          await ContentiaTask.runPromise(
+            rival.createObject({ type: 'object', key: 'notes/x', content: { body: 'late' } }),
+          );
+        }
+        return bulkOps(operations);
+      },
+    };
+
+    const result = await ContentiaStream.runPromiseCollect(makeRepo().removeAtoms(['notes']));
+    expect(raced).toBe(true);
+    expect(result.done).toEqual({ removed: 0, skipped: 1 });
+    expect(result.recoverableErrors).toHaveLength(1);
+    expect(result.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect(entries.has(normaliseDn(`ou=notes,${BASE_DN}`))).toBe(true);
+    expect(entries.get(xDn)?.attributes['contentiaContent']).toEqual(['late']);
+  });
+
+  it('sends the revision check as an assertion on the modify, and none without a revisionId', async () => {
+    const seen: LdapModifyOptions[] = [];
+    const modify = mockOps.modify;
+    mockOps = {
+      ...mockOps,
+      modify: (dn, changes, options) => (seen.push(options ?? {}), modify(dn, changes, options)),
+    };
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'notes/x', content: { body: 'b' }, metadata: created.metadata }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'c' } }));
+    expect(seen).toEqual([{ assertion: `(entryCSN=${created.metadata?.revisionId})` }, {}]);
+  });
+
+  it('with assertionControl off, sends no assertion and declares ifVersion best-effort', async () => {
+    const seen: Array<LdapModifyOptions | undefined> = [];
+    const modify = mockOps.modify;
+    mockOps = { ...mockOps, modify: (dn, changes, options) => (seen.push(options), modify(dn, changes, options)) };
+    const repo = makeRepo({ assertionControl: false });
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'notes/x', content: { body: 'b' }, metadata: created.metadata }),
+    );
+    expect(seen).toEqual([{}]);
+    // The comparison before the modify still refuses a stale revisionId.
+    await expect(
+      ContentiaTask.runPromise(
+        repo.updateObject({ key: 'notes/x', content: { body: 'c' }, metadata: created.metadata }),
+      ),
+    ).rejects.toBeInstanceOf(VersionMismatchError);
+
+    const { writePreconditions } = await ContentiaTask.runPromise(repo.getCapabilities());
+    expect(writePreconditions).toMatchObject({ ifAbsent: 'enforced', ifVersion: 'best-effort', ifEmpty: 'enforced' });
+    const defaults = await ContentiaTask.runPromise(makeRepo().getCapabilities());
+    expect(defaults.writePreconditions).toMatchObject({ ifAbsent: 'enforced', ifVersion: 'enforced' });
+  });
+
+  it('a server without the Assertion Control fails the update with NotImplementedError', async () => {
+    const created = await ContentiaTask.runPromise(
+      makeRepo().createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
+    );
+    failing('modify', 'LdapUnavailableCriticalExtension');
+    await expect(
+      ContentiaTask.runPromise(
+        makeRepo().updateObject({ key: 'notes/x', content: { body: 'b' }, metadata: created.metadata }),
+      ),
+    ).rejects.toBeInstanceOf(NotImplementedError);
+    expect(entries.get(xDn)?.attributes['contentiaContent']).toEqual(['a']);
+  });
+});
+
+describe('LdapStorageRepository: content', () => {
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const repo = makeRepo({ defaultFileExtension: 'json' });
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { a: 1 } }));
+    entries.get(normaliseDn(`cn=x,ou=notes,${BASE_DN}`))!.attributes['contentiaContent'] = ['{not json'];
+
+    await expect(ContentiaTask.runPromise(repo.getObject('notes/x'))).rejects.toBeInstanceOf(InvalidData);
+  });
+
+  it('stores empty serialized content by leaving the content attribute out', async () => {
+    const repo = makeRepo();
+    await ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'notes/x', content: { body: '' } }));
+    const dn = normaliseDn(`cn=x,ou=notes,${BASE_DN}`);
+    expect(entries.get(dn)?.attributes).not.toHaveProperty('contentiaContent');
+    expect((await ContentiaTask.runPromise(repo.getObject('notes/x'))).content).toEqual({ body: '' });
+
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'filled' } }));
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: '' } }));
+    expect(entries.get(dn)?.attributes).not.toHaveProperty('contentiaContent');
   });
 });

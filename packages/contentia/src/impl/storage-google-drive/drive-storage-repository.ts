@@ -2,7 +2,6 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -11,6 +10,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -21,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,8 +31,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -117,28 +118,9 @@ export class GoogleDriveStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
+  /** A file's `metadata.revisionId`: Drive's `version`, which changes on every change to the file. */
+  private revisionOf(file: DriveFile): string | undefined {
+    return file.version ?? file.md5Checksum;
   }
 
   private stripExtension(name: string): string {
@@ -201,14 +183,18 @@ export class GoogleDriveStorageRepository extends StorageRepository {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${key}"`));
         }
         const raw = yield* liftResult(this.dataSource.getFileContent(resolved.file.id));
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, raw));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw,
+        });
         return {
           type: 'object',
           key,
           createdAt: resolved.file.createdTime,
           updatedAt: resolved.file.modifiedTime,
           content,
-          metadata: { extension: resolved.extension, revisionId: resolved.file.version ?? resolved.file.md5Checksum },
+          metadata: { extension: resolved.extension, revisionId: this.revisionOf(resolved.file) },
         } satisfies StorageObject;
       })
     );
@@ -265,8 +251,14 @@ export class GoogleDriveStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const parentId = yield* liftResult(this.dataSource.ensureFolderChain(parent));
+        // Drive names aren't unique and files.create takes no precondition: a
+        // file another writer created since the probe above is not detected.
         yield* liftResult(
           this.dataSource.createFile(parentId, `${name}.${extension}`, serialized, this.contentTypeFor(extension)),
         );
@@ -283,8 +275,21 @@ export class GoogleDriveStorageRepository extends StorageRepository {
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`No object found at key "${update.key}"`));
         }
+        // Drive v3 takes no precondition on files.update, so this check and the
+        // upload are two requests; a write landing between them goes unseen.
+        const expected = update.metadata?.revisionId;
+        const current = this.revisionOf(existing.file);
+        if (expected !== undefined && expected !== current) {
+          return yield* Effect.fail(
+            new VersionMismatchError(`Object "${update.key}" is at revision ${current ?? '?'}, not ${expected}`),
+          );
+        }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension,
+            content: update.content,
+          });
           yield* liftResult(
             this.dataSource.updateFileContent(
               existing.file.id,
@@ -305,7 +310,11 @@ export class GoogleDriveStorageRepository extends StorageRepository {
         const existing = yield* liftResult(this.resolveFile(parent, name));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
         if (existing) {
           yield* liftResult(
@@ -492,6 +501,15 @@ export class GoogleDriveStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Drive v3 takes no precondition on any write, and names in a folder are not unique. '
+          + 'createObject looks the key up, then creates the file; updateObject compares metadata.revisionId '
+          + "with the file's version, then uploads; removeAtoms lists a folder's children, then deletes it, and "
+          + 'Drive deletes a folder with its descendants.',
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

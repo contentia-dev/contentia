@@ -1,4 +1,12 @@
-import { ContentiaStream, ContentiaTask, EntryAlreadyExistsError, NotFoundError } from '../../../shared/core/index.js';
+import * as Effect from 'effect/Effect';
+
+import {
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  NotFoundError,
+} from '../../../shared/core/index.js';
 
 import type {
   Atom,
@@ -44,7 +52,14 @@ export class InMemoryStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
-    } as Capabilities);
+      writePreconditions: {
+        description: 'Each write checks and applies its precondition synchronously, in one turn of the event loop. '
+          + 'Objects carry no revisionId.',
+        ifAbsent: 'enforced',
+        ifVersion: 'unsupported',
+        ifEmpty: 'enforced',
+      },
+    });
   }
 
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
@@ -95,19 +110,32 @@ export class InMemoryStorageRepository extends StorageRepository {
     return ContentiaTask.succeed(updated);
   }
 
+  /** Removes objects and empty folders; a folder with anything in it is refused. */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
-    const removedKeys: string[] = [];
-    let skipped = 0;
-    for (const key of keys) {
-      if (this.objects.delete(key) || this.folders.delete(key)) removedKeys.push(key);
-      else skipped += 1;
-    }
-    return removedKeys.length > 0
-      ? ContentiaStream.succeedMany<string, RemoveAtomsDone>(removedKeys, {
-        removed: removedKeys.length,
-        skipped,
+    return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
+      Effect.gen({ self: this }, function*() {
+        let removed = 0;
+        let skipped = 0;
+        for (const key of keys) {
+          if (this.objects.delete(key)) {
+            yield* emit.data(key);
+            removed += 1;
+            continue;
+          }
+          const hasChildren = [...this.objects.keys(), ...this.folders].some(k => k.startsWith(`${key}/`));
+          if (hasChildren) {
+            yield* emit.recoverableError(new ForbiddenError(`Folder "${key}" is not empty`));
+            skipped += 1;
+          } else if (this.folders.delete(key)) {
+            yield* emit.data(key);
+            removed += 1;
+          } else {
+            skipped += 1;
+          }
+        }
+        return { removed, skipped };
       })
-      : ContentiaStream.empty<RemoveAtomsDone>({ removed: 0, skipped });
+    );
   }
 
   getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {

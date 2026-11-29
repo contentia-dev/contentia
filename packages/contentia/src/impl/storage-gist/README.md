@@ -102,9 +102,7 @@ GitHub serves files over 10 MB only through `git clone`, so reading one fails wi
   adapter, for larger stores.
 - **Revisions.** `metadata.revisionId` is the latest entry in the gist's `history`, shared by every
   file in the gist. Pass it back on `updateObject` and the update fails with `VersionMismatchError`
-  if the gist has moved on, including when a different file changed. The PATCH endpoint takes no
-  precondition, so the check runs on the read just before the PATCH; a write landing between the two
-  still wins.
+  if the gist has moved on, including when a different file changed.
 - **Blank content.** GitHub treats a file with empty or whitespace-only content as missing (an
   update to blank deletes the file), so `createObject` and `updateObject` refuse content that
   serializes to blank with `BadRequestError`.
@@ -116,8 +114,26 @@ GitHub serves files over 10 MB only through `git clone`, so reading one fails wi
   skipped with a recoverable `NotFoundError`.
 - **Missing folders.** Listing a folder with nothing under it returns `total: 0` with a recoverable
   `NotFoundError`.
+- **Stored content.** A file whose content doesn't parse with its extension's serializer fails
+  `getObject` with `InvalidData`.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the gist's file map. Cursor
   pagination and `subscribeChanges` are not supported.
+
+## Concurrent writes
+
+GitHub supports conditional requests only on reads; `PATCH /gists/{id}` takes no `If-Match`, sha or
+version. Every precondition is checked on the `GET` just before the `PATCH`, and a write by another
+client between the two goes undetected.
+
+- **`ifAbsent`: `best-effort`.** A `PATCH` creates a file or overwrites it, with no create-only
+  form. `createObject` refuses a key the `GET` finds; another create of the same key that lands
+  between the `GET` and the `PATCH` is overwritten.
+- **`ifVersion`: `best-effort`.** `updateObject` compares the caller's `revisionId` with the gist's
+  latest revision from the `GET`. Another write to the same file that lands between the `GET` and
+  the `PATCH` is overwritten.
+- **`ifEmpty`: `best-effort`.** `removeAtoms` refuses a folder the `GET` finds anything in. Removing
+  an empty folder deletes only its `.keep`, so a file added to the folder between the `GET` and the
+  `PATCH` is kept, and the folder with it.
 
 ## Errors
 

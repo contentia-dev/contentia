@@ -54,10 +54,15 @@ export class InMemoryWebFsFileHandle implements WebFsFileHandle {
  * `NotFoundError` `DOMException`s, kind mismatches throw `TypeMismatchError`,
  * and removing a non-empty directory without `recursive` throws
  * `InvalidModificationError`.
+ *
+ * Set {@link beforeRemoveEntry} to run code, such as another writer adding a
+ * child, just before a `removeEntry` call is handled.
  */
 export class InMemoryWebFsDirectoryHandle implements WebFsDirectoryHandle {
   readonly kind = 'directory' as const;
   private readonly children = new Map<string, InMemoryWebFsDirectoryHandle | InMemoryWebFsFileHandle>();
+  /** Runs before each `removeEntry` on this directory is handled. */
+  beforeRemoveEntry: ((name: string) => void | Promise<void>) | undefined;
 
   constructor(readonly name: string = '') {}
 
@@ -90,6 +95,7 @@ export class InMemoryWebFsDirectoryHandle implements WebFsDirectoryHandle {
   }
 
   async removeEntry(name: string, options?: { recursive?: boolean }): Promise<void> {
+    await this.beforeRemoveEntry?.(name);
     const existing = this.children.get(name);
     if (!existing) throw new DOMException(`${name} does not exist`, 'NotFoundError');
     if (existing.kind === 'directory' && existing.children.size > 0 && !options?.recursive) {

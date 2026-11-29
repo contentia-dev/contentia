@@ -4,19 +4,24 @@ import { AtprotoDataSource } from '../atproto-datasource.js';
 import { AtprotoStorageRepository } from '../atproto-storage-repository.js';
 
 // ---------------------------------------------------------------------------
-// In-memory AT Protocol PDS. Covers the six XRPC endpoints the data source
+// In-memory AT Protocol PDS. Covers the seven XRPC endpoints the data source
 // uses and answers the way the reference PDS (bluesky-social/atproto) does:
 //
-//   GET  /xrpc/com.atproto.repo.getRecord    missing → 400 `RecordNotFound`
-//   GET  /xrpc/com.atproto.repo.listRecords  pages of `limit` (default 50, max
-//        100), rkey-descending unless `reverse`, `cursor` = last rkey of a
+//   GET  /xrpc/com.atproto.repo.getRecord       missing → 400 `RecordNotFound`
+//   GET  /xrpc/com.atproto.repo.listRecords     pages of `limit` (default 50,
+//        max 100), rkey-descending unless `reverse`, `cursor` = last rkey of a
 //        non-empty page; `rkeyStart`/`rkeyEnd` are not in the lexicon and are
 //        ignored
-//   POST /xrpc/com.atproto.repo.createRecord taken rkey → bare 500
-//   POST /xrpc/com.atproto.repo.putRecord    `swapRecord`: CID must match,
+//   GET  /xrpc/com.atproto.sync.getLatestCommit the current commit `{cid, rev}`
+//   POST /xrpc/com.atproto.repo.createRecord    taken rkey → bare 500
+//   POST /xrpc/com.atproto.repo.putRecord       `swapRecord`: CID must match,
 //        `null` means "must not exist"; otherwise 400 `InvalidSwap`
 //   POST /xrpc/com.atproto.repo.deleteRecord
-//   POST /xrpc/com.atproto.repo.applyWrites  all-or-nothing
+//   POST /xrpc/com.atproto.repo.applyWrites     all-or-nothing; `swapCommit`
+//        must be the current commit, otherwise 400 `InvalidSwap`
+//
+// Every change to `records` is a new commit, including one a test makes
+// directly to stand in for another writer.
 // ---------------------------------------------------------------------------
 
 export const PDS_URL = 'https://pds.test';
@@ -61,8 +66,25 @@ const contentCid = (value: Record<string, unknown>): string => {
   return `bafyrei${hash.toString(16).padStart(16, '0')}`;
 };
 
+/** A record map whose every `set` or effective `delete` advances the repo commit. */
+class CommittingRecords extends Map<string, MockPdsRecord> {
+  rev = 0;
+  override set(key: string, value: MockPdsRecord): this {
+    this.rev += 1;
+    return super.set(key, value);
+  }
+  override delete(key: string): boolean {
+    const deleted = super.delete(key);
+    if (deleted) this.rev += 1;
+    return deleted;
+  }
+  get commitCid(): string {
+    return `bafyreicommit${String(this.rev).padStart(8, '0')}`;
+  }
+}
+
 export const createMockPds = () => {
-  const records = new Map<string, MockPdsRecord>(); // keyed by `<collection>/<rkey>`
+  const records = new CommittingRecords(); // keyed by `<collection>/<rkey>`
   const requests: MockPdsRequest[] = [];
   const storeKey = (collection: string, rkey: string): string => `${collection}/${rkey}`;
   const uriFor = (collection: string, rkey: string): string => `at://${REPO}/${collection}/${rkey}`;
@@ -146,10 +168,19 @@ export const createMockPds = () => {
       return { status: 200, body: {} };
     }
 
+    if (method === 'GET' && xrpc === 'com.atproto.sync.getLatestCommit') {
+      if (query.get('did') !== REPO) return xrpcError(400, 'RepoNotFound', `Could not find repo: ${query.get('did')}`);
+      return { status: 200, body: { cid: records.commitCid, rev: String(records.rev) } };
+    }
+
     if (method === 'POST' && xrpc === 'com.atproto.repo.applyWrites') {
-      const { writes } = body as {
+      const { writes, swapCommit } = body as {
         writes: Array<{ $type: string, collection: string, rkey: string, value?: Record<string, unknown> }>,
+        swapCommit?: string,
       };
+      if (swapCommit !== undefined && swapCommit !== records.commitCid) {
+        return xrpcError(400, 'InvalidSwap', `Commit was at ${records.commitCid}`);
+      }
       // Validate every write first: the commit applies all of them or none.
       for (const w of writes) {
         const exists = records.has(storeKey(w.collection, w.rkey));

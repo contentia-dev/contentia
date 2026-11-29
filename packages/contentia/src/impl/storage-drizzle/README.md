@@ -16,6 +16,7 @@ import { db, storageTable } from './db'; // your Drizzle db instance and table
 const repo = new DrizzleStorageRepository({
   queryBuilders: {
     keyEquals: value => eq(storageTable.key, value),
+    revisionEquals: value => eq(storageTable.revision, value),
     // Escape LIKE wildcards, so the key `my_post` doesn't match `myXpost`. `!` works as the
     // escape character in SQLite, PostgreSQL and MySQL alike.
     keyStartsWith: prefix =>
@@ -58,19 +59,20 @@ new DrizzleStorageRepository(options: DrizzleStorageRepositoryOptions)
 The repository never imports Drizzle directly; instead it asks you to provide condition factories.
 Return whatever your Drizzle version produces — the types are `unknown` at the boundary.
 
-| Field           | Signature                               | Description                                                                            |
-| --------------- | --------------------------------------- | -------------------------------------------------------------------------------------- |
-| `keyEquals`     | `(value: string) => unknown`            | Exact match on the `key` column.                                                       |
-| `keyStartsWith` | `(prefix: string) => unknown`           | Prefix scan on the `key` column (used for folder listings and child-existence checks). |
-| `depthGt`       | `(value: number) => unknown`            | Exclusive lower bound on the `depth` column.                                           |
-| `depthLte`      | `(value: number) => unknown`            | Upper bound on the `depth` column (controls recursion depth for `listAtoms`).          |
-| `and`           | `(...conditions: unknown[]) => unknown` | Combines multiple conditions with logical AND.                                         |
+| Field            | Signature                               | Description                                                                            |
+| ---------------- | --------------------------------------- | -------------------------------------------------------------------------------------- |
+| `keyEquals`      | `(value: string) => unknown`            | Exact match on the `key` column.                                                       |
+| `revisionEquals` | `(value: string) => unknown`            | Exact match on the `revision` column (guards `updateObject` given a `revisionId`).     |
+| `keyStartsWith`  | `(prefix: string) => unknown`           | Prefix scan on the `key` column (used for folder listings and child-existence checks). |
+| `depthGt`        | `(value: number) => unknown`            | Exclusive lower bound on the `depth` column.                                           |
+| `depthLte`       | `(value: number) => unknown`            | Upper bound on the `depth` column (controls recursion depth for `listAtoms`).          |
+| `and`            | `(...conditions: unknown[]) => unknown` | Combines multiple conditions with logical AND.                                         |
 
 ### `DrizzleStorageCallbacks`
 
 | Field    | Signature                                                                          | Description                                                                                                                                                                                                                                                  |
 | -------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `insert` | `({ values: StorageModel }) => Promise<StorageModel[]>`                            | Insert a single row; return the inserted rows.                                                                                                                                                                                                               |
+| `insert` | `({ values: StorageModel }) => Promise<StorageModel[]>`                            | Insert a single row; return the inserted rows. Must reject when the key exists, which the table's unique `key` column does.                                                                                                                                  |
 | `update` | `({ where: unknown, values: Partial<StorageModel> }) => Promise<StorageModel[]>`   | Update rows matching `where`; return affected rows.                                                                                                                                                                                                          |
 | `delete` | `({ where: unknown }) => Promise<StorageModel[]>`                                  | Delete rows matching `where`; return deleted rows.                                                                                                                                                                                                           |
 | `select` | `({ where: unknown, limit?: number, offset?: number }) => Promise<StorageModel[]>` | Query rows; apply `LIMIT`/`OFFSET` when provided.                                                                                                                                                                                                            |
@@ -86,9 +88,26 @@ type StorageModel = {
   type: string, // "object", or "keep-file" for a folder marker
   content: string, // JSON-serialized StorageObjectContent
   depth: number, // number of path segments; for a folder marker, the folder's
+  revision: string, // opaque token, replaced on every write; exposed as metadata.revisionId
   createdAt: string, // ISO 8601
   updatedAt: string, // ISO 8601
 };
+```
+
+`key` must be the table's primary key, or carry a unique constraint. For SQLite:
+
+```ts
+import { integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+
+export const storageTable = sqliteTable('storage', {
+  key: text('key').primaryKey(),
+  type: text('type').notNull(),
+  content: text('content').notNull(),
+  depth: integer('depth').notNull(),
+  revision: text('revision').notNull(),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
 ```
 
 ## Pagination
@@ -113,7 +132,8 @@ Valid `pagination` shapes for `listAtoms` / `listAtomSummaries`:
   folder's depth. `listAtoms` filters rows with `baseDepth < depth <= baseDepth + options.depth`, so
   a listing returns each folder below it once and never the listed folder itself.
 - **Duplicate keys.** `createObject` fails with `EntryAlreadyExistsError` if the key already exists.
-  Use `createOrUpdateObject` for upsert semantics.
+  Use `createOrUpdateObject` for upsert semantics; when it loses a race to create the key, it
+  updates the row instead.
 - **Safe deletes.** `removeAtoms` removes an empty folder (its marker row) and refuses a folder with
   anything under it, as a recoverable `ForbiddenError`.
 - **Listings on missing folders.** SQL cannot distinguish an empty folder from a missing one — both
@@ -123,6 +143,16 @@ Valid `pagination` shapes for `listAtoms` / `listAtomSummaries`:
   recoverableError so callers can detect stale or misspelled folder keys.
 - **Content serialization.** `StorageObjectContent` is stored as a JSON string in the `content`
   column; invalid JSON on read surfaces as an `InvalidData` recoverableError.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value         | Why                                                                                                                                                                                         |
+| ------------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced`    | `createObject` inserts the row, and the unique `key` column makes a duplicate insert fail. A failed insert whose key exists afterwards becomes `EntryAlreadyExistsError`.                   |
+| `ifVersion`  | `enforced`    | `updateObject` given `metadata.revisionId` runs `UPDATE ... WHERE key = ? AND revision = ?`, a compare-and-set in one statement. When no row matches, it fails with `VersionMismatchError`. |
+| `ifEmpty`    | `best-effort` | `removeAtoms` selects the rows under a folder, then deletes its marker row, in two statements. A row inserted under the folder in between goes undetected.                                  |
 
 ## Known limitations
 

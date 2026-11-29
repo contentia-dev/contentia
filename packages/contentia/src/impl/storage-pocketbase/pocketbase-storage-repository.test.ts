@@ -1,8 +1,10 @@
 import {
   ContentiaStream,
   ContentiaTask,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   VersionMismatchError,
 } from 'contentia/core';
@@ -152,6 +154,90 @@ describe('PocketBaseStorageRepository revisions', () => {
       repo.updateObject({ key: 'hello', content: { body: 'two' }, metadata: created.metadata }),
     );
     expect(updated.content).toEqual({ body: 'two' });
+  });
+});
+
+describe('PocketBaseStorageRepository concurrent writes', () => {
+  /** A `fetch` that lets `before` act as another writer just before each request reaches PocketBase. */
+  const racing = (before: (method: string, body: Record<string, unknown>) => void): typeof fetch => (input, init) => {
+    before((init?.method ?? 'GET').toUpperCase(), JSON.parse((init?.body as string | undefined) ?? '{}'));
+    return mock.fetch(input, init);
+  };
+  const otherWriter = (fields: Record<string, string>) =>
+    mock.records.set(`other-${fields.path}`, {
+      id: `other-${fields.path}`,
+      collectionName: COLLECTION,
+      created: '2026-01-01T00:00:00.000Z',
+      updated: '2026-01-01T00:00:00.000Z',
+      ...fields,
+    });
+
+  it('createObject that loses the race to another create fails with EntryAlreadyExistsError', async () => {
+    // Another writer creates the key after the duplicate lookup, before this create's POST.
+    const repo = makeRepo(racing((method, body) => {
+      if (method === 'POST' && body.path === 'hello') {
+        otherWriter({ parent: '', name: 'hello.md', path: 'hello', type: 'file', extension: 'md', content: 'theirs' });
+      }
+    }));
+    const result = await ContentiaTask.runPromiseResult(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'mine' } }),
+    );
+    expect(Result.isFailure(result) && result.failure).toBeInstanceOf(EntryAlreadyExistsError);
+    expect([...mock.records.values()].filter(r => r.path === 'hello').map(r => r.content)).toEqual(['theirs']);
+  });
+
+  it('createObject counts an ancestor folder another writer created first as created', async () => {
+    const repo = makeRepo(racing((method, body) => {
+      if (method === 'POST' && body.path === 'notes') {
+        otherWriter({ parent: '', name: 'notes', path: 'notes', type: 'folder' });
+      }
+    }));
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'notes/a', content: { body: 'x' } }),
+    );
+    expect(created.key).toBe('notes/a');
+    expect([...mock.records.values()].filter(r => r.path === 'notes')).toHaveLength(1);
+  });
+
+  it('createObject fails when an ancestor path holds a file', async () => {
+    await ContentiaTask.runPromise(makeRepo().createObject({ type: 'object', key: 'a', content: { body: 'file' } }));
+    const result = await ContentiaTask.runPromiseResult(
+      makeRepo().createObject({ type: 'object', key: 'a/b', content: { body: 'x' } }),
+    );
+    expect(Result.isFailure(result) && result.failure).toBeInstanceOf(EntryAlreadyExistsError);
+    expect([...mock.records.values()].map(r => r.path)).toEqual(['a']);
+  });
+});
+
+describe('PocketBaseStorageRepository serialization', () => {
+  it('fails getObject with InvalidData when the stored content does not parse', async () => {
+    const repo = new PocketBaseStorageRepository({
+      url: URL_BASE,
+      auth: { token: 'pb-test-jwt' },
+      fetch: mock.fetch,
+      serializerRegistry: {
+        json: {
+          format: { mediaType: 'application/json' } as never,
+          serializeDocumentFileContents: async content => JSON.stringify(content),
+          deserializeDocumentFileContents: async raw => JSON.parse(raw) as Record<string, unknown>,
+        },
+      },
+      defaultFileExtension: 'json',
+    });
+    mock.records.set('broken', {
+      id: 'broken',
+      collectionName: COLLECTION,
+      created: '2026-01-01T00:00:00.000Z',
+      updated: '2026-01-01T00:00:00.000Z',
+      parent: '',
+      name: 'broken.json',
+      path: 'broken',
+      type: 'file',
+      extension: 'json',
+      content: '{ not json',
+    });
+    const result = await ContentiaTask.runPromiseResult(repo.getObject('broken'));
+    expect(Result.isFailure(result) && result.failure).toBeInstanceOf(InvalidData);
   });
 });
 

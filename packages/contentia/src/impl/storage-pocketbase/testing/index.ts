@@ -129,6 +129,11 @@ export const matchFilter = (filter: string, record: PbRecord): boolean => {
  * `requests`. `created`/`updated` come from `now`, at millisecond
  * resolution like PocketBase's autodate fields, so two writes in the same
  * millisecond get the same `updated`.
+ *
+ * The collection has the unique index on `path` the README requires: a
+ * `POST` or `PATCH` that would give two records the same `path` answers 400
+ * with `data.path.code` `validation_not_unique`, the shape PocketBase's
+ * `NormalizeUniqueIndexError` produces from SQLite's constraint error.
  */
 export const createMockPb = (options: { now?: () => Date } = {}) => {
   const now = options.now ?? (() => new Date());
@@ -139,6 +144,17 @@ export const createMockPb = (options: { now?: () => Date } = {}) => {
 
   const json = (body: unknown, init?: ResponseInit) =>
     new Response(JSON.stringify(body), { ...init, headers: { 'Content-Type': 'application/json' } });
+
+  /** The unique-index failure, or `undefined` when `record` keeps every `path` unique. */
+  const uniquePathViolation = (record: PbRecord, message: string): Response | undefined => {
+    const clash = [...records.values()].some(r => r.id !== record.id && r.path === record.path);
+    if (!clash) return undefined;
+    return json({
+      data: { path: { code: 'validation_not_unique', message: 'Value must be unique.' } },
+      message,
+      status: 400,
+    }, { status: 400 });
+  };
 
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
@@ -175,6 +191,8 @@ export const createMockPb = (options: { now?: () => Date } = {}) => {
       const id = newId();
       const stamp = now().toISOString();
       const record: PbRecord = { id, collectionName: COLLECTION, created: stamp, updated: stamp, ...body };
+      const violation = uniquePathViolation(record, 'Failed to create record.');
+      if (violation) return violation;
       records.set(id, record);
       return json(record);
     }
@@ -191,6 +209,8 @@ export const createMockPb = (options: { now?: () => Date } = {}) => {
         if (!existing) return json({ message: 'not found' }, { status: 404 });
         const body = JSON.parse((init?.body as string) ?? '{}') as Record<string, unknown>;
         const updated: PbRecord = { ...existing, ...body, updated: now().toISOString() };
+        const violation = uniquePathViolation(updated, 'Failed to update record.');
+        if (violation) return violation;
         records.set(id, updated);
         return json(updated);
       }

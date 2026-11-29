@@ -29,6 +29,27 @@ export interface DynamoDBPutInput {
   Item: DynamoDBItem;
   ConditionExpression?: string;
   ExpressionAttributeNames?: Record<string, string>;
+  ExpressionAttributeValues?: DynamoDBItem;
+}
+
+/** A condition on an item that a `TransactWriteItems` request checks but doesn't write. */
+export interface DynamoDBConditionCheckInput {
+  TableName: string;
+  Key: DynamoDBItem;
+  ConditionExpression: string;
+  ExpressionAttributeNames?: Record<string, string>;
+  ExpressionAttributeValues?: DynamoDBItem;
+}
+
+/** One action of a `TransactWriteItems` request; set exactly one field. */
+export interface DynamoDBTransactWriteItem {
+  Put?: DynamoDBPutInput;
+  ConditionCheck?: DynamoDBConditionCheckInput;
+}
+
+/** A `TransactWriteItems` request: every action applies, or none does. */
+export interface DynamoDBTransactWriteInput {
+  TransactItems: DynamoDBTransactWriteItem[];
 }
 
 export interface DynamoDBQueryInput {
@@ -66,4 +87,5 @@ export interface DynamoDBCommands {
   PutCommand: new(input: DynamoDBPutInput) => object;
   QueryCommand: new(input: DynamoDBQueryInput) => object;
   DeleteCommand: new(input: DynamoDBDeleteInput) => object;
+  TransactWriteCommand: new(input: DynamoDBTransactWriteInput) => object;
 }

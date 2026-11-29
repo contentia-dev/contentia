@@ -4,16 +4,54 @@ import type { StorageContractCase } from 'contentia/storage/testing';
 import { type SanityDocument, type SanityMutation } from '../sanity-datasource.js';
 import { SanityStorageRepository } from '../sanity-storage-repository.js';
 
-const PROJECT = 'proj';
-const DATASET = 'production';
-const API_URL = `https://mock.sanity.test`;
-const API_VERSION = 'v2024-09-01';
+// ---------------------------------------------------------------------------
+// In-memory Sanity Content Lake. Handles the exact GROQ queries the repository
+// emits (matched as literal strings; parsing GROQ in general is out of scope)
+// and the mutations it sends to `/data/mutate`:
+//
+//   create             409 when a document with the `_id` exists
+//   createIfNotExists  no-op when it exists
+//   createOrReplace
+//   patch              404 when missing; 409 when `ifRevisionID` isn't `_rev`
+//   delete
+//
+// A request's mutations are one transaction: they all apply or, on the first
+// failure, none do. Every document a transaction changes gets a new `_rev`.
+// ---------------------------------------------------------------------------
 
-interface StoredDoc extends SanityDocument {
+export const PROJECT = 'proj';
+export const DATASET = 'production';
+export const API_URL = `https://mock.sanity.test`;
+export const API_VERSION = 'v2024-09-01';
+
+export interface StoredDoc extends SanityDocument {
   _rev: string;
 }
 
-const createMockSanity = () => {
+const json = (status: number, body: unknown): Response =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+/**
+ * Sanity's transaction failure envelope: `type: 'mutationError'` with one
+ * `items` entry per failed mutation. The repository reads only `description`;
+ * the per-item `type` is filled in only where Sanity's docs name it.
+ */
+const mutationError = (
+  status: number,
+  index: number,
+  id: string,
+  description: string,
+  type?: string,
+): Response =>
+  json(status, {
+    error: {
+      type: 'mutationError',
+      description: `The mutation(s) failed: ${description}`,
+      items: [{ index, error: { ...(type ? { type } : {}), id, description } }],
+    },
+  });
+
+export const createMockSanity = () => {
   const docs = new Map<string, StoredDoc>();
   let revCounter = 0;
   const newRev = (): string => `rev-${++revCounter}`;
@@ -63,6 +101,59 @@ const createMockSanity = () => {
     throw new Error(`unhandled GROQ query in mock: ${q}`);
   };
 
+  /** Apply one transaction to a copy of the store; commit the copy only if every mutation succeeds. */
+  const transact = (mutations: readonly SanityMutation[]): Response => {
+    const next = new Map(docs);
+    const rev = newRev();
+    const now = new Date().toISOString();
+    const results: Array<{ id: string, operation: string }> = [];
+    for (const [index, mutation] of mutations.entries()) {
+      if ('create' in mutation) {
+        const doc = mutation.create;
+        if (next.has(doc._id)) {
+          return mutationError(
+            409,
+            index,
+            doc._id,
+            `Document "${doc._id}" already exists`,
+            'documentAlreadyExistsError',
+          );
+        }
+        next.set(doc._id, { ...doc, _createdAt: now, _updatedAt: now, _rev: rev });
+        results.push({ id: doc._id, operation: 'create' });
+      } else if ('createIfNotExists' in mutation) {
+        const doc = mutation.createIfNotExists;
+        if (!next.has(doc._id)) next.set(doc._id, { ...doc, _createdAt: now, _updatedAt: now, _rev: rev });
+        results.push({ id: doc._id, operation: 'create' });
+      } else if ('createOrReplace' in mutation) {
+        const doc = mutation.createOrReplace;
+        const existing = next.get(doc._id);
+        next.set(doc._id, { ...doc, _createdAt: existing?._createdAt ?? now, _updatedAt: now, _rev: rev });
+        results.push({ id: doc._id, operation: 'createOrReplace' });
+      } else if ('patch' in mutation) {
+        const { id, set, ifRevisionID } = mutation.patch;
+        const existing = next.get(id);
+        if (!existing) return mutationError(404, index, id, `Document "${id}" not found`);
+        if (ifRevisionID !== undefined && existing._rev !== ifRevisionID) {
+          return mutationError(
+            409,
+            index,
+            id,
+            `Document "${id}" has unexpected revision ID ("${existing._rev}"), expected "${ifRevisionID}"`,
+          );
+        }
+        next.set(id, { ...existing, ...(set ?? {}), _updatedAt: now, _rev: rev });
+        results.push({ id, operation: 'update' });
+      } else if ('delete' in mutation) {
+        next.delete(mutation.delete.id);
+        results.push({ id: mutation.delete.id, operation: 'delete' });
+      }
+    }
+    docs.clear();
+    for (const [id, doc] of next) docs.set(id, doc);
+    return json(200, { transactionId: `tx-${revCounter}`, results });
+  };
+
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
     const method = (init?.method ?? 'GET').toUpperCase();
@@ -77,88 +168,36 @@ const createMockSanity = () => {
       };
       try {
         const result = runQuery(body.query, body.params ?? {});
-        return new Response(JSON.stringify({ result, ms: 0, query: body.query }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return json(200, { result, ms: 0, query: body.query });
       } catch (error) {
-        return new Response(
-          JSON.stringify({ error: { description: (error as Error).message } }),
-          { status: 400, headers: { 'Content-Type': 'application/json' } },
-        );
+        return json(400, { error: { description: (error as Error).message } });
       }
     }
 
     if (url.pathname === mutatePath && method === 'POST') {
       const body = JSON.parse((init?.body as string) ?? '{}') as { mutations: SanityMutation[] };
-      const results: Array<{ id: string, operation: string }> = [];
-      for (const mutation of body.mutations) {
-        if ('create' in mutation) {
-          const doc = mutation.create;
-          if (docs.has(doc._id)) {
-            return new Response(
-              JSON.stringify({ error: { description: `Document ${doc._id} already exists` } }),
-              { status: 409, headers: { 'Content-Type': 'application/json' } },
-            );
-          }
-          const now = new Date().toISOString();
-          docs.set(doc._id, { ...doc, _createdAt: now, _updatedAt: now, _rev: newRev() } as StoredDoc);
-          results.push({ id: doc._id, operation: 'create' });
-        } else if ('createIfNotExists' in mutation) {
-          const doc = mutation.createIfNotExists;
-          if (!docs.has(doc._id)) {
-            const now = new Date().toISOString();
-            docs.set(doc._id, { ...doc, _createdAt: now, _updatedAt: now, _rev: newRev() } as StoredDoc);
-          }
-          results.push({ id: doc._id, operation: 'create' });
-        } else if ('createOrReplace' in mutation) {
-          const doc = mutation.createOrReplace;
-          const existing = docs.get(doc._id);
-          const now = new Date().toISOString();
-          docs.set(doc._id, {
-            ...doc,
-            _createdAt: existing?._createdAt ?? now,
-            _updatedAt: now,
-            _rev: newRev(),
-          } as StoredDoc);
-          results.push({ id: doc._id, operation: 'createOrReplace' });
-        } else if ('patch' in mutation) {
-          const { id, set, ifRevisionID } = mutation.patch;
-          const existing = docs.get(id);
-          if (!existing) {
-            return new Response(
-              JSON.stringify({ error: { description: `Document ${id} not found` } }),
-              { status: 404, headers: { 'Content-Type': 'application/json' } },
-            );
-          }
-          if (ifRevisionID && existing._rev !== ifRevisionID) {
-            return new Response(
-              JSON.stringify({ error: { description: 'Revision mismatch' } }),
-              { status: 409, headers: { 'Content-Type': 'application/json' } },
-            );
-          }
-          docs.set(id, {
-            ...existing,
-            ...(set ?? {}),
-            _updatedAt: new Date().toISOString(),
-            _rev: newRev(),
-          });
-          results.push({ id, operation: 'update' });
-        } else if ('delete' in mutation) {
-          docs.delete(mutation.delete.id);
-          results.push({ id: mutation.delete.id, operation: 'delete' });
-        }
-      }
-      return new Response(JSON.stringify({ transactionId: `tx-${revCounter}`, results }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return transact(body.mutations);
     }
 
     return new Response(`{"unhandled":"${method} ${url.pathname}"}`, { status: 501 });
   };
 
-  return { docs, fetch: fetchImpl };
+  /** Another client's write, outside any repository: a new `_rev` on the document. */
+  const writeAsAnotherClient = (id: string, fields: Record<string, unknown>): void => {
+    const existing = docs.get(id);
+    const now = new Date().toISOString();
+    docs.set(id, {
+      _id: id,
+      _type: 'contentiaObject',
+      _createdAt: existing?._createdAt ?? now,
+      ...existing,
+      ...fields,
+      _updatedAt: now,
+      _rev: newRev(),
+    });
+  };
+
+  return { docs, fetch: fetchImpl, writeAsAnotherClient };
 };
 
 const makeSerializerRegistry = () => ({

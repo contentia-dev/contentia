@@ -5,6 +5,7 @@ import {
   EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   VersionMismatchError,
@@ -129,10 +130,11 @@ describe('ArangoStorageRepository', () => {
     // `_rev` surfaces as revisionId — server-managed token.
     expect(created.metadata?.revisionId).toMatch(/^_/);
 
-    const stored = files().get('notes%2Fhello.md');
+    // The `_key` is the key without its extension; `path` keeps the extension.
+    const stored = files().get('notes%2Fhello');
     expect(stored).toMatchObject({
-      _key: 'notes%2Fhello.md',
-      _id: 'contentia_files/notes%2Fhello.md',
+      _key: 'notes%2Fhello',
+      _id: 'contentia_files/notes%2Fhello',
       type: 'file',
       path: 'notes/hello.md',
       parent: 'notes',
@@ -239,7 +241,7 @@ describe('ArangoStorageRepository', () => {
     );
     const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'notes/x', content: { body: 'b' } }));
     expect(fake.aql()).toContain('UPDATE @key WITH @changes IN contentia_files RETURN NEW');
-    expect(files().get('notes%2Fx.md')?.content).toBe('b');
+    expect(files().get('notes%2Fx')?.content).toBe('b');
     expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
   });
 
@@ -276,10 +278,50 @@ describe('ArangoStorageRepository', () => {
         }),
       ),
     ).toBeInstanceOf(VersionMismatchError);
-    expect(files().get('notes%2Fx.md')?.content).toBe('b');
+    expect(files().get('notes%2Fx')?.content).toBe('b');
   });
 
-  it('a write that lands between the read and the update fails with VersionMismatchError', async () => {
+  it('ifAbsent race: createObject fails when the key is created in another extension between its check and its INSERT', async () => {
+    const repo = makeRepo();
+    fake.intercept(request => {
+      if (request.query?.startsWith('INSERT @doc') && !files().has('race')) {
+        files().set('race', {
+          _key: 'race',
+          _id: 'contentia_files/race',
+          _rev: '_theirs',
+          type: 'file',
+          path: 'race.json',
+          parent: '',
+          name: 'race',
+          extension: 'json',
+          content: '{"theirs":true}',
+        });
+      }
+      return undefined;
+    });
+    expect(
+      await failureOf(repo.createObject({ type: 'object', key: 'race', content: { body: 'mine' } })),
+    ).toBeInstanceOf(EntryAlreadyExistsError);
+    expect([...files().keys()]).toEqual(['race']);
+    expect((await ContentiaTask.runPromise(repo.getObject('race'))).content).toEqual({ theirs: true });
+  });
+
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    files().set('broken', {
+      _key: 'broken',
+      _id: 'contentia_files/broken',
+      _rev: '_x',
+      type: 'file',
+      path: 'broken.json',
+      parent: '',
+      name: 'broken',
+      extension: 'json',
+      content: '{not json',
+    });
+    expect(await failureOf(makeRepo().getObject('broken'))).toBeInstanceOf(InvalidData);
+  });
+
+  it('ifVersion race: a write that lands between the read and the update fails with VersionMismatchError', async () => {
     const repo = makeRepo();
     const created = await ContentiaTask.runPromise(
       repo.createObject({ type: 'object', key: 'notes/x', content: { body: 'a' } }),
@@ -287,7 +329,7 @@ describe('ArangoStorageRepository', () => {
     // Another writer bumps the document right before our UPDATE reaches the server.
     fake.intercept(request => {
       if (request.query?.startsWith('UPDATE {')) {
-        const doc = files().get('notes%2Fx.md')!;
+        const doc = files().get('notes%2Fx')!;
         files().set(doc._key, { ...doc, content: 'theirs', _rev: '_concurrent' });
       }
       return undefined;
@@ -301,7 +343,7 @@ describe('ArangoStorageRepository', () => {
         }),
       ),
     ).toBeInstanceOf(VersionMismatchError);
-    expect(files().get('notes%2Fx.md')?.content).toBe('theirs');
+    expect(files().get('notes%2Fx')?.content).toBe('theirs');
   });
 
   // --- removeAtoms ------------------------------------------------------
@@ -369,9 +411,9 @@ describe('ArangoStorageRepository', () => {
 
   it('removeAtoms refuses a folder that has children but no folder document', async () => {
     const repo = makeRepo();
-    files().set('loose%2Fchild.md', {
-      _key: 'loose%2Fchild.md',
-      _id: 'contentia_files/loose%2Fchild.md',
+    files().set('loose%2Fchild', {
+      _key: 'loose%2Fchild',
+      _id: 'contentia_files/loose%2Fchild',
       _rev: '_x',
       type: 'file',
       path: 'loose/child.md',

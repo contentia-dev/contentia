@@ -89,7 +89,7 @@ module default {
     required createdAt: str;
     required updatedAt: str;
 
-    index on ((.parent, .name));
+    constraint exclusive on ((.parent, .name));
     index on (.parent);
   }
 
@@ -107,24 +107,34 @@ module default {
 
 `revision` is the write counter behind `revisionId`; see [Behaviour notes](#behaviour-notes).
 
-`createObject` checks for an existing object before it inserts. The `constraint exclusive` on `path`
-covers the race between two concurrent creates: the second insert fails with a
-`ConstraintViolationError` whose message says `path violates exclusivity constraint`, which surfaces
-as `EntryAlreadyExistsError`.
+The exclusive constraint on `(.parent, .name)` makes the extension-free key unique, so two objects
+can't share a key under different extensions. It also indexes the `getObject` lookup. Both
+constraints are needed for [concurrent writes](#concurrent-writes) to hold.
+
+## Concurrent writes
+
+Gel runs each EdgeQL statement as one serializable transaction, and every check sits inside the
+statement that writes.
+
+| Precondition | Value      | How                                                                                                                                                                                                                                                 |
+| ------------ | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` | The `INSERT` fails on the exclusive constraint on `path` or `(.parent, .name)` when the key is taken, whatever the extension, and that surfaces as `EntryAlreadyExistsError`.                                                                       |
+| `ifVersion`  | `enforced` | `updateObject` with a `revisionId` filters on `.revision = <int64>$revision`. A changed object matches no row; a concurrent update makes the statement fail with a transaction conflict. Both surface as `VersionMismatchError`.                    |
+| `ifEmpty`    | `enforced` | An empty folder is deleted by `DELETE ContentiaFolder FILTER .path = <str>$path AND NOT EXISTS (…children…)`. Something written into the folder before the statement runs keeps it, and `removeAtoms` skips it with a recoverable `ForbiddenError`. |
 
 ## Operation mapping
 
-| Contentia operation         | EdgeQL                                                                                                             |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `getObject(key)`            | `SELECT ContentiaFile { … } FILTER .parent = <str>$parent AND .name = <str>$name LIMIT 1`                          |
-| `getAtom(key)`              | the `getObject` lookup, then `getFolder` if it is not an object                                                    |
-| `createObject(key, …)`      | 1 × lookup + 1 × `INSERT ContentiaFolder … UNLESS CONFLICT ON .path` per folder above it + 1 × `INSERT` + readback |
-| `updateObject(key, …)`      | 1 × lookup + 1 × `UPDATE ContentiaFile FILTER .path = <str>$path SET { …, revision := .revision + 1 }` + readback  |
-| `createOrUpdateObject`      | 1 × lookup + the folder inserts + 1 × `INSERT … UNLESS CONFLICT ON .path ELSE ( UPDATE … )` + readback             |
-| `createFolder(key)`         | 1 × `INSERT ContentiaFolder { … } UNLESS CONFLICT ON .path` for it and each folder above it + readback             |
-| `removeAtoms([k₁…kₙ])`      | a lookup per key, then 1 × `FOR p IN array_unpack(<array<str>>$paths) UNION ( DELETE ContentiaFile … )`            |
-| `listAtomSummaries(folder)` | 2 × `SELECT … FILTER .parent = <str>$parent` per folder level, one per type                                        |
-| `getCapabilities()`         | no I/O                                                                                                             |
+| Contentia operation         | EdgeQL                                                                                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `getObject(key)`            | `SELECT ContentiaFile { … } FILTER .parent = <str>$parent AND .name = <str>$name LIMIT 1`                                                                          |
+| `getAtom(key)`              | the `getObject` lookup, then `getFolder` if it is not an object                                                                                                    |
+| `createObject(key, …)`      | 1 × lookup + 1 × `INSERT ContentiaFolder … UNLESS CONFLICT ON .path` per folder above it + 1 × `INSERT` + readback                                                 |
+| `updateObject(key, …)`      | 1 × lookup + 1 × `UPDATE ContentiaFile FILTER .path = <str>$path SET { …, revision := .revision + 1 }` + readback                                                  |
+| `createOrUpdateObject`      | 1 × lookup + the folder inserts + 1 × `INSERT … UNLESS CONFLICT ON .path ELSE ( UPDATE … )` + readback                                                             |
+| `createFolder(key)`         | 1 × `INSERT ContentiaFolder { … } UNLESS CONFLICT ON .path` for it and each folder above it + readback                                                             |
+| `removeAtoms([k₁…kₙ])`      | a lookup per key, 1 × `FOR p IN array_unpack(<array<str>>$paths) UNION ( DELETE ContentiaFile … )`, then 1 × conditional `DELETE ContentiaFolder` per empty folder |
+| `listAtomSummaries(folder)` | 2 × `SELECT … FILTER .parent = <str>$parent` per folder level, one per type                                                                                        |
+| `getCapabilities()`         | no I/O                                                                                                                                                             |
 
 Every parameter carries its type in the query text (`<str>$path`, `<array<str>>$paths`), and writes
 assign with `:=` while filters compare with `=`.
@@ -140,12 +150,12 @@ assign with `:=` while filters compare with `=`.
   fails the whole call. All objects are deleted by one `FOR … UNION` statement; only the objects it
   returns count as removed. A key that is not an object is treated as a folder: one with an object
   or folder in it is skipped with a recoverable `ForbiddenError`, an empty `ContentiaFolder` row is
-  deleted with its own statement, and anything else is skipped with a recoverable `NotFoundError`.
+  deleted with its own statement, which only deletes it while it is still empty, and anything else
+  is skipped with a recoverable `NotFoundError`.
 - **`revisionId`** is the `revision` property as a string. Every insert sets it to 1 and every
   update adds 1 in the same statement. Pass it back as `metadata.revisionId` to `updateObject` and
   the update filters on `.revision = <int64>$revision`: if the object changed in the meantime, it
-  matches nothing and fails with `VersionMismatchError`. Without a `revisionId` the last writer
-  wins.
+  fails with `VersionMismatchError`. Without a `revisionId` the last writer wins.
 - **Errors.** EdgeQL errors come back as HTTP 200 with an `error` body and map by their exact type
   or code: a `ConstraintViolationError` for an exclusivity constraint → `EntryAlreadyExistsError`,
   `TransactionConflictError` and its subtypes → `ConflictError`, `AuthenticationError` →

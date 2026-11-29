@@ -22,7 +22,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -33,8 +32,10 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -157,30 +158,6 @@ export class OneDriveStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   /**
    * Resolve an extension-free key to its (item, extension) pair by
    * probing each known serializer extension in parallel. Single
@@ -258,7 +235,11 @@ export class OneDriveStorageRepository extends StorageRepository {
           return yield* Effect.fail(new InternalError(`OneDrive item is missing @microsoft.graph.downloadUrl: ${key}`));
         }
         const text = yield* liftResult(this.dataSource.getContent(downloadUrl));
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, text));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw: text,
+        });
         return {
           type: 'object',
           key: stripSlashes(key),
@@ -314,9 +295,17 @@ export class OneDriveStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const fullKey = `${this.stripExtension(create.key)}.${extension}`;
         yield* this.ensureParentFolder(create.key);
+        // `conflictBehavior=fail` makes Graph refuse the PUT with 409 when a
+        // file of this name exists, so a writer that took the name since the
+        // probe makes this one fail. The name carries the extension, so a
+        // racing create under another extension is only caught by the probe.
         yield* liftResult(this.dataSource.putContent(
           this.absolutePath(fullKey),
           serialized,
@@ -341,8 +330,15 @@ export class OneDriveStorageRepository extends StorageRepository {
           );
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension,
+            content: update.content,
+          });
           const fullKey = `${this.stripExtension(update.key)}.${existing.extension}`;
+          // Graph documents no precondition on this PUT (If-Match is documented for
+          // createUploadSession, where it is checked when the session opens), so a
+          // write landing between the check above and this PUT goes unseen.
           yield* liftResult(this.dataSource.putContent(
             this.absolutePath(fullKey),
             serialized,
@@ -360,7 +356,11 @@ export class OneDriveStorageRepository extends StorageRepository {
         const existing = yield* liftResult(this.resolveFile(create.key));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
         const fullKey = `${this.stripExtension(create.key)}.${extension}`;
         if (!existing) yield* this.ensureParentFolder(create.key);
@@ -616,6 +616,17 @@ export class OneDriveStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject uploads with conflictBehavior=fail, which Graph refuses when a file of that '
+          + 'name exists; the name carries the extension, so with more than one registered extension a racing '
+          + 'create under another one is only caught by the probe before it. updateObject compares '
+          + 'metadata.revisionId with the eTag it reads, then uploads: Graph documents no precondition on the '
+          + "upload. removeAtoms reads a folder's childCount, then deletes it, and Graph deletes a folder with "
+          + 'its contents.',
+        ifAbsent: this.availableExtensions.length === 1 ? 'enforced' : 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

@@ -85,6 +85,10 @@ export interface MongoCollectionLike<T extends { _id?: unknown }> {
 
 /** One row in the Mongo collection backing a Contentia storage repo. */
 export interface StorageDoc {
+  /**
+   * A file's key without its extension (`notes/hello`), or a folder's key with
+   * a trailing slash (`notes/`). A key holds one file whatever its extension.
+   */
   _id: string;
   type: 'file' | 'folder';
   parent: string;
@@ -92,10 +96,10 @@ export interface StorageDoc {
   extension?: string;
   content?: string;
   /**
-   * Files only: starts at 1 and goes up by one on every content write. Writes
-   * replace the document only while it still holds the revision they read.
+   * Files only: an opaque token, fresh on every content write. Writes replace
+   * the document only while it still holds the token they read.
    */
-  revision?: number;
+  revision?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -200,7 +204,7 @@ export class MongoDataSource {
    * field (Mongo's `{ field: null }` matches a missing field). Succeeds with
    * `false` when nothing matched: the document moved on or is gone.
    */
-  async replaceAtRevision(doc: StorageDoc, revision: number | undefined): Promise<ContentiaResult<boolean>> {
+  async replaceAtRevision(doc: StorageDoc, revision: string | undefined): Promise<ContentiaResult<boolean>> {
     try {
       const result = await this.collection.replaceOne({ _id: doc._id, revision: revision ?? null }, doc);
       return Result.succeed(result.matchedCount > 0);

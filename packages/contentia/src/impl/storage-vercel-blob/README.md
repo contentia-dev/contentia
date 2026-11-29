@@ -52,15 +52,15 @@ constructor throws if neither `auth.token` nor `auth.tokenProvider` is set.
 
 ## Operation mapping
 
-| Operation                   | Vercel Blob call(s)                                                                    |
-| --------------------------- | -------------------------------------------------------------------------------------- |
-| `getObject(key)`            | `GET /?prefix=<key>.`, then GET of the blob URL                                        |
-| `createObject`              | `GET /?prefix=<key>.`, then `PUT /?pathname=<key>.<ext>` with `x-allow-overwrite: 0`   |
-| `updateObject`              | `GET /?prefix=<key>.`, then `PUT` to the resolved pathname with `x-allow-overwrite: 1` |
-| `createOrUpdateObject`      | `GET /?prefix=<key>.`, then `PUT` to the existing or new pathname, overwrite allowed   |
-| `createFolder(key)`         | `PUT /?pathname=<key>/.keep`                                                           |
-| `removeAtoms([k₁…kₙ])`      | n × `GET /?prefix=…`, then one `POST /delete` with every URL                           |
-| `listAtomSummaries(folder)` | `GET /?prefix=<folder>/&cursor=…` until `hasMore` is false                             |
+| Operation                   | Vercel Blob call(s)                                                                                    |
+| --------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `getObject(key)`            | `GET /?prefix=<key>.`, then GET of the blob URL                                                        |
+| `createObject`              | `GET /?prefix=<key>.`, then `PUT /?pathname=<key>.<ext>` with `x-allow-overwrite: 0`                   |
+| `updateObject`              | `GET /?prefix=<key>.`, then `PUT` to the resolved pathname with `x-allow-overwrite: 1` or `x-if-match` |
+| `createOrUpdateObject`      | `GET /?prefix=<key>.`, then `PUT` to the existing or new pathname, overwrite allowed                   |
+| `createFolder(key)`         | `PUT /?pathname=<key>/.keep`                                                                           |
+| `removeAtoms([k₁…kₙ])`      | n × `GET /?prefix=…`, then one `POST /delete` with every URL                                           |
+| `listAtomSummaries(folder)` | `GET /?prefix=<folder>/&cursor=…` until `hasMore` is false                                             |
 
 The `GET /?prefix=<key>.` probe pages through the cursor until it finds `<key>.<extension>` for a
 registered extension. If it fails, the operation fails with that error; a failed probe never counts
@@ -70,8 +70,8 @@ as a missing key. Every write re-reads the object afterwards, which adds another
 
 - **Uploads.** Uploads send their options as headers, as the SDK does: `x-add-random-suffix: 0`, so
   a key always maps to the same pathname, and `x-vercel-blob-access: public`. Creates send
-  `x-allow-overwrite: 0`, so a create that races another fails with `EntryAlreadyExistsError`
-  instead of replacing the blob; updates send `x-allow-overwrite: 1`.
+  `x-allow-overwrite: 0`; updates send `x-allow-overwrite: 1`, plus `x-if-match` when they carry a
+  `revisionId`. See [Concurrent writes](#concurrent-writes).
 - **Folders.** Vercel Blob has no folders. `createFolder` writes an empty `.keep` blob, and a folder
   exists while anything is stored under its prefix. Listing a folder that doesn't exist completes
   empty, with no warning.
@@ -93,6 +93,22 @@ as a missing key. Every write re-reads the object afterwards, which adds another
 - **Capabilities.** Pagination is in-memory offset/page slicing. Cursor pagination and
   `subscribeChanges` are not supported.
 
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value         | Why                                                                                                                                                                                                                                                                                                           |
+| ------------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced`    | `createObject` uploads with `x-allow-overwrite: 0`, and the Blob API [refuses a pathname that already exists](https://vercel.com/docs/vercel-blob#overwriting-blobs) as part of the upload. `best-effort` when more than one extension is registered, since a key can then be stored under several pathnames. |
+| `ifVersion`  | `enforced`    | `metadata.revisionId` is the blob's ETag. `updateObject` given one uploads with `x-if-match` set to it, a [conditional write](https://vercel.com/docs/vercel-blob#conditional-writes): the Blob API replaces the blob only while its ETag matches.                                                            |
+| `ifEmpty`    | `best-effort` | The Blob API has no delete-if-prefix-empty, and `x-if-match` on a delete guards one blob, not a folder. `removeAtoms` lists the folder, then deletes its `.keep`. Only the marker is deleted, so an object written in between survives.                                                                       |
+
+A refused create fails with `EntryAlreadyExistsError`, a refused update with `VersionMismatchError`.
+An update without a `revisionId` is unconditional; the last write wins. The conditions are checked
+against the stored blob, but reads are not: in the CDN window described under Caching, `getObject`
+can return the previous content with the current `revisionId`, and an update based on that read
+passes the check.
+
 ## Errors
 
 The API's error body carries a code, which decides the error, as it does in the SDK:
@@ -104,7 +120,7 @@ The API's error body carries a code, which decides the error, as it does in the 
 | `store_not_found`                    | `InternalError`                                                                               |
 | `forbidden`                          | `ForbiddenError`                                                                              |
 | `bad_request` saying the blob exists | `EntryAlreadyExistsError`                                                                     |
-| `precondition_failed`                | `ConflictError`                                                                               |
+| `precondition_failed`                | `VersionMismatchError`                                                                        |
 | `rate_limited`                       | `TooManyRequestsError`                                                                        |
 | `service_unavailable`                | `ServiceUnavailableError`                                                                     |
 | no code: 401 / 403 / 429 / 5xx       | `AuthenticationError` / `ForbiddenError` / `TooManyRequestsError` / `ServiceUnavailableError` |

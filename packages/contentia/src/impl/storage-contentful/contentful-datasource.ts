@@ -315,9 +315,10 @@ export class ContentfulDataSource {
   }
 
   /**
-   * Create an entry with a caller-supplied id. Maps a `422` "id already exists"
-   * onto {@link EntryAlreadyExistsError} so the repository can surface a
-   * meaningful duplicate-create error.
+   * Create an entry with a caller-supplied id. The `PUT` carries no
+   * `X-Contentful-Version`, so it only creates: on an id that already exists,
+   * Contentful answers 409 `VersionMismatch`, mapped onto
+   * {@link EntryAlreadyExistsError}.
    */
   async createEntry(
     id: string,

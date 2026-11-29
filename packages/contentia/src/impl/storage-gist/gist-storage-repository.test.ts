@@ -5,6 +5,7 @@ import {
   FileTooLargeError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   NotImplementedError,
   VersionMismatchError,
@@ -148,6 +149,25 @@ describe('GistStorageRepository CRUD', () => {
     expect(mock.files.get('notes__.keep')?.content.trim()).not.toBe('');
     const folder = await ContentiaTask.runPromise(repo.getFolder('notes'));
     expect(folder.key).toBe('notes');
+  });
+
+  it('fails getObject with InvalidData when the stored content does not parse', async () => {
+    mock.seed('broken.json', '{not json');
+    const repo = new GistStorageRepository({
+      gistId: GIST_ID,
+      auth: { token: GIST_TOKEN },
+      apiUrl: API_URL,
+      fetch: mock.fetch,
+      serializerRegistry: {
+        json: {
+          format: { mediaType: 'application/json' } as never,
+          serializeDocumentFileContents: async (content: unknown) => JSON.stringify(content),
+          deserializeDocumentFileContents: async (raw: string) => JSON.parse(raw) as Record<string, unknown>,
+        },
+      },
+      defaultFileExtension: 'json',
+    });
+    await expect(ContentiaTask.runPromise(repo.getObject('broken'))).rejects.toBeInstanceOf(InvalidData);
   });
 
   it('maps an unreadable gist response to InternalError', async () => {

@@ -18,6 +18,10 @@ import { ConvexStorageRepository } from '../convex-storage-repository.js';
 // only through its own kind, and sends `errorData` only for a thrown
 // `ConvexError`. With `production: true` every `errorMessage` is redacted,
 // as a production deployment does.
+//
+// Each call runs to completion before the next starts, as Convex's
+// serializable mutations do. An intercept hook that changes `files` or
+// `folders` plays a mutation that committed just before the call.
 // ---------------------------------------------------------------------------
 
 export const FAKE_CONVEX_URL = 'https://convex-fake.test';
@@ -182,7 +186,9 @@ export const createFakeConvex = (options: FakeConvexOptions = {}): FakeConvex =>
       kind: 'mutation',
       args: fileArgs,
       handler: args => {
-        if (files.has(args['path'] as string)) throw new ConvexError({ code: 'entry_already_exists' });
+        if (filesIn(args['parent'] as string).some(f => f.name === args['name'])) {
+          throw new ConvexError({ code: 'entry_already_exists' });
+        }
         const row = { ...args, revision: 1, _id: newId(), _creationTime: ++clock } as FakeConvexFile;
         files.set(row.path, row);
         return row._id;

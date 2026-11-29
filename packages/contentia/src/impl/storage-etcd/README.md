@@ -68,25 +68,35 @@ extension, the serialized content and `createdAt`/`updatedAt` timestamps.
 - **Prefix scans are `[key, range_end)` ranges.** There is no `prefix` parameter. To scan everything
   under `/notes/`, `range_end` is the prefix with its last byte incremented (`/` → `0`). The
   exported `prefixRangeEnd()` computes it.
-- **`Txn` is the atomic primitive.** `createObject` writes through a transaction that only commits
-  if the key's `create_revision` is 0, so a concurrent create of the same key fails with
-  `EntryAlreadyExistsError` instead of overwriting. `removeAtoms` packs every delete into one
+- **`Txn` is the atomic primitive.** Every conditional write goes through a transaction, whose
+  compares and writes etcd applies as one linearisable step; see
+  [Concurrent writes](#concurrent-writes). `removeAtoms` packs every object delete into one
   transaction, which etcd commits all or nothing.
 
 `metadata.revisionId` is the key's `mod_revision`, the cluster revision of its last write.
 
+## Concurrent writes
+
+| Precondition | Value      | How                                                                                                                                                                                                                                    |
+| ------------ | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` | `createObject` puts through a `Txn` that compares `create_revision = 0` on `/f/<key>.<ext>` for every registered extension. A file under any extension makes it fail: `EntryAlreadyExistsError`.                                       |
+| `ifVersion`  | `enforced` | `updateObject` with a `revisionId` puts through a `Txn` that compares `mod_revision` with it. A write since then makes it fail: `VersionMismatchError`. Without a `revisionId` the `Txn` only requires the key to exist.               |
+| `ifEmpty`    | `enforced` | An empty folder's marker is deleted by a `Txn` that compares `create_revision = 0` over the ranges `/f/<folder>/` and `/d/<folder>/`, which holds only while no key is in them. A non-empty folder is skipped with a `ForbiddenError`. |
+
+A range compare needs etcd 3.3 or later.
+
 ## Operation mapping
 
-| Contentia operation         | etcd call(s)                                                               |
-| --------------------------- | -------------------------------------------------------------------------- |
-| `getObject(key)`            | `POST /v3/kv/range` (prefix scan of `/f/<key>.`)                           |
-| `createObject(key, …)`      | `range` (probe), then `txn` (create if absent)                             |
-| `updateObject(key, …)`      | `range`, then `put`                                                        |
-| `createOrUpdateObject`      | `range`, then `put`                                                        |
-| `createFolder(key)`         | `range` (probe), then `put` if missing                                     |
-| `removeAtoms([k₁…kₙ])`      | `range` per key to resolve it, then **one `txn` with a delete per key**    |
-| `listAtomSummaries(folder)` | Two `range` scans per folder level, over `/d/<folder>/` and `/f/<folder>/` |
-| `getCapabilities()`         | No I/O.                                                                    |
+| Contentia operation         | etcd call(s)                                                                     |
+| --------------------------- | -------------------------------------------------------------------------------- |
+| `getObject(key)`            | `POST /v3/kv/range` (prefix scan of `/f/<key>.`)                                 |
+| `createObject(key, …)`      | `range` (probe), then `txn` (create if absent)                                   |
+| `updateObject(key, …)`      | `range`, then `txn` (put if unchanged)                                           |
+| `createOrUpdateObject`      | `range`, then `put`                                                              |
+| `createFolder(key)`         | `range` (probe), then `put` if missing                                           |
+| `removeAtoms([k₁…kₙ])`      | `range` per key, **one `txn` deleting every object**, one `txn` per empty folder |
+| `listAtomSummaries(folder)` | Two `range` scans per folder level, over `/d/<folder>/` and `/f/<folder>/`       |
+| `getCapabilities()`         | No I/O.                                                                          |
 
 ## Auth
 
@@ -113,10 +123,10 @@ new EtcdDataSource({
   the folder and keeps the direct children. Deep trees make listings near the root expensive.
 - **Single-key reads are prefix scans.** The extension is part of the key, so `getObject` scans
   `/f/<key>.` and takes the first registered extension it finds.
-- **Writes after create are unconditional.** `updateObject` and `createOrUpdateObject` use a plain
-  `put`; the last writer wins.
+- **`createOrUpdateObject` is unconditional.** It uses a plain `put`; the last writer wins. So does
+  `updateObject` without a `revisionId`, as long as the object exists.
 - **Transaction size.** etcd limits the number of operations in one transaction (`--max-txn-ops`,
-  128 by default), which bounds how many keys one `removeAtoms` call can delete.
+  128 by default), which bounds how many objects one `removeAtoms` call can delete.
 - **Keys and values are UTF-8 strings.** etcd allows arbitrary bytes; the data source does not.
 - **Capabilities.** Pagination is in-memory offset/page slicing. Cursor pagination and
   `subscribeChanges` are not supported; etcd watches are not used.

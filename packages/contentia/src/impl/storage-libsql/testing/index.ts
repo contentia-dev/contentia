@@ -17,6 +17,8 @@ import { LibSqlStorageRepository } from '../libsql-storage-repository.js';
 // on:
 //
 //   - the table's constraints: `Path` primary key and `UNIQUE (Type, Parent, Name)`;
+//   - the `CreatedAt` / `UpdatedAt` defaults and `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`,
+//     both the server's clock;
 //   - `BEGIN` / `COMMIT` / `ROLLBACK`, with a transaction still open when the
 //     request ends rolled back (the server drops the stream);
 //   - hrana batch conditions (`ok`, `error`, `not`, `and`, `or`): a step whose
@@ -39,6 +41,8 @@ export interface LibSqlFakeRow {
   Extension?: string | null;
   Content?: string | null;
   Revision?: string | null;
+  CreatedAt?: string | null;
+  UpdatedAt?: string | null;
 }
 
 type PipelineRequest =
@@ -58,7 +62,23 @@ export interface LibSqlFake {
   respond?: (body: { requests: PipelineRequest[] }) => Response | undefined;
 }
 
-const TEXT_COLUMNS = ['Path', 'Parent', 'Name', 'Type', 'Extension', 'Content', 'Revision'] as const;
+const TEXT_COLUMNS = [
+  'Path',
+  'Parent',
+  'Name',
+  'Type',
+  'Extension',
+  'Content',
+  'Revision',
+  'CreatedAt',
+  'UpdatedAt',
+] as const;
+
+/** `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`: the server's clock, to the millisecond. */
+const NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+const serverNow = (): string => new Date().toISOString();
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const NOW_RE = escapeRe(NOW_SQL);
 
 const unwrap = (arg: LibSqlArg | undefined): unknown => {
   if (!arg) return undefined;
@@ -113,7 +133,10 @@ export const createLibSqlFake = (): LibSqlFake => {
     };
   };
 
-  const insert = (row: LibSqlFakeRow, onConflict: 'fail' | 'nothing' | 'update'): number => {
+  const insert = (input: LibSqlFakeRow, onConflict: 'fail' | 'nothing' | 'update'): number => {
+    // The column defaults, evaluated once per row.
+    const now = serverNow();
+    const row: LibSqlFakeRow = { CreatedAt: now, UpdatedAt: now, ...input };
     const samePath = rows.get(row.Path);
     const sameName = [...rows.values()].find(r =>
       r.Type === row.Type && r.Parent === row.Parent && r.Name === row.Name && r.Path !== row.Path
@@ -126,7 +149,13 @@ export const createLibSqlFake = (): LibSqlFake => {
     }
     if (samePath) {
       if (onConflict === 'fail') throw new StatementError('UNIQUE constraint failed: contentia_storage.Path');
-      rows.set(row.Path, { ...samePath, Content: row.Content, Extension: row.Extension, Revision: row.Revision });
+      rows.set(row.Path, {
+        ...samePath,
+        Content: row.Content,
+        Extension: row.Extension,
+        Revision: row.Revision,
+        UpdatedAt: serverNow(),
+      });
       return 1;
     }
     rows.set(row.Path, row);
@@ -161,8 +190,10 @@ export const createLibSqlFake = (): LibSqlFake => {
       return one([...rows.values()].some(r => (r.Path === a(0) && r.Type === a(1)) || r.Parent === a(2)));
     }
 
-    if (/^SELECT 1 FROM \w+ WHERE Path = \? AND Type = \? LIMIT 1$/i.test(s)) {
-      return one([...rows.values()].some(r => r.Path === a(0) && r.Type === a(1)));
+    m = s.match(/^SELECT (.+) FROM \w+ WHERE Path = \? AND Type = \? LIMIT 1$/i);
+    if (m) {
+      const found = [...rows.values()].filter(r => r.Path === a(0) && r.Type === a(1));
+      return project(m[1]!, found.slice(0, 1));
     }
 
     if (/^SELECT 1 FROM \w+ WHERE Parent = \? LIMIT 1$/i.test(s)) {
@@ -179,7 +210,13 @@ export const createLibSqlFake = (): LibSqlFake => {
     if (m) return project(m[1]!, [...rows.values()].filter(r => r.Parent === a(0)));
 
     m = s.match(
-      /^INSERT INTO \w+ \(Path, Parent, Name, Type, Extension, Content, Revision\) VALUES \(\?, \?, \?, \?, \?, \?, \?\)( ON CONFLICT\(Path\) DO UPDATE SET Content = excluded\.Content, Extension = excluded\.Extension, Revision = excluded\.Revision)?$/i,
+      new RegExp(
+        '^INSERT INTO \\w+ \\(Path, Parent, Name, Type, Extension, Content, Revision\\) '
+          + 'VALUES \\(\\?, \\?, \\?, \\?, \\?, \\?, \\?\\)'
+          + '( ON CONFLICT\\(Path\\) DO UPDATE SET Content = excluded\\.Content, Extension = excluded\\.Extension, '
+          + `Revision = excluded\\.Revision, UpdatedAt = ${NOW_RE})?$`,
+        'i',
+      ),
     );
     if (m) {
       const row: LibSqlFakeRow = {
@@ -199,11 +236,16 @@ export const createLibSqlFake = (): LibSqlFake => {
       return ok(insert(row, 'nothing'));
     }
 
-    m = s.match(/^UPDATE \w+ SET Content = \?, Revision = \? WHERE Path = \?( AND Revision = \?)?$/i);
+    m = s.match(
+      new RegExp(
+        `^UPDATE \\w+ SET Content = \\?, Revision = \\?, UpdatedAt = ${NOW_RE} WHERE Path = \\?( AND Revision = \\?)?$`,
+        'i',
+      ),
+    );
     if (m) {
       const r = rows.get(a(2)!);
       if (!r || (m[1] && r.Revision !== a(3))) return ok(0);
-      rows.set(r.Path, { ...r, Content: a(0), Revision: a(1) });
+      rows.set(r.Path, { ...r, Content: a(0), Revision: a(1), UpdatedAt: serverNow() });
       return ok(1);
     }
 

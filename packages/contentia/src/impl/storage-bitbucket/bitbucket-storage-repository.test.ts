@@ -1,164 +1,37 @@
 import {
   ContentiaStream,
   ContentiaTask,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
   UpstreamUnAuthorizedError,
+  VersionMismatchError,
 } from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
-import { bitbucketContractCase } from './testing/index.js';
+import { jsonSerializer } from '../../serializers/storage-serializers-json/index.js';
+import { bitbucketContractCase, createInMemoryBitbucket } from './testing/index.js';
 
 import { BitbucketStorageRepository } from './bitbucket-storage-repository.js';
-
-// ---------------------------------------------------------------------------
-// Tiny in-memory Bitbucket Cloud mock — handles:
-//   GET  /repositories/{ws}/{repo}/src/{branch}/{path}          → file body
-//   GET  /repositories/{ws}/{repo}/src/{branch}/{path}?format=meta → metadata
-//   GET  /repositories/{ws}/{repo}/src/{branch}/{path}/         → dir listing
-//   POST /repositories/{ws}/{repo}/src                          → commit
-// ---------------------------------------------------------------------------
 
 const WS = 'esstudio';
 const REPO = 'content';
 const BRANCH = 'main';
 const API_URL = 'https://mock.bitbucket.test/2.0';
 
-interface MockFile {
-  path: string;
-  content: string;
-  size: number;
-  commitHash: string;
-  updatedAt: string;
-}
-
-const segmentsOf = (path: string): string[] => path.split('/').filter(s => s.length > 0);
-const parentOf = (path: string): string => {
-  const segs = segmentsOf(path);
-  return segs.length <= 1 ? '' : segs.slice(0, -1).join('/');
-};
-
-const createMockBitbucket = () => {
-  const files = new Map<string, MockFile>();
-  let commitCounter = 0;
-  let lastAuthorization: string | undefined;
-
-  const newCommit = (): string => `commit-${++commitCounter}`;
-
-  const json = (body: unknown, init?: ResponseInit) =>
-    new Response(JSON.stringify(body), { ...init, headers: { 'Content-Type': 'application/json' } });
-
-  const fetchImpl: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input.toString());
-    const method = (init?.method ?? 'GET').toUpperCase();
-    lastAuthorization = (init?.headers as Record<string, string> | undefined)?.['Authorization'];
-
-    const repoPrefix = `/2.0/repositories/${WS}/${REPO}`;
-    if (!url.pathname.startsWith(repoPrefix)) return new Response('bad url', { status: 404 });
-    const rest = url.pathname.slice(repoPrefix.length);
-
-    // POST /src — multipart commit
-    if (rest === '/src' && method === 'POST') {
-      const form = init?.body as FormData;
-      const branch = form.get('branch');
-      if (branch !== BRANCH) return json({ error: { message: 'bad branch' } }, { status: 400 });
-
-      const hash = newCommit();
-      const now = new Date().toISOString();
-      const deletes = form.getAll('files').map(v => String(v));
-      for (const path of deletes) files.delete(path);
-
-      for (const [field, value] of form.entries()) {
-        if (field === 'branch' || field === 'message' || field === 'author' || field === 'files') continue;
-        // Field name is the path, value is the file body.
-        const content = value instanceof Blob ? await value.text() : String(value);
-        files.set(field, {
-          path: field,
-          content,
-          size: content.length,
-          commitHash: hash,
-          updatedAt: now,
-        });
-      }
-      return json({ hash });
-    }
-
-    // GET /src/{branch}/{path}[?format=meta] or .../  for dir
-    const srcMatch = rest.match(/^\/src\/([^/]+)\/(.*)$/);
-    if (srcMatch && method === 'GET') {
-      const branch = decodeURIComponent(srcMatch[1]);
-      if (branch !== BRANCH) return json({ error: { message: 'bad branch' } }, { status: 404 });
-      const rawPath = srcMatch[2];
-      const isDirRequest = rawPath.endsWith('/');
-      const path = decodeURIComponent(isDirRequest ? rawPath.slice(0, -1) : rawPath);
-      const wantsMeta = url.searchParams.get('format') === 'meta';
-
-      if (isDirRequest) {
-        // Directory listing
-        const children = new Map<string, { type: 'file' | 'dir', path: string, size?: number, commit?: string }>();
-        const prefix = path === '' ? '' : `${path}/`;
-        for (const file of files.values()) {
-          if (path !== '' && !file.path.startsWith(prefix) && file.path !== path) continue;
-          if (path === '' || file.path.startsWith(prefix)) {
-            const rel = path === '' ? file.path : file.path.slice(prefix.length);
-            if (rel === '') continue;
-            const firstSlash = rel.indexOf('/');
-            if (firstSlash === -1) {
-              children.set(file.path, { type: 'file', path: file.path, size: file.size, commit: file.commitHash });
-            } else {
-              const subdir = path === '' ? rel.slice(0, firstSlash) : `${path}/${rel.slice(0, firstSlash)}`;
-              children.set(subdir, { type: 'dir', path: subdir });
-            }
-          }
-        }
-        if (children.size === 0 && path !== '') {
-          return json({ error: { message: 'Not found' } }, { status: 404 });
-        }
-        return json({
-          values: [...children.values()].map(c => ({
-            type: c.type === 'dir' ? 'commit_directory' : 'commit_file',
-            path: c.path,
-            size: c.size,
-            commit: c.commit ? { hash: c.commit } : undefined,
-          })),
-        });
-      }
-
-      // Single file
-      const file = files.get(path);
-      if (!file) return json({ error: { message: 'Not found' } }, { status: 404 });
-      if (wantsMeta) {
-        return json({
-          type: 'commit_file',
-          path: file.path,
-          size: file.size,
-          commit: { hash: file.commitHash, date: file.updatedAt },
-        });
-      }
-      return new Response(file.content, { status: 200 });
-    }
-
-    return new Response(`{"unhandled":"${method} ${url.pathname}"}`, { status: 501 });
-  };
-
-  return { files, fetch: fetchImpl, lastAuth: () => lastAuthorization };
-};
-
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
 
-let bb: ReturnType<typeof createMockBitbucket>;
+let bb: ReturnType<typeof createInMemoryBitbucket>;
 
 beforeEach(() => {
-  bb = createMockBitbucket();
-});
-afterEach(() => {
-  bb.files.clear();
+  bb = createInMemoryBitbucket({ workspace: WS, repo: REPO, branch: BRANCH, apiUrl: API_URL });
 });
 
 const makeRepo = (overrides?: Partial<{ token: string }>) =>
@@ -182,15 +55,7 @@ const makeRepo = (overrides?: Partial<{ token: string }>) =>
     commitAuthor: { name: 'Contentia Bot', email: 'bot@example.com' },
   });
 
-const seedFile = (path: string, content: string) => {
-  bb.files.set(path, {
-    path,
-    content,
-    size: content.length,
-    commitHash: 'seed-commit',
-    updatedAt: new Date('2026-05-01').toISOString(),
-  });
-};
+const seedFile = (path: string, content: string) => bb.writeFile(path, content);
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -206,7 +71,7 @@ describe('BitbucketStorageRepository CRUD', () => {
     expect(created.key).toBe('hello');
     expect(created.content).toEqual({ body: 'hi' });
     expect(created.metadata?.extension).toBe('md');
-    expect(bb.files.get('hello.md')?.content).toBe('hi');
+    expect(bb.headFiles().get('hello.md')).toBe('hi');
 
     const updated = await ContentiaTask.runPromise(
       repo.updateObject({ key: 'hello', content: { body: 'updated' } }),
@@ -217,7 +82,7 @@ describe('BitbucketStorageRepository CRUD', () => {
     const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['hello']));
     expect(removed.data).toEqual(['hello']);
     expect(removed.done).toEqual({ removed: 1, skipped: 0 });
-    expect(bb.files.has('hello.md')).toBe(false);
+    expect(bb.headFiles().has('hello.md')).toBe(false);
   });
 
   it('rejects a duplicate createObject for the same key', async () => {
@@ -235,7 +100,7 @@ describe('BitbucketStorageRepository CRUD', () => {
   it('createFolder writes a .keep marker so the folder shows up in listings', async () => {
     const repo = makeRepo();
     await ContentiaTask.runPromise(repo.createFolder({ type: 'folder', key: 'notes' }));
-    expect(bb.files.has('notes/.keep')).toBe(true);
+    expect(bb.headFiles().has('notes/.keep')).toBe(true);
   });
 });
 
@@ -487,5 +352,111 @@ describe('BitbucketStorageRepository mapError', () => {
     await expect(
       ContentiaTask.runPromise(repo.createObject({ type: 'object', key: 'some-key', content: { body: 'hi' } })),
     ).rejects.toBeInstanceOf(TooManyRequestsError);
+  });
+});
+
+const makeJsonRepo = () =>
+  new BitbucketStorageRepository({
+    workspace: WS,
+    repo: REPO,
+    branch: BRANCH,
+    auth: { oauthToken: 'oauth-xyz' },
+    apiUrl: API_URL,
+    fetch: bb.fetch,
+    serializerRegistry: { json: jsonSerializer },
+    defaultFileExtension: 'json',
+  });
+
+const failureOf = async (task: PromiseLike<unknown>): Promise<{ code?: unknown }> => {
+  try {
+    await task;
+  } catch (error) {
+    return error as { code?: unknown };
+  }
+  throw new Error('expected the task to fail, and it succeeded');
+};
+
+describe('BitbucketStorageRepository concurrent writes', () => {
+  it('createObject fails when another writer creates the file between the check and the commit', async () => {
+    const repo = makeJsonRepo();
+    bb.interleaveAfterRead('race/a.json', () => bb.writeFile('race/a.json', '{"theirs":true}'));
+
+    const error = await failureOf(repo.createObject({ key: 'race/a', type: 'object', content: { mine: true } }));
+
+    expect(error.code).toBe(EntryAlreadyExistsError.CODE);
+    expect(bb.headFiles().get('race/a.json')).toBe('{"theirs":true}');
+  });
+
+  it('createObject fails when another writer creates the key under another extension', async () => {
+    const repo = new BitbucketStorageRepository({
+      workspace: WS,
+      repo: REPO,
+      branch: BRANCH,
+      auth: { oauthToken: 'oauth-xyz' },
+      apiUrl: API_URL,
+      fetch: bb.fetch,
+      serializerRegistry: { json: jsonSerializer, yaml: jsonSerializer },
+      defaultFileExtension: 'json',
+    });
+    bb.interleaveAfterRead('race/c.json', () => bb.writeFile('race/c.yaml', '{"theirs":true}'));
+
+    const error = await failureOf(repo.createObject({ key: 'race/c', type: 'object', content: { mine: true } }));
+
+    expect(error.code).toBe(EntryAlreadyExistsError.CODE);
+    expect(bb.headFiles().has('race/c.json')).toBe(false);
+    expect(bb.headFiles().get('race/c.yaml')).toBe('{"theirs":true}');
+  });
+
+  it('updateObject with a revisionId fails when another writer updates the file before the commit', async () => {
+    const repo = makeJsonRepo();
+    const created = await repo.createObject({ key: 'race/b', type: 'object', content: { v: 1 } });
+    bb.interleaveAfterRead('race/b.json', () => bb.writeFile('race/b.json', '{"theirs":true}'));
+
+    const error = await failureOf(
+      repo.updateObject({
+        key: 'race/b',
+        content: { mine: true },
+        metadata: { revisionId: created.metadata?.revisionId },
+      }),
+    );
+
+    expect(error.code).toBe(VersionMismatchError.CODE);
+    expect(bb.headFiles().get('race/b.json')).toBe('{"theirs":true}');
+  });
+
+  it('removeAtoms refuses a folder that gets a file between the check and the commit', async () => {
+    const repo = makeJsonRepo();
+    await repo.createFolder({ key: 'race/folder', type: 'folder' });
+    bb.interleaveAfterRead('race/folder', () => bb.writeFile('race/folder/child.json', '{"theirs":true}'));
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['race/folder']));
+
+    expect(collected.done).toEqual({ removed: 0, skipped: 1 });
+    expect(collected.recoverableErrors.map(e => e.code)).toEqual([ForbiddenError.CODE]);
+    expect(bb.headFiles().has('race/folder/.keep')).toBe(true);
+    expect(bb.headFiles().get('race/folder/child.json')).toBe('{"theirs":true}');
+  });
+
+  it('a commit refused only because an unrelated file moved the branch is retried', async () => {
+    const repo = makeJsonRepo();
+    const created = await repo.createObject({ key: 'calm', type: 'object', content: { v: 1 } });
+    bb.interleaveAfterRead('calm.json', () => bb.writeFile('elsewhere.json', '{}'));
+
+    const updated = await repo.updateObject({
+      key: 'calm',
+      content: { v: 2 },
+      metadata: { revisionId: created.metadata?.revisionId },
+    });
+
+    expect(updated.content).toEqual({ v: 2 });
+    expect(bb.headFiles().get('elsewhere.json')).toBe('{}');
+  });
+});
+
+describe('BitbucketStorageRepository stored content', () => {
+  it('getObject fails with InvalidData when the stored file does not parse', async () => {
+    bb.writeFile('broken.json', '{ not json');
+
+    expect((await failureOf(makeJsonRepo().getObject('broken'))).code).toBe(InvalidData.CODE);
   });
 });

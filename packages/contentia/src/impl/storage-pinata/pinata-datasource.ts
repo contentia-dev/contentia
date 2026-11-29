@@ -93,15 +93,31 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
   }
 };
 
+/** What a pin call returns. */
+export interface PinataPinned {
+  readonly cid: string;
+  readonly size: number;
+  readonly pinnedAt: string;
+  /**
+   * The account already had this CID pinned. Pinata keeps one record per CID
+   * (`unpin` and `hashMetadata` take a CID), so the existing record, with its
+   * own name and keyvalues, stands for this pin as well.
+   */
+  readonly isDuplicate: boolean;
+}
+
+/** The folder name a {@link PinataDataSource.pinFolder} upload sends; Pinata leaves it out of the CID. */
+const FOLDER_NAME = 'contentia';
+
 /**
  * Talks the [Pinata API](https://docs.pinata.cloud/api-reference/) over
  * `fetch`. Two surfaces are exercised:
  *
  * 1. **Pinning API** (`api.pinata.cloud`) — `POST /pinning/pinFileToIPFS`
- *    uploads content and returns a CID; `DELETE /pinning/unpin/<CID>`
- *    removes a pin; `GET /data/pinList` searches pinned entries by
- *    metadata.
- * 2. **Dedicated gateway** (`gateway.pinata.cloud/ipfs/<CID>`) — fetches
+ *    uploads a file or a folder and returns its CID;
+ *    `DELETE /pinning/unpin/<CID>` removes a pin; `GET /data/pinList`
+ *    searches pinned entries by metadata.
+ * 2. **Gateway** (`gateway.pinata.cloud/ipfs/<CID>[/<path>]`) — fetches
  *    content for retrieval.
  *
  * Mutability story: **CIDs are content hashes**, so every write produces a
@@ -150,16 +166,46 @@ export class PinataDataSource {
   }
 
   /**
-   * Pin a UTF-8 string as a file. Returns the assigned CID. The
-   * `metadata.name` becomes the searchable path key; `metadata.keyvalues`
-   * carry the structural data (`type`, `parent`, `extension`).
+   * Pin a UTF-8 string as a file. Returns the assigned CID, which depends on
+   * the bytes alone. The `metadata.name` becomes the searchable path key;
+   * `metadata.keyvalues` carry the structural data (`type`, `parent`,
+   * `extension`).
    */
   async pinFile(
     content: string,
     metadata: { name: string, keyvalues: PinataKeyValues },
-  ): Promise<ContentiaResult<{ cid: string, size: number, pinnedAt: string }>> {
+  ): Promise<ContentiaResult<PinataPinned>> {
+    // Pinata reads a `/` in a part's file name as a folder path, so the part
+    // is named after the last segment only; `metadata.name` keeps the path.
+    return this.pin(metadata.name.split('/').pop() || 'file', content, metadata);
+  }
+
+  /**
+   * Pin a UTF-8 string as the only file of a folder, named `fileName`, and
+   * return the folder's CID. A folder's CID covers its entries' names as well
+   * as their bytes, so the same content pinned under two file names gets two
+   * CIDs. Read it back with `fetchContent(cid, fileName)`. `fileName` must
+   * not contain `/`.
+   */
+  async pinFolder(
+    fileName: string,
+    content: string,
+    metadata: { name: string, keyvalues: PinataKeyValues },
+  ): Promise<ContentiaResult<PinataPinned>> {
+    if (fileName === '' || fileName.includes('/')) {
+      return Result.fail(new InternalError(`A folder pin takes one file name without "/", got "${fileName}"`));
+    }
+    // Pinata's documented folder upload: every file part is named `<folder>/<path>`.
+    return this.pin(`${FOLDER_NAME}/${fileName}`, content, metadata);
+  }
+
+  private async pin(
+    partName: string,
+    content: string,
+    metadata: { name: string, keyvalues: PinataKeyValues },
+  ): Promise<ContentiaResult<PinataPinned>> {
     const form = new FormData();
-    form.set('file', new Blob([content]), metadata.name);
+    form.set('file', new Blob([content]), partName);
     form.set(
       'pinataMetadata',
       JSON.stringify({
@@ -175,8 +221,18 @@ export class PinataDataSource {
       return Result.fail(new ServiceUnavailableError('Pinata unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), metadata.name);
-    const data = (await response.json()) as { IpfsHash: string, PinSize: number, Timestamp: string };
-    return Result.succeed({ cid: data.IpfsHash, size: data.PinSize, pinnedAt: data.Timestamp });
+    const data = (await response.json()) as {
+      IpfsHash: string,
+      PinSize: number,
+      Timestamp: string,
+      isDuplicate?: boolean,
+    };
+    return Result.succeed({
+      cid: data.IpfsHash,
+      size: data.PinSize,
+      pinnedAt: data.Timestamp,
+      isDuplicate: data.isDuplicate === true,
+    });
   }
 
   /** Unpin a CID. A 404 is treated as success — the caller wanted it gone. */
@@ -194,7 +250,9 @@ export class PinataDataSource {
   /**
    * Search pinned entries. The `query` parameters mirror Pinata's
    * `pinList` filter shape — `metadata[name]`, `metadata[keyvalues]`, etc.
-   * Drains every page via the standard `pageOffset` / `pageLimit` cursor.
+   * `metadata[name]` matches every name that contains the value, not just
+   * an equal one; a keyvalue with `op: 'eq'` matches exactly. Drains every
+   * page via the standard `pageOffset` / `pageLimit` cursor.
    */
   async searchPins(query: Record<string, string>): Promise<ContentiaResult<PinataPinRow[]>> {
     const all: PinataPinRow[] = [];
@@ -223,11 +281,15 @@ export class PinataDataSource {
     return Result.succeed(all);
   }
 
-  /** Fetch a pinned file's content via the configured gateway. */
-  async fetchContent(cid: string): Promise<ContentiaResult<string>> {
+  /**
+   * Fetch pinned content via the configured gateway: the file at `cid`, or
+   * with `path`, the file at that path inside the folder at `cid`.
+   */
+  async fetchContent(cid: string, path?: string): Promise<ContentiaResult<string>> {
+    const suffix = path === undefined ? '' : `/${path.split('/').map(encodeURIComponent).join('/')}`;
     let response: Response;
     try {
-      response = await this.fetchImpl(`${this.gatewayUrl}/${encodeURIComponent(cid)}`);
+      response = await this.fetchImpl(`${this.gatewayUrl}/${encodeURIComponent(cid)}${suffix}`);
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Pinata gateway unreachable', { cause }));
     }

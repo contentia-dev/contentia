@@ -2,7 +2,6 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -20,7 +19,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -31,9 +29,11 @@ import {
   collectAtomSummariesWithDepth,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
   pathCombine,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -103,49 +103,24 @@ export class AzureBlobStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const [meta, contents] = yield* Effect.all(
-          [
-            liftResult(this.dataSource.getObjectMeta(key)),
-            liftResult(this.dataSource.getObjectContents(key)),
-          ],
-          { concurrency: 2 },
-        );
-        const extension = contents.extension;
-        const content = yield* Effect.promise(() => this.deserialize(extension, contents.content));
+        // One download: the ETag and timestamps are those of the content read.
+        const blob = yield* liftResult(this.dataSource.getObject(key));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: blob.extension,
+          raw: blob.content,
+        });
+        const modified = blob.properties.lastModified.toISOString();
         return {
           type: 'object',
-          key: contents.key,
-          createdAt: meta.createdAt.toISOString(),
-          updatedAt: meta.updatedAt.toISOString(),
+          key: blob.key,
+          createdAt: modified,
+          updatedAt: modified,
           content,
-          metadata: { extension, revisionId: meta.etag },
+          metadata: { extension: blob.extension, revisionId: blob.properties.etag },
         } satisfies StorageObject;
       })
     );
@@ -192,8 +167,13 @@ export class AzureBlobStorageRepository extends StorageRepository {
           );
         }
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
-        yield* liftResult(this.dataSource.createOrUpdate(create.key, serialized, extension));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
+        // The probe above can't see a create that lands after it; `If-None-Match: *` can.
+        yield* liftResult(this.dataSource.createOrUpdate(create.key, serialized, extension, { ifNoneMatch: '*' }));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
@@ -202,10 +182,26 @@ export class AzureBlobStorageRepository extends StorageRepository {
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
-        const meta = yield* liftResult(this.dataSource.getObjectMeta(update.key));
+        const extension = yield* liftResult(this.dataSource.findExistingObjectExtension(update.key));
+        if (!extension) {
+          return yield* Effect.fail(new NotFoundError(`Azure blob not found: ${update.key}`));
+        }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(meta.extension, update.content!));
-          yield* liftResult(this.dataSource.createOrUpdate(update.key, serialized, meta.extension));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension,
+            content: update.content,
+          });
+          // `If-Match` makes Azure refuse the upload if the blob changed since the caller's read.
+          const revisionId = update.metadata?.revisionId;
+          yield* liftResult(
+            this.dataSource.createOrUpdate(
+              update.key,
+              serialized,
+              extension,
+              revisionId === undefined ? undefined : { ifMatch: revisionId },
+            ),
+          );
         }
         return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
@@ -218,7 +214,11 @@ export class AzureBlobStorageRepository extends StorageRepository {
         const existing = yield* liftResult(this.dataSource.findExistingObjectExtension(create.key));
         const extension = existing ?? this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
         yield* liftResult(this.dataSource.createOrUpdate(create.key, serialized, extension));
         return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
@@ -343,6 +343,17 @@ export class AzureBlobStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: this.availableExtensions.length === 1
+          ? 'createObject uploads with If-None-Match: * and updateObject with If-Match on the revisionId, '
+            + 'so Azure refuses a write that lost a race. removeAtoms lists a folder, then deletes it.'
+          : 'createObject uploads with If-None-Match: *, but a racing create of the same key under another '
+            + 'registered extension is a different blob, so only the probe before the upload sees it. '
+            + 'updateObject uploads with If-Match on the revisionId. removeAtoms lists a folder, then deletes it.',
+        ifAbsent: this.availableExtensions.length === 1 ? 'enforced' : 'best-effort',
+        ifVersion: 'enforced',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 }

@@ -21,6 +21,9 @@ import { DropboxStorageRepository } from '../dropbox-storage-repository.js';
 //   conflict unless `strict_conflict`, `add` conflicts with any other file,
 //   `update` conflicts when the rev doesn't match, and an `update` whose file
 //   is gone conflicts only under `strict_conflict`;
+// - `list_folder` returns at most `limit` entries per page (1 to 2000; the
+//   service calls it approximate and may return slightly more), and the
+//   cursor keeps that page size for `list_folder/continue`;
 // - uploads and folder creation create missing parent folders;
 // - `delete_v2` deletes a folder with everything in it;
 // - every request needs the bearer token.
@@ -55,8 +58,14 @@ export interface MockFolderEntry {
 export type MockEntry = MockFileEntry | MockFolderEntry;
 
 export interface MockDropboxOptions {
-  /** Entries per `list_folder` page before `has_more`. */
+  /** Entries per `list_folder` page before `has_more`, when the request sets no smaller `limit`. */
   readonly pageSize?: number;
+}
+
+/** A metadata-API call the mock received: its endpoint and JSON body. */
+export interface MockRpcCall {
+  readonly endpoint: string;
+  readonly body: Record<string, unknown>;
 }
 
 const norm = (p: string): string => {
@@ -144,11 +153,17 @@ export const createMockDropbox = (options: MockDropboxOptions = {}) => {
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([, entry]) => entry);
 
-  const listPage = (folderLower: string, offset: number) => {
+  const rpcCalls: MockRpcCall[] = [];
+
+  const listPage = (folderLower: string, offset: number, size: number) => {
     const all = childrenOf(folderLower);
-    const page = all.slice(offset, offset + pageSize);
+    const page = all.slice(offset, offset + size);
     const next = offset + page.length;
-    return { entries: page, cursor: JSON.stringify({ folderLower, offset: next }), has_more: next < all.length };
+    return {
+      entries: page,
+      cursor: JSON.stringify({ folderLower, offset: next, size }),
+      has_more: next < all.length,
+    };
   };
 
   const upload = (init: RequestInit | undefined): Response => {
@@ -222,6 +237,7 @@ export const createMockDropbox = (options: MockDropboxOptions = {}) => {
         status: 400,
       });
     }
+    rpcCalls.push({ endpoint, body });
     const path = norm(String(body['path'] ?? ''));
     const key = path.toLowerCase();
 
@@ -237,16 +253,27 @@ export const createMockDropbox = (options: MockDropboxOptions = {}) => {
         return entry ? json(entry) : endpointError('path/not_found');
       }
       case '/files/list_folder': {
+        const limit = body['limit'];
+        if (limit !== undefined && (!Number.isInteger(limit) || (limit as number) < 1 || (limit as number) > 2000)) {
+          return new Response(
+            'Error in call to API function "files/list_folder": request body: limit: must be between 1 and 2000',
+            { status: 400 },
+          );
+        }
         if (path !== '') {
           const entry = entries.get(key);
           if (!entry) return endpointError('path/not_found');
           if (entry['.tag'] !== 'folder') return endpointError('path/not_folder');
         }
-        return json(listPage(key, 0));
+        return json(listPage(key, 0, Math.min(pageSize, (limit as number | undefined) ?? pageSize)));
       }
       case '/files/list_folder/continue': {
-        const cursor = JSON.parse(String(body['cursor'] ?? '{}')) as { folderLower: string, offset: number };
-        return json(listPage(cursor.folderLower, cursor.offset));
+        const cursor = JSON.parse(String(body['cursor'] ?? '{}')) as {
+          folderLower: string,
+          offset: number,
+          size: number,
+        };
+        return json(listPage(cursor.folderLower, cursor.offset, cursor.size));
       }
       case '/files/create_folder_v2': {
         const existing = entries.get(key);
@@ -278,6 +305,8 @@ export const createMockDropbox = (options: MockDropboxOptions = {}) => {
     /** The content of the file at `path`. */
     content: (path: string): string | undefined => contents.get(norm(path).toLowerCase()),
     paths: (): string[] => [...entries.values()].map(e => e.path_display),
+    /** Every metadata-API call received, in order. */
+    rpcCalls,
     /** Write a file directly, as another client would. */
     seedFile: (path: string, content: string): MockFileEntry => writeFile(path, content),
     seedFolder: (path: string): void => ensureFolder(path),

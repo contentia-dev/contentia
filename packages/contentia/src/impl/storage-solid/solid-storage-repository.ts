@@ -21,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -31,8 +30,10 @@ import {
   type Capabilities,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 import { compileIgnoreList, type IgnoreMatcher, unsupportedChanges } from 'contentia/storage';
@@ -163,30 +164,6 @@ export class SolidStorageRepository extends StorageRepository {
     return this.defaultFileExtension;
   }
 
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const ext = extension.startsWith('.') ? extension.slice(1) : extension;
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(raw, {});
-  }
-
   /**
    * Resolve an extension-free key to its `(url, extension, etag)` via
    * parallel HEADs across the registered extensions. With small N
@@ -248,7 +225,11 @@ export class SolidStorageRepository extends StorageRepository {
         if (!resource) {
           return yield* Effect.fail(new NotFoundError(`Solid resource disappeared: ${key}`));
         }
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, resource.content));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw: resource.content,
+        });
         return {
           type: 'object',
           key: stripSlashes(key),
@@ -306,7 +287,11 @@ export class SolidStorageRepository extends StorageRepository {
         yield* liftResult(this.ensureAncestorContainers(create.key));
 
         const extension = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         const url = this.fileUrl(create.key, extension);
         yield* liftResult(this.dataSource.putResource(url, serialized, {
           contentType: contentTypeFor(extension),
@@ -324,9 +309,8 @@ export class SolidStorageRepository extends StorageRepository {
         if (!existing) {
           return yield* Effect.fail(new NotFoundError(`Solid resource not found: ${update.key}`));
         }
-        // Optimistic concurrency. The probe's ETag catches a stale revision even on a server
-        // that ignores `If-Match` (the Solid Protocol doesn't require conditional requests);
-        // `If-Match` closes the gap between the probe and the PUT where the server supports it.
+        // Optimistic concurrency. `If-Match` makes the server check the revision as part of the
+        // PUT; comparing with the probe's ETag first fails a stale update without sending it.
         const expected = update.metadata?.revisionId;
         if (expected !== undefined && existing.etag !== undefined && existing.etag !== expected) {
           return yield* Effect.fail(
@@ -336,7 +320,11 @@ export class SolidStorageRepository extends StorageRepository {
           );
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension,
+            content: update.content,
+          });
           yield* liftResult(this.dataSource.putResource(existing.url, serialized, {
             contentType: contentTypeFor(existing.extension),
             ifMatch: expected,
@@ -350,11 +338,17 @@ export class SolidStorageRepository extends StorageRepository {
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
+        // Without content there is nothing to write: an empty body would wipe an existing object.
+        if (!create.content) {
+          return yield* Effect.fail(new BadRequestError('Object content is required for createOrUpdateObject'));
+        }
         const existing = yield* liftResult(this.resolveFile(create.key));
         const extension = existing?.extension ?? this.resolveExtension(create.key, create.metadata);
-        const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
-          : '';
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
         yield* liftResult(this.ensureAncestorContainers(create.key));
         const url = existing?.url ?? this.fileUrl(create.key, extension);
         yield* liftResult(this.dataSource.putResource(url, serialized, {
@@ -577,6 +571,17 @@ export class SolidStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'createObject PUTs with `If-None-Match: *` and updateObject with `If-Match: <revisionId>`. '
+          + 'The Solid Protocol requires servers to conform to HTTP Semantics (RFC 9110), which has the origin '
+          + 'server evaluate both before it writes. A create is checked per URL, so with more than one '
+          + 'registered extension a racing create of the same key under another extension is caught only by '
+          + 'the HEAD probes. revisionId is the ETag; a server that sends none gives no revision to check. '
+          + 'The server refuses to delete a container that still contains resources (409).',
+        ifAbsent: this.availableExtensions.length > 1 ? 'best-effort' : 'enforced',
+        ifVersion: 'enforced',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

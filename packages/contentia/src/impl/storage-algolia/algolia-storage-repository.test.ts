@@ -1,4 +1,12 @@
-import { ContentiaStream, ContentiaTask, ForbiddenError, NotFoundError, ServiceUnavailableError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  ForbiddenError,
+  InvalidData,
+  NotFoundError,
+  ServiceUnavailableError,
+  VersionMismatchError,
+} from 'contentia/core';
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { beforeEach, describe, expect, it } from 'vitest';
 
@@ -43,6 +51,11 @@ const makeRepo = (fetchImpl: typeof fetch = mock.fetch) =>
         format: { mediaType: 'text/markdown' } as never,
         serializeDocumentFileContents: async content => String((content as { body?: string }).body ?? ''),
         deserializeDocumentFileContents: async raw => ({ body: raw }),
+      },
+      json: {
+        format: { mediaType: 'application/json' } as never,
+        serializeDocumentFileContents: async content => JSON.stringify(content),
+        deserializeDocumentFileContents: async raw => JSON.parse(raw),
       },
     },
     defaultFileExtension: 'md',
@@ -320,5 +333,43 @@ describe('AlgoliaStorageRepository lookup failures', () => {
     expect(error).toBeInstanceOf(ServiceUnavailableError);
     expect(mock.records.size).toBe(0);
     expect(mock.pendingWrites()).toBe(0);
+  });
+});
+
+describe('AlgoliaStorageRepository write preconditions', () => {
+  it('declares every precondition best-effort: record writes carry no condition', async () => {
+    const { writePreconditions } = await ContentiaTask.runPromise(makeRepo().getCapabilities());
+    expect(writePreconditions).toMatchObject({
+      ifAbsent: 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'best-effort',
+    });
+  });
+
+  it('updateObject with a stale revisionId fails without writing', async () => {
+    const repo = makeRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ type: 'object', key: 'hello', content: { body: 'a' } }),
+    );
+    await ContentiaTask.runPromise(repo.updateObject({ key: 'hello', content: { body: 'b' } }));
+
+    const error = await ContentiaTask.runPromise(
+      repo.updateObject({
+        key: 'hello',
+        content: { body: 'c' },
+        metadata: { revisionId: created.metadata?.revisionId },
+      }),
+    ).catch(e => e);
+    expect(error).toBeInstanceOf(VersionMismatchError);
+    expect(mock.pendingWrites()).toBe(0);
+    expect(mock.records.get('hello.md')?._content).toBe('b');
+  });
+});
+
+describe('AlgoliaStorageRepository stored content', () => {
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    seedFile('', 'broken', '{not json', 'json');
+    const error = await ContentiaTask.runPromise(makeRepo().getObject('broken')).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidData);
   });
 });
