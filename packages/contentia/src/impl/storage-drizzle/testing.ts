@@ -9,13 +9,17 @@ import {
 
 type Cond =
   | { kind: 'eq', key: string }
+  | { kind: 'revisionEq', revision: string }
   | { kind: 'startsWith', prefix: string }
+  | { kind: 'depthGt', depth: number }
   | { kind: 'depthLte', depth: number }
   | { kind: 'and', children: Cond[] };
 
 const matches = (row: StorageModel, cond: Cond): boolean => {
   if (cond.kind === 'eq') return row.key === cond.key;
+  if (cond.kind === 'revisionEq') return row.revision === cond.revision;
   if (cond.kind === 'startsWith') return row.key.startsWith(cond.prefix);
+  if (cond.kind === 'depthGt') return row.depth > cond.depth;
   if (cond.kind === 'depthLte') return row.depth <= cond.depth;
   return cond.children.every(c => matches(row, c));
 };
@@ -25,21 +29,29 @@ const matches = (row: StorageModel, cond: Cond): boolean => {
  * never sees a real database; it only knows about the callbacks/builders it
  * was given. This exercises every code path that depends on those callbacks
  * being honoured.
+ *
+ * It models the table the README requires: `key` is unique, so inserting a
+ * key that exists rejects, as a UNIQUE constraint violation does. `update`
+ * applies to the rows matching `where` at the moment it runs, as a single
+ * UPDATE statement does.
  */
-const makeInMemoryStore = () => {
+export const makeInMemoryDrizzleStore = () => {
   const rows: StorageModel[] = [];
 
   const queryBuilders: DrizzleStorageQueryBuilders = {
     keyEquals: value => ({ kind: 'eq', key: value }) as Cond,
+    revisionEquals: value => ({ kind: 'revisionEq', revision: value }) as Cond,
     keyStartsWith: prefix => ({ kind: 'startsWith', prefix }) as Cond,
+    depthGt: value => ({ kind: 'depthGt', depth: value }) as Cond,
     depthLte: value => ({ kind: 'depthLte', depth: value }) as Cond,
     and: (...children) => ({ kind: 'and', children: children as Cond[] }) as Cond,
   };
 
   const callbacks: DrizzleStorageCallbacks = {
     async insert({ values }) {
-      const existingIndex = rows.findIndex(r => r.key === values.key);
-      if (existingIndex !== -1) rows.splice(existingIndex, 1);
+      if (rows.some(r => r.key === values.key)) {
+        throw new Error(`UNIQUE constraint failed: storage.key (${values.key})`);
+      }
       rows.push({ ...values });
       return [{ ...values }];
     },
@@ -84,7 +96,7 @@ const makeInMemoryStore = () => {
 export const drizzleStorageContractCase: StorageContractCase = {
   name: 'DrizzleStorageRepository (in-memory builders)',
   makeRepo: async () => {
-    const { queryBuilders, callbacks } = makeInMemoryStore();
+    const { queryBuilders, callbacks } = makeInMemoryDrizzleStore();
     return new DrizzleStorageRepository({ queryBuilders, callbacks });
   },
   // listAtoms is a plain `key LIKE prefix%` query — a nonexistent folder just

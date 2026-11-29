@@ -62,6 +62,9 @@ export default {
   `getObject('posts/a')` resolves whichever registered extension exists in the bucket.
   `createObject` fails with `EntryAlreadyExistsError` if an object already exists under any
   registered extension.
+- **Deletes.** `removeAtoms` deletes objects. A folder is removed only when it holds nothing but its
+  `.keep` marker; a folder with anything else in it is skipped with a recoverable `ForbiddenError`.
+  A key that is neither is skipped with a recoverable `NotFoundError`.
 - **Capabilities.** `getCapabilities()` reports pagination as in-memory offset/page slicing (no
   cursor support) and `changes: unsupportedChanges` — R2 has no live change notifications, so
   `subscribeChanges` is not supported by this implementation.
@@ -75,10 +78,24 @@ export default {
   `storage-github-cdn`, which silently return `total: 0` either way. `storage-s3` behaves the same
   way, for the same reason. See LCMS-1004.
 
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value         | Why                                                                                                                                                                                                                                                                                                           |
+| ------------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced`    | `createObject` puts with `onlyIf: { etagDoesNotMatch: '*' }`. R2 checks the condition as part of the write, and `put` resolves to `null` without storing anything when an object exists. `best-effort` when more than one extension is registered, since a key can then be stored under several object names. |
+| `ifVersion`  | `enforced`    | `metadata.revisionId` is the object's unquoted etag. `updateObject` given one puts with `onlyIf: { etagMatches }`, and R2 stores nothing when the object changed or was deleted.                                                                                                                              |
+| `ifEmpty`    | `best-effort` | R2 has no delete-if-prefix-empty. `removeAtoms` lists the folder, then deletes its `.keep` marker. Only the marker is deleted, so an object written in between survives.                                                                                                                                      |
+
+A refused create fails with `EntryAlreadyExistsError`, a refused update with `VersionMismatchError`.
+An update without a `revisionId` is unconditional; the last write wins.
+
 ## Testing
 
-`packages/contentia/src/impl/storage-r2/testing.ts` exports `r2StorageContractCase`, a
-`StorageContractCase` that backs a real `R2StorageRepository` with an in-memory `R2Bucket` stub —
-see the [storage testkit convention](../storage-fs/testing/README.md) for how to write your own.
-(The `removeAtoms` contract test is skipped for this backend: R2's `delete` is idempotent, so it
-can't distinguish removed-vs-skipped keys.)
+`packages/contentia/src/impl/storage-r2/testing.ts` exports `InMemoryR2Bucket`, an in-memory
+`R2Bucket` stub that honours `onlyIf` the way R2 does (unquoted etags, `*` matches any object, a
+failed condition resolves `put` to `null`), and `r2StorageContractCase`, which runs the shared
+storage contract against it. `bucket.beforeNext(method, action)` runs `action` just before the next
+call to `method`, to put another Worker's write between two of the repository's. See the
+[storage testkit convention](../storage-fs/testing/README.md) for how to write your own.

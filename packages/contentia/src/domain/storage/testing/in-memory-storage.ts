@@ -1,4 +1,12 @@
-import { ContentiaStream, ContentiaTask, EntryAlreadyExistsError, NotFoundError } from '../../../shared/core/index.js';
+import * as Effect from 'effect/Effect';
+
+import {
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  NotFoundError,
+} from '../../../shared/core/index.js';
 
 import type {
   Atom,
@@ -25,6 +33,7 @@ import { applyPagination, CompatibilityDate, StorageRepository, unsupportedChang
  *
  * Folders are tracked as a separate set of keys; non-empty folders are
  * also implied by the presence of any object whose key starts with `<folder>/`.
+ * Listings return both kinds, like a filesystem does.
  */
 export class InMemoryStorageRepository extends StorageRepository {
   private readonly objects = new Map<string, StorageObject>();
@@ -43,7 +52,14 @@ export class InMemoryStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
-    } as Capabilities);
+      writePreconditions: {
+        description: 'Each write checks and applies its precondition synchronously, in one turn of the event loop. '
+          + 'Objects carry no revisionId.',
+        ifAbsent: 'enforced',
+        ifVersion: 'unsupported',
+        ifEmpty: 'enforced',
+      },
+    });
   }
 
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
@@ -94,19 +110,32 @@ export class InMemoryStorageRepository extends StorageRepository {
     return ContentiaTask.succeed(updated);
   }
 
+  /** Removes objects and empty folders; a folder with anything in it is refused. */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
-    const removedKeys: string[] = [];
-    let skipped = 0;
-    for (const key of keys) {
-      if (this.objects.delete(key) || this.folders.delete(key)) removedKeys.push(key);
-      else skipped += 1;
-    }
-    return removedKeys.length > 0
-      ? ContentiaStream.succeedMany<string, RemoveAtomsDone>(removedKeys, {
-        removed: removedKeys.length,
-        skipped,
+    return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
+      Effect.gen({ self: this }, function*() {
+        let removed = 0;
+        let skipped = 0;
+        for (const key of keys) {
+          if (this.objects.delete(key)) {
+            yield* emit.data(key);
+            removed += 1;
+            continue;
+          }
+          const hasChildren = [...this.objects.keys(), ...this.folders].some(k => k.startsWith(`${key}/`));
+          if (hasChildren) {
+            yield* emit.recoverableError(new ForbiddenError(`Folder "${key}" is not empty`));
+            skipped += 1;
+          } else if (this.folders.delete(key)) {
+            yield* emit.data(key);
+            removed += 1;
+          } else {
+            skipped += 1;
+          }
+        }
+        return { removed, skipped };
       })
-      : ContentiaStream.empty<RemoveAtomsDone>({ removed: 0, skipped });
+    );
   }
 
   getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {
@@ -138,17 +167,37 @@ export class InMemoryStorageRepository extends StorageRepository {
     return ContentiaTask.fail(new NotFoundError(`Atom not found: ${key}`));
   }
 
+  /** Every folder: the created ones, plus each folder above an object or a created folder. */
+  private folderKeys(): Set<string> {
+    const keys = new Set(this.folders);
+    for (const key of [...this.folders, ...this.objects.keys()]) {
+      const segments = key.split('/');
+      for (let i = 1; i < segments.length; i++) keys.add(segments.slice(0, i).join('/'));
+    }
+    return keys;
+  }
+
+  /** Whether `key` sits under `folderKey`, at most `depth` levels down. */
+  private inListing(key: string, folderKey: string, depth: number): boolean {
+    const prefix = folderKey ? (folderKey.endsWith('/') ? folderKey : folderKey + '/') : '';
+    if (prefix && !key.startsWith(prefix)) return false;
+    const maxDepth = (folderKey ? folderKey.split('/').length : 0) + depth;
+    return key.split('/').length <= maxDepth;
+  }
+
   listAtoms(
     folderKey: string,
     options: ListAtomsOptions,
   ): ContentiaStream.ContentiaStream<Atom, ListAtomsDone> {
-    const prefix = folderKey ? (folderKey.endsWith('/') ? folderKey : folderKey + '/') : '';
-    const maxDepth = (folderKey ? folderKey.split('/').length : 0) + options.depth;
+    const now = new Date().toISOString();
     const all: Atom[] = [];
     for (const [k, v] of this.objects.entries()) {
-      if (prefix && !k.startsWith(prefix)) continue;
-      if (k.split('/').length > maxDepth) continue;
-      all.push(v as Atom);
+      if (this.inListing(k, folderKey, options.depth)) all.push(v as Atom);
+    }
+    for (const k of this.folderKeys()) {
+      if (this.inListing(k, folderKey, options.depth)) {
+        all.push({ type: 'folder', key: k, createdAt: now, updatedAt: now } as Atom);
+      }
     }
     all.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     const total = all.length;
@@ -162,18 +211,21 @@ export class InMemoryStorageRepository extends StorageRepository {
     folderKey: string,
     options: ListAtomsOptions,
   ): ContentiaStream.ContentiaStream<AtomSummary, ListAtomsDone> {
-    const prefix = folderKey ? (folderKey.endsWith('/') ? folderKey : folderKey + '/') : '';
-    const maxDepth = (folderKey ? folderKey.split('/').length : 0) + options.depth;
+    const now = new Date().toISOString();
     const all: AtomSummary[] = [];
     for (const [k, v] of this.objects.entries()) {
-      if (prefix && !k.startsWith(prefix)) continue;
-      if (k.split('/').length > maxDepth) continue;
+      if (!this.inListing(k, folderKey, options.depth)) continue;
       all.push({
         type: 'object-summary',
         key: v.key,
         createdAt: v.createdAt,
         updatedAt: v.updatedAt,
       } as AtomSummary);
+    }
+    for (const k of this.folderKeys()) {
+      if (this.inListing(k, folderKey, options.depth)) {
+        all.push({ type: 'folder-summary', key: k, createdAt: now, updatedAt: now } as AtomSummary);
+      }
     }
     all.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     const total = all.length;

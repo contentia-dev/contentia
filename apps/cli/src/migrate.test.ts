@@ -31,6 +31,12 @@ class StubStorageRepository extends StorageRepository {
       fileExtensions: { supported: false, description: '' },
       pagination: { supported: false, description: '' },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'Test stub: createObject refuses a taken key; updateObject and removeAtoms check nothing.',
+        ifAbsent: 'enforced',
+        ifVersion: 'unsupported',
+        ifEmpty: 'best-effort',
+      },
     });
   }
 

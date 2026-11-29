@@ -116,3 +116,13 @@ doesn't stick.
 - No support for private repositories — jsDelivr only serves public GitHub repositories.
 - No live-editing freshness guarantees — content can lag behind the actual branch HEAD by however
   long jsDelivr's cache is stale.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value      | Why                                                                                                                  |
+| ------------ | ---------- | -------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` | The repository is read-only: `createObject` always fails with `NotImplementedError`, so it never replaces an object. |
+| `ifVersion`  | `enforced` | `updateObject` always fails with `NotImplementedError`, so no stale write can land.                                  |
+| `ifEmpty`    | `enforced` | `removeAtoms` always fails with `NotImplementedError`, so nothing is removed.                                        |

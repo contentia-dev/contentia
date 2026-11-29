@@ -665,6 +665,12 @@ const makeStorageCapabilities = (cursorSupported = false): Capabilities => ({
     styles: { offset: true, page: true, cursor: cursorSupported },
   },
   changes: unsupportedChanges,
+  writePreconditions: {
+    description: 'Conditional requests on create and update.',
+    ifAbsent: 'enforced',
+    ifVersion: 'enforced',
+    ifEmpty: 'best-effort',
+  },
 });
 
 describe('GET /capabilities (LCMS-178)', () => {
@@ -685,6 +691,7 @@ describe('GET /capabilities (LCMS-178)', () => {
     expect(body.data.id).toBe('self');
     expect(body.data.attributes.compatibilityDate).toBe('2026-01-01');
     expect(body.data.attributes.pagination.supported).toBe(true);
+    expect(body.data.attributes.writePreconditions).toEqual(caps.writePreconditions);
   });
 
   it('returns JSON:API error shape (404) when repo.getCapabilities() fails', async () => {

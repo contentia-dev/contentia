@@ -22,10 +22,14 @@ describe('listStorageFolder', () => {
     return repo;
   };
 
-  it('lists only direct children, sorted by label', async () => {
+  it('lists only direct children, folders first, each sorted by label', async () => {
     const repo = await seed(['zeta', 'alpha', 'posts/hello']);
     const page = await listStorageFolder(repo, '', 1);
-    expect(page.entries.map(e => [e.kind, e.key])).toEqual([['object', 'alpha'], ['object', 'zeta']]);
+    expect(page.entries.map(e => [e.kind, e.key])).toEqual([
+      ['folder', 'posts'],
+      ['object', 'alpha'],
+      ['object', 'zeta'],
+    ]);
     expect(page.nextPage).toBeUndefined();
   });
 

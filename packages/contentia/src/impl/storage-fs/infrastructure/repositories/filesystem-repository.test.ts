@@ -1,10 +1,21 @@
-import { BadRequestError, ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
+import {
+  ContentiaStream,
+  ContentiaTask,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InvalidData,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
 import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 import * as fs from 'fs/promises';
+// The datasource calls `fs/promises` through its default export; spying on that object lets a
+// test inject a concurrent write between a check and the write it guards.
+import fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { rawSerializer } from 'contentia/serializers/raw';
 import { jsonSerializer } from 'contentia/storage-serializers-json';
@@ -17,6 +28,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
@@ -192,7 +204,7 @@ describe('FileSystemStorageRepository listAtomSummaries timestamps (LCMS-278)', 
 describe('FileSystemStorageRepository rawSerializer extra-field error propagation (LCMS-245)', () => {
   const makeRawRepo = () => new FileSystemStorageRepository(tmpDir, { raw: rawSerializer }, 'raw');
 
-  it('createObject with extra field returns a typed BadRequestError failure instead of hanging', async () => {
+  it('createObject with extra field returns a typed InvalidData failure instead of hanging', async () => {
     const repo = makeRawRepo();
 
     // Wrap in a race against a short timeout so the test fails fast if we regress to a hang.
@@ -208,8 +220,8 @@ describe('FileSystemStorageRepository rawSerializer extra-field error propagatio
     // Must be a failure (not a success, not a hang)
     expect(settled).toMatchObject({ _tag: 'Failure' });
     const err = (settled as { failure: unknown }).failure;
-    expect(err).toBeInstanceOf(BadRequestError);
-    expect((err as BadRequestError).message).toContain('title');
+    expect(err).toBeInstanceOf(InvalidData);
+    expect((err as InvalidData).message).toContain('title');
   });
 
   it('createObject with only body field succeeds normally', async () => {
@@ -334,5 +346,171 @@ describe('FileSystemStorageRepository — getCapabilities', () => {
     expect(caps.compatibilityDate.length).toBeGreaterThan(0);
     expect(caps.pagination).toBeDefined();
     expect(caps.pagination.supported).toBe(true);
+  });
+});
+
+const failureOf = async (task: ContentiaTask.ContentiaTask<unknown>): Promise<{ code?: unknown }> => {
+  const result = await ContentiaTask.runPromiseResult(task);
+  if (result._tag !== 'Failure') throw new Error('expected the task to fail, and it succeeded');
+  return result.failure as { code?: unknown };
+};
+
+const makeJsonRepo = () => new FileSystemStorageRepository(tmpDir, { json: jsonSerializer }, 'json');
+
+describe('FileSystemStorageRepository stored content that does not parse', () => {
+  it('getObject fails with InvalidData', async () => {
+    await fs.mkdir(path.join(tmpDir, 'posts'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, 'posts', 'broken.json'), '{ not json');
+
+    const failure = await failureOf(makeJsonRepo().getObject('posts/broken'));
+    expect(failure.code).toBe(InvalidData.CODE);
+  });
+});
+
+describe('FileSystemStorageRepository revisions', () => {
+  it('reports a revisionId that changes with the content', async () => {
+    const repo = makeJsonRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ key: 'posts/a', type: 'object', content: { v: 1 } }),
+    );
+    const read = await ContentiaTask.runPromise(repo.getObject('posts/a'));
+    expect(created.metadata?.revisionId).toMatch(/^[0-9a-f]{64}$/);
+    expect(read.metadata?.revisionId).toBe(created.metadata?.revisionId);
+
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'posts/a', content: { v: 2 } }));
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+  });
+
+  it('updateObject without a revisionId overwrites whatever is there', async () => {
+    const repo = makeJsonRepo();
+    await ContentiaTask.runPromise(repo.createObject({ key: 'posts/a', type: 'object', content: { v: 1 } }));
+    await fs.writeFile(path.join(tmpDir, 'posts', 'a.json'), JSON.stringify({ v: 'edited on disk' }));
+
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'posts/a', content: { v: 2 } }));
+    expect(updated.content).toEqual({ v: 2 });
+  });
+
+  it('updateObject from a revisionId the file has moved past fails and keeps the file', async () => {
+    const repo = makeJsonRepo();
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ key: 'posts/a', type: 'object', content: { v: 1 } }),
+    );
+    await fs.writeFile(path.join(tmpDir, 'posts', 'a.json'), JSON.stringify({ v: 'edited on disk' }));
+
+    const failure = await failureOf(
+      repo.updateObject({ key: 'posts/a', content: { v: 2 }, metadata: { revisionId: created.metadata?.revisionId } }),
+    );
+    expect(failure.code).toBe(VersionMismatchError.CODE);
+    expect((await ContentiaTask.runPromise(repo.getObject('posts/a'))).content).toEqual({ v: 'edited on disk' });
+  });
+});
+
+describe('FileSystemStorageRepository removeAtoms on folders', () => {
+  const removeCodes = (collected: { recoverableErrors: ReadonlyArray<unknown> }) =>
+    collected.recoverableErrors.map(e => (e as { code?: unknown }).code);
+
+  it('removes a folder made by createFolder, .keep marker and all', async () => {
+    const repo = makeJsonRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ key: 'drafts', type: 'folder' }));
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['drafts']));
+    expect(collected.done).toEqual({ removed: 1, skipped: 0 });
+    await expect(fs.stat(path.join(tmpDir, 'drafts'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('removes a folder whose only contents are ignored files', async () => {
+    await fs.mkdir(path.join(tmpDir, 'drafts'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, 'drafts', '.DS_Store'), '');
+
+    const collected = await ContentiaStream.runPromiseCollect(makeJsonRepo().removeAtoms(['drafts']));
+    expect(collected.done).toEqual({ removed: 1, skipped: 0 });
+  });
+
+  it('removes a folder and its empty subfolder in one call, whatever the order', async () => {
+    const repo = makeJsonRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ key: 'drafts/old', type: 'folder' }));
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['drafts', 'drafts/old']));
+    expect(collected.done).toEqual({ removed: 2, skipped: 0 });
+  });
+
+  it('refuses a folder that holds a subfolder, even an empty one', async () => {
+    const repo = makeJsonRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ key: 'drafts/old', type: 'folder' }));
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['drafts']));
+    expect(collected.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removeCodes(collected)).toEqual([ForbiddenError.CODE]);
+    expect((await fs.stat(path.join(tmpDir, 'drafts', 'old'))).isDirectory()).toBe(true);
+  });
+});
+
+describe('FileSystemStorageRepository write preconditions', () => {
+  it('declares ifAbsent enforced with one registered extension', async () => {
+    const { writePreconditions } = await ContentiaTask.runPromise(makeJsonRepo().getCapabilities());
+    expect(writePreconditions).toMatchObject({ ifAbsent: 'enforced', ifVersion: 'best-effort', ifEmpty: 'enforced' });
+  });
+
+  it('declares ifAbsent best-effort with several, since each extension is a different file', async () => {
+    const repo = new FileSystemStorageRepository(tmpDir, { json: jsonSerializer, raw: rawSerializer }, 'json');
+    const { writePreconditions } = await ContentiaTask.runPromise(repo.getCapabilities());
+    expect(writePreconditions.ifAbsent).toBe('best-effort');
+  });
+});
+
+// Each race test runs the adapter's check against the real filesystem, then has
+// another writer act before the adapter's own write. The write must fail and
+// the other writer's data must survive.
+describe('FileSystemStorageRepository concurrent writes', () => {
+  it('ifAbsent: a create racing the existence check fails and keeps the other create', async () => {
+    const repo = makeJsonRepo();
+    const target = path.join(tmpDir, 'posts', 'a.json');
+    const realAccess = fsp.access.bind(fsp);
+    let injected = false;
+    vi.spyOn(fsp, 'access').mockImplementation(async (file, mode) => {
+      try {
+        return await realAccess(file, mode);
+      } finally {
+        // The existence check has just missed the file; another writer creates it now.
+        if (!injected && String(file) === target) {
+          injected = true;
+          await fsp.mkdir(path.dirname(target), { recursive: true });
+          await fsp.writeFile(target, JSON.stringify({ by: 'other writer' }));
+        }
+      }
+    });
+
+    const failure = await failureOf(repo.createObject({ key: 'posts/a', type: 'object', content: { by: 'us' } }));
+    vi.restoreAllMocks();
+
+    expect(injected).toBe(true);
+    expect(failure.code).toBe(EntryAlreadyExistsError.CODE);
+    expect((await ContentiaTask.runPromise(repo.getObject('posts/a'))).content).toEqual({ by: 'other writer' });
+  });
+
+  it('ifEmpty: a child written after the emptiness check keeps the folder and the child', async () => {
+    const repo = makeJsonRepo();
+    await ContentiaTask.runPromise(repo.createFolder({ key: 'drafts', type: 'folder' }));
+    const realReaddir = fsp.readdir.bind(fsp) as (...args: unknown[]) => Promise<unknown>;
+    let injected = false;
+    vi.spyOn(fsp, 'readdir').mockImplementation(
+      (async (...args: unknown[]) => {
+        const listing = await realReaddir(...args);
+        // The emptiness check has just seen only `.keep`; another writer adds a child now.
+        if (!injected) {
+          injected = true;
+          await fsp.writeFile(path.join(tmpDir, 'drafts', 'late.json'), JSON.stringify({ late: true }));
+        }
+        return listing;
+      }) as never,
+    );
+
+    const collected = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['drafts']));
+    vi.restoreAllMocks();
+
+    expect(injected).toBe(true);
+    expect(collected.done).toEqual({ removed: 0, skipped: 1 });
+    expect(collected.recoverableErrors.map(e => (e as { code?: unknown }).code)).toEqual([ForbiddenError.CODE]);
+    expect((await ContentiaTask.runPromise(repo.getObject('drafts/late'))).content).toEqual({ late: true });
   });
 });

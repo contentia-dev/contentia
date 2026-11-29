@@ -10,6 +10,7 @@ import {
   ForbiddenError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -20,7 +21,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -30,11 +30,14 @@ import {
   type Capabilities,
   CompatibilityDate,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   naturalCompare,
   pathToSegments,
+  serializeStorageContent,
   StorageRepository,
   unsupportedChanges,
+  type WritePreconditionsCapability,
 } from 'contentia/storage';
 
 import { WebDavConfig, WebDavDataSource } from '../datasources/webdav-datasource.js';
@@ -61,6 +64,7 @@ const isoOrUndefined = (date: Date | undefined): string | undefined => date?.toI
 export class WebDavStorageRepository extends StorageRepository {
   private readonly dataSource: WebDavDataSource;
   private readonly availableExtensions: readonly string[];
+  private readonly writePreconditions: WritePreconditionsCapability;
 
   constructor(
     config: WebDavConfig,
@@ -75,44 +79,10 @@ export class WebDavStorageRepository extends StorageRepository {
     }
     this.availableExtensions = Object.keys(this.serializerRegistry);
     this.dataSource = new WebDavDataSource(config, this.availableExtensions);
-  }
-
-  private async serialize(extension: string, content: StorageObjectContent): Promise<string> {
-    const serializer = this.serializerRegistry[extension];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${extension}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-        { translation: { message: 'storage.webdav.invalidRequest' } },
-      );
-    }
-    try {
-      return await serializer.serializeDocumentFileContents(content, {});
-    } catch (error) {
-      throw new BadRequestError(
-        `Failed to serialize content: ${error instanceof Error ? error.message : String(error)}`,
-        { translation: { message: 'storage.webdav.invalidRequest' } },
-      );
-    }
-  }
-
-  private async deserialize(extension: string, raw: string): Promise<StorageObjectContent> {
-    const serializer = this.serializerRegistry[extension];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${extension}. `
-          + `Available formats: ${this.availableExtensions.join(', ')}`,
-        { translation: { message: 'storage.webdav.invalidRequest' } },
-      );
-    }
-    try {
-      return await serializer.deserializeDocumentFileContents(raw, {});
-    } catch (error) {
-      throw new BadRequestError(
-        `Failed to deserialize content: ${error instanceof Error ? error.message : String(error)}`,
-        { translation: { message: 'storage.webdav.invalidRequest' } },
-      );
-    }
+    this.writePreconditions = webDavWritePreconditions(
+      config.conditionalRequests === true,
+      this.availableExtensions.length,
+    );
   }
 
   private resolveExtension(
@@ -136,6 +106,11 @@ export class WebDavStorageRepository extends StorageRepository {
     return Effect.succeed(requested);
   }
 
+  /**
+   * `metadata.revisionId` is the resource's `getetag`, from the same `PROPFIND` that located it.
+   * The `GET` that follows may see a newer body; a revision older than the body only makes a
+   * later conditional update fail, never overwrite unseen content.
+   */
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
@@ -148,14 +123,21 @@ export class WebDavStorageRepository extends StorageRepository {
           );
         }
         const raw = yield* liftResult(this.dataSource.readFile(key, resolved.extension));
-        const content = yield* Effect.promise(() => this.deserialize(resolved.extension, raw));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw,
+        });
         return {
           type: 'object',
           key,
           createdAt: isoOrUndefined(resolved.resource.creationDate),
           updatedAt: isoOrUndefined(resolved.resource.lastModified),
           content,
-          metadata: { extension: resolved.extension },
+          metadata: {
+            extension: resolved.extension,
+            ...(resolved.resource.etag === undefined ? {} : { revisionId: resolved.resource.etag }),
+          },
         } satisfies StorageObject;
       })
     );
@@ -183,19 +165,30 @@ export class WebDavStorageRepository extends StorageRepository {
   }
 
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
-    return ContentiaTask.make<Atom>(() =>
+    return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
         const resource = yield* liftResult(this.dataSource.statResource(key));
         if (resource?.isCollection) {
-          return yield* ContentiaTask.runValue(this.getFolder(key)) as Effect.Effect<Atom, ContentiaError>;
+          return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit) as Effect.Effect<
+            Atom,
+            ContentiaError
+          >;
         }
-        return yield* ContentiaTask.runValue(this.getObject(key)) as Effect.Effect<Atom, ContentiaError>;
+        return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit) as Effect.Effect<
+          Atom,
+          ContentiaError
+        >;
       })
     );
   }
 
+  /**
+   * Checks every registered extension for an existing object, then `PUT`s with
+   * `If-None-Match: *`, so a server that honours it refuses the write when the file appeared in
+   * between.
+   */
   createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         if (!create.content) {
           return yield* Effect.fail(
@@ -214,31 +207,44 @@ export class WebDavStorageRepository extends StorageRepository {
           );
         }
         const extension = yield* this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(extension, create.content));
-        yield* liftResult(this.dataSource.writeFile(create.key, extension, serialized));
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension,
+          content: create.content,
+        });
+        yield* liftResult(this.dataSource.writeFile(create.key, extension, serialized, { ifNoneMatch: '*' }));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const existing = yield* liftResult(this.dataSource.resolveExisting(create.key));
         const extension = existing
           ? existing.extension
           : yield* this.resolveExtension(create.key, create.metadata);
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(extension, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension,
+            content: create.content,
+          })
           : '';
         yield* liftResult(this.dataSource.writeFile(create.key, extension, serialized));
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
+  /**
+   * With `metadata.revisionId`, compares it with the resource's current `getetag`, then `PUT`s with
+   * `If-Match: <revisionId>`, so a server that honours it refuses the write when the resource
+   * changed in between. Without one, the write is unconditional.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const existing = yield* liftResult(this.dataSource.resolveExisting(update.key));
         if (!existing) {
@@ -248,20 +254,41 @@ export class WebDavStorageRepository extends StorageRepository {
             }),
           );
         }
-        if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(existing.extension, update.content!));
-          yield* liftResult(this.dataSource.writeFile(update.key, existing.extension, serialized));
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined && existing.resource.etag !== expected) {
+          return yield* Effect.fail(
+            new VersionMismatchError(
+              existing.resource.etag === undefined
+                ? `The server reports no ETag for "${update.key}", so revision ${expected} cannot be checked`
+                : `Object "${update.key}" is at revision ${existing.resource.etag}, not ${expected}`,
+            ),
+          );
         }
-        return yield* ContentiaTask.runValue(this.getObject(update.key));
+        if (update.content) {
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: existing.extension,
+            content: update.content,
+          });
+          yield* liftResult(
+            this.dataSource.writeFile(
+              update.key,
+              existing.extension,
+              serialized,
+              expected === undefined ? undefined : { ifMatch: expected },
+            ),
+          );
+        }
+        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
   }
 
   createFolder(folderCreate: FolderCreate): ContentiaTask.ContentiaTask<Folder> {
-    return ContentiaTask.make<Folder>(() =>
+    return ContentiaTask.make<Folder>(emit =>
       Effect.gen({ self: this }, function*() {
         yield* liftResult(this.dataSource.ensureCollection(folderCreate.key));
-        return yield* ContentiaTask.runValue(this.getFolder(folderCreate.key));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(folderCreate.key), emit);
       })
     );
   }
@@ -280,7 +307,8 @@ export class WebDavStorageRepository extends StorageRepository {
             continue;
           }
 
-          // A collection at `key`: refuse to delete it while it still has children.
+          // A collection at `key`: refuse to delete it while it still has children. `DELETE` on a
+          // collection is recursive (RFC 4918 §9.6.1), so this is a check, then a delete.
           if (statResult.success?.isCollection) {
             const children = yield* Effect.result(liftResult(this.dataSource.listChildren(key)));
             if (Result.isFailure(children)) {
@@ -290,7 +318,7 @@ export class WebDavStorageRepository extends StorageRepository {
             }
             if (children.success.length > 0) {
               yield* emit.recoverableError(
-                new ForbiddenError(`Refusing to delete non-empty folder "${key}"`, {
+                new ForbiddenError(`Folder "${key}" is not empty`, {
                   translation: { message: 'storage.webdav.directoryNotEmpty' },
                 }),
               );
@@ -484,9 +512,40 @@ export class WebDavStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: this.writePreconditions,
     });
   }
 }
+
+/**
+ * What a WebDAV repository can claim. The `If-None-Match: *` and `If-Match` headers are sent on
+ * every create and revision-checked update; whether the server evaluates them is up to the
+ * server, so they count as enforced only when `conditionalRequests` says it does.
+ */
+const webDavWritePreconditions = (
+  conditionalRequests: boolean,
+  extensionCount: number,
+): WritePreconditionsCapability => {
+  const singlePath = extensionCount === 1;
+  const ifAbsent = conditionalRequests && singlePath ? 'enforced' : 'best-effort';
+  const ifVersion = conditionalRequests ? 'enforced' : 'best-effort';
+  const absent = !conditionalRequests
+    ? 'createObject checks for an existing object, then PUTs with If-None-Match: *, which this server is not known to honour.'
+    : singlePath
+    ? 'createObject PUTs with If-None-Match: *, which the server refuses with 412 when the file exists.'
+    : 'createObject PUTs with If-None-Match: *, which guards one file name; with several registered '
+      + 'extensions, two racing creates that pick different extensions both succeed.';
+  const version = conditionalRequests
+    ? 'updateObject PUTs with If-Match: <revisionId>, the getetag of the earlier read; the server refuses a stale one with 412.'
+    : 'updateObject compares revisionId (the getetag) with the current getetag, then PUTs.';
+  return {
+    description: `${absent} ${version} WebDAV DELETE on a collection is recursive, so removeAtoms lists a `
+      + 'folder, then deletes it only when it was empty.',
+    ifAbsent,
+    ifVersion,
+    ifEmpty: 'best-effort',
+  };
+};
 
 /** A path segment count helper kept for parity with the filesystem repository. */
 export const webDavKeyDepth = (key: string): number => pathToSegments(key).length;

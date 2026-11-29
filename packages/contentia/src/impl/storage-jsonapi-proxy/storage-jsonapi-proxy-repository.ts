@@ -365,6 +365,14 @@ export class StorageJsonApiProxyRepository extends StorageRepository {
             styles: { offset: true, page: true, cursor: true },
           },
           changes: unsupportedChanges,
+          // Nothing is known about the remote's backend, so claim only what every
+          // repository must do: check before writing.
+          writePreconditions: {
+            description: 'Upstream storage-api did not expose /capabilities, so its write guarantees are unknown.',
+            ifAbsent: 'best-effort',
+            ifVersion: 'unsupported',
+            ifEmpty: 'best-effort',
+          },
         };
         this.cachedCapabilities = fallback;
         return fallback;

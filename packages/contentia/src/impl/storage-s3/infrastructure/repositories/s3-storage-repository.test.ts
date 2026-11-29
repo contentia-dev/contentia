@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
-import { ContentiaStream, NotFoundError } from 'contentia/core';
+import {
+  ConflictError,
+  ContentiaStream,
+  EntryAlreadyExistsError,
+  ForbiddenError,
+  InternalError,
+  InvalidData,
+  NotFoundError,
+  VersionMismatchError,
+} from 'contentia/core';
+import type { StorageSerializerRegistry } from 'contentia/storage';
 
 import { jsonSerializer } from '../../../../serializers/storage-serializers-json/index.js';
 import { InMemoryS3Client, inMemoryS3Commands } from '../../testing.js';
@@ -9,15 +19,37 @@ import { S3StorageRepository } from './s3-storage-repository.js';
 
 const BUCKET = 'content';
 
-const setup = (options: { keyPrefix?: string } = {}) => {
+const setup = (
+  options: { keyPrefix?: string, conditionalWrites?: boolean, serializers?: StorageSerializerRegistry } = {},
+) => {
   const client = new InMemoryS3Client();
   const repo = new S3StorageRepository(
-    { client, bucket: BUCKET, commands: inMemoryS3Commands, keyPrefix: options.keyPrefix },
-    { json: jsonSerializer },
+    {
+      client,
+      bucket: BUCKET,
+      commands: inMemoryS3Commands,
+      keyPrefix: options.keyPrefix,
+      conditionalWrites: options.conditionalWrites,
+    },
+    options.serializers ?? { json: jsonSerializer },
     'json',
   );
   return { client, repo, objects: client.bucket(BUCKET) };
 };
+
+/** The error a task fails with; fails the test when the task succeeds. */
+const failureOf = async (task: PromiseLike<unknown>): Promise<{ code?: unknown }> => {
+  try {
+    await task;
+  } catch (error) {
+    return error as { code?: unknown };
+  }
+  throw new Error('expected the task to fail, and it succeeded');
+};
+
+/** Another client's write, sent straight to the bucket. */
+const otherWriter = (client: InMemoryS3Client, key: string, content: object) => () =>
+  client.send(new inMemoryS3Commands.PutObjectCommand({ Bucket: BUCKET, Key: key, Body: JSON.stringify(content) }));
 
 const commandNames = (client: InMemoryS3Client) => client.sent.map(c => c.constructor.name);
 
@@ -146,11 +178,163 @@ describe('S3StorageRepository — errors', () => {
     await expect(repo.getObject('a').run()).rejects.toMatchObject({ code: 'internal_error' });
   });
 
+  it('getObject fails with InvalidData when the stored content does not parse', async () => {
+    const { repo, objects } = setup();
+    objects.set('broken.json', { body: '{ not json', metadata: {}, lastModified: new Date(), etag: '"e"' });
+    expect((await failureOf(repo.getObject('broken'))).code).toBe(InvalidData.CODE);
+  });
+
+  it('maps a 409 ConditionalRequestConflict on a create to a ConflictError', async () => {
+    const { repo, client } = setup();
+    client.beforeNext('PutObjectCommand', () => {
+      throw Object.assign(new Error('conflict'), {
+        name: 'ConditionalRequestConflict',
+        $metadata: { httpStatusCode: 409 },
+      });
+    });
+    expect((await failureOf(repo.createObject({ key: 'a', type: 'object', content: { n: 1 } }))).code)
+      .toBe(ConflictError.CODE);
+  });
+
+  it('points at conditionalWrites when the store rejects conditional headers with 501', async () => {
+    const { repo, client } = setup();
+    client.beforeNext('PutObjectCommand', () => {
+      throw Object.assign(new Error('NotImplemented'), { name: 'NotImplemented', $metadata: { httpStatusCode: 501 } });
+    });
+    const error = await failureOf(repo.createObject({ key: 'a', type: 'object', content: { n: 1 } }));
+    expect(error.code).toBe(InternalError.CODE);
+    expect((error as unknown as Error).message).toContain('conditionalWrites: false');
+  });
+
   it('removeAtoms skips keys that do not exist', async () => {
     const { repo } = setup();
     await repo.createObject({ key: 'a', type: 'object', content: { n: 1 } });
     const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['a', 'missing']));
     expect(removed.data).toEqual(['a']);
     expect(removed.done).toEqual({ removed: 1, skipped: 1 });
+  });
+});
+
+describe('S3StorageRepository — concurrent writes', () => {
+  it('createObject: a create that lands between the check and the PUT wins, and this one fails', async () => {
+    const { repo, client } = setup();
+    client.beforeNext('PutObjectCommand', otherWriter(client, 'race.json', { by: 'other' }));
+
+    expect((await failureOf(repo.createObject({ key: 'race', type: 'object', content: { by: 'repo' } }))).code)
+      .toBe(EntryAlreadyExistsError.CODE);
+    expect((await repo.getObject('race')).content).toEqual({ by: 'other' });
+  });
+
+  it('updateObject: a write that lands between the check and the PUT wins, and this one fails', async () => {
+    const { repo, client } = setup();
+    const created = await repo.createObject({ key: 'race', type: 'object', content: { v: 1 } });
+    client.beforeNext('PutObjectCommand', otherWriter(client, 'race.json', { by: 'other' }));
+
+    const stale = repo.updateObject({ key: 'race', content: { by: 'repo' }, metadata: created.metadata });
+    expect((await failureOf(stale)).code).toBe(VersionMismatchError.CODE);
+    expect((await repo.getObject('race')).content).toEqual({ by: 'other' });
+  });
+
+  it('updateObject: a delete that lands between the check and the PUT is a NotFoundError', async () => {
+    const { repo, client } = setup();
+    const created = await repo.createObject({ key: 'gone', type: 'object', content: { v: 1 } });
+    client.beforeNext(
+      'PutObjectCommand',
+      () => client.send(new inMemoryS3Commands.DeleteObjectCommand({ Bucket: BUCKET, Key: 'gone.json' })),
+    );
+
+    const update = repo.updateObject({ key: 'gone', content: { v: 2 }, metadata: created.metadata });
+    expect((await failureOf(update)).code).toBe(NotFoundError.CODE);
+    expect((await failureOf(repo.getObject('gone'))).code).toBe(NotFoundError.CODE);
+  });
+
+  it('reports the ETag as revisionId on every read and write', async () => {
+    const { repo, objects } = setup();
+    const created = await repo.createObject({ key: 'a', type: 'object', content: { v: 1 } });
+    expect(created.metadata?.revisionId).toBe(objects.get('a.json')!.etag);
+    const updated = await repo.updateObject({ key: 'a', content: { v: 2 }, metadata: created.metadata });
+    expect(updated.metadata?.revisionId).toBe(objects.get('a.json')!.etag);
+    expect((await repo.getObject('a')).metadata?.revisionId).toBe(updated.metadata?.revisionId);
+  });
+
+  it('an update without a revisionId is unconditional', async () => {
+    const { repo, client } = setup();
+    await repo.createObject({ key: 'a', type: 'object', content: { v: 1 } });
+    client.beforeNext('PutObjectCommand', otherWriter(client, 'a.json', { by: 'other' }));
+
+    await repo.updateObject({ key: 'a', content: { by: 'repo' } });
+    expect((await repo.getObject('a')).content).toEqual({ by: 'repo' });
+  });
+
+  it('declares ifAbsent and ifVersion enforced with one extension and conditional writes on', async () => {
+    const { writePreconditions } = await setup().repo.getCapabilities();
+    expect(writePreconditions).toMatchObject({ ifAbsent: 'enforced', ifVersion: 'enforced', ifEmpty: 'best-effort' });
+  });
+
+  it('declares ifAbsent best-effort when several extensions are registered', async () => {
+    const { repo } = setup({ serializers: { json: jsonSerializer, txt: jsonSerializer } });
+    const { writePreconditions } = await repo.getCapabilities();
+    expect(writePreconditions).toMatchObject({ ifAbsent: 'best-effort', ifVersion: 'enforced' });
+  });
+
+  it('with conditionalWrites off, sends no conditional headers and declares best-effort', async () => {
+    const { repo, client } = setup({ conditionalWrites: false });
+    const created = await repo.createObject({ key: 'a', type: 'object', content: { v: 1 } });
+    await repo.updateObject({ key: 'a', content: { v: 2 }, metadata: created.metadata });
+
+    const puts = client.sent.filter((c): c is InstanceType<typeof inMemoryS3Commands.PutObjectCommand> =>
+      c instanceof inMemoryS3Commands.PutObjectCommand
+    );
+    expect(puts).toHaveLength(2);
+    expect(puts.every(p => p.input.IfNoneMatch === undefined && p.input.IfMatch === undefined)).toBe(true);
+    expect((await repo.getCapabilities()).writePreconditions).toMatchObject({
+      ifAbsent: 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'best-effort',
+    });
+    const stale = repo.updateObject({ key: 'a', content: { v: 3 }, metadata: created.metadata });
+    expect((await failureOf(stale)).code).toBe(VersionMismatchError.CODE);
+  });
+});
+
+describe('S3StorageRepository — removing folders', () => {
+  it('refuses a folder with an object in it and keeps the object', async () => {
+    const { repo } = setup();
+    await repo.createObject({ key: 'posts/a', type: 'object', content: { n: 1 } });
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['posts']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect(removed.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+    expect((await repo.getObject('posts/a')).content).toEqual({ n: 1 });
+  });
+
+  it('refuses a folder whose only content is a subfolder', async () => {
+    const { repo, objects } = setup();
+    await repo.createFolder({ key: 'posts', type: 'folder' });
+    await repo.createFolder({ key: 'posts/drafts', type: 'folder' });
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['posts']));
+    expect(removed.done).toEqual({ removed: 0, skipped: 1 });
+    expect([...objects.keys()].sort()).toEqual(['posts/.keep', 'posts/drafts/.keep']);
+  });
+
+  it('removes an empty folder: its .keep marker and a console placeholder', async () => {
+    const { repo, objects } = setup();
+    await repo.createFolder({ key: 'empty', type: 'folder' });
+    objects.set('empty/', { body: '', metadata: {}, lastModified: new Date(), etag: '"e"' });
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty']));
+    expect(removed.data).toEqual(['empty']);
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(objects.size).toBe(0);
+  });
+
+  it('never deletes an object written into the folder between the check and the delete', async () => {
+    const { repo, client } = setup();
+    await repo.createFolder({ key: 'empty', type: 'folder' });
+    client.beforeNext('DeleteObjectCommand', otherWriter(client, 'empty/late.json', { late: true }));
+
+    await ContentiaStream.runPromiseCollect(repo.removeAtoms(['empty']));
+    expect((await repo.getObject('empty/late')).content).toEqual({ late: true });
   });
 });

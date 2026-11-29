@@ -1,7 +1,10 @@
+import type { Octokit } from '@octokit/rest';
 import {
   ContentiaTask,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
+  InvalidData,
   TooManyRequestsError,
   UpstreamUnAuthorizedError,
   VersionMismatchError,
@@ -9,8 +12,9 @@ import {
 import { runStorageRepositoryContract } from 'contentia/storage/testing';
 import { describe, expect, it } from 'vitest';
 
+import { jsonSerializer } from '../../serializers/storage-serializers-json/index.js';
 import { GithubStorageRepository } from './github-storage-repository.js';
-import { githubContractCase } from './testing/index.js';
+import { createMockOctokit, githubContractCase } from './testing/index.js';
 
 const APP_AUTH_OPTIONS = {
   appId: '1',
@@ -180,5 +184,71 @@ describe('GithubStorageRepository.getAtom error propagation', () => {
     await expect(
       ContentiaTask.runPromise(repo.getAtom('notes/article')),
     ).rejects.toBeInstanceOf(InternalError);
+  });
+});
+
+const makeMockRepo = (serializerRegistry: Record<string, typeof jsonSerializer> = { json: jsonSerializer }) => {
+  const mock = createMockOctokit();
+  const repo = new GithubStorageRepository({
+    owner: 'test-owner',
+    repo: 'test-repo',
+    branch: 'main',
+    octokit: mock.octokit as unknown as Octokit,
+    serializerRegistry,
+    defaultFileExtension: 'json',
+  });
+  return { mock, repo };
+};
+
+const failureOf = async (task: PromiseLike<unknown>): Promise<{ code?: unknown }> => {
+  try {
+    await task;
+  } catch (error) {
+    return error as { code?: unknown };
+  }
+  throw new Error('expected the task to fail, and it succeeded');
+};
+
+describe('GithubStorageRepository concurrent writes', () => {
+  it('createObject fails when another writer creates the file between the check and the write', async () => {
+    const { mock, repo } = makeMockRepo();
+    mock.interleaveAfterRead('race/a.json', () => mock.writeFile('race/a.json', '{"theirs":true}'));
+
+    const error = await failureOf(repo.createObject({ key: 'race/a', type: 'object', content: { mine: true } }));
+
+    expect(error.code).toBe(EntryAlreadyExistsError.CODE);
+    expect(mock.files.get('race/a.json')?.content).toBe('{"theirs":true}');
+  });
+
+  it('updateObject with a revisionId fails when another writer updates the file before the write', async () => {
+    const { mock, repo } = makeMockRepo();
+    const created = await repo.createObject({ key: 'race/b', type: 'object', content: { v: 1 } });
+    mock.interleaveAfterRead('race/b.json', () => mock.writeFile('race/b.json', '{"theirs":true}'));
+
+    const error = await failureOf(
+      repo.updateObject({
+        key: 'race/b',
+        content: { mine: true },
+        metadata: { revisionId: created.metadata?.revisionId },
+      }),
+    );
+
+    expect(error.code).toBe(VersionMismatchError.CODE);
+    expect(mock.files.get('race/b.json')?.content).toBe('{"theirs":true}');
+  });
+
+  it('declares ifAbsent best-effort when several extensions are registered', async () => {
+    const { repo } = makeMockRepo({ json: jsonSerializer, yaml: jsonSerializer });
+    const { writePreconditions } = await repo.getCapabilities();
+    expect(writePreconditions.ifAbsent).toBe('best-effort');
+  });
+});
+
+describe('GithubStorageRepository stored content', () => {
+  it('getObject fails with InvalidData when the stored file does not parse', async () => {
+    const { mock, repo } = makeMockRepo();
+    mock.writeFile('broken.json', '{ not json');
+
+    expect((await failureOf(repo.getObject('broken'))).code).toBe(InvalidData.CODE);
   });
 });

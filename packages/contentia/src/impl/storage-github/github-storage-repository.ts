@@ -8,6 +8,7 @@ import {
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
+  ForbiddenError,
   InvalidData,
   NotFoundError,
 } from 'contentia/core';
@@ -20,6 +21,7 @@ import {
   CompatibilityDate,
   compileIgnoreList,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   type Folder,
   type FolderCreate,
@@ -28,8 +30,8 @@ import {
   type ListAtomsOptions,
   pathCombine,
   type RemoveAtomsDone,
+  serializeStorageContent,
   type StorageObject,
-  type StorageObjectContent,
   type StorageObjectCreate,
   type StorageObjectUpdate,
   StorageRepository,
@@ -122,30 +124,6 @@ export class GithubStorageRepository extends StorageRepository {
     return null;
   }
 
-  private async serialize(ext: string, content: StorageObjectContent): Promise<string> {
-    const cleanExt = ext.startsWith('.') ? ext.slice(1) : ext;
-    const serializer = this.serializerRegistry[cleanExt];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${cleanExt}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-      );
-    }
-    return serializer.serializeDocumentFileContents(content, {});
-  }
-
-  private async deserialize(ext: string, content: string): Promise<StorageObjectContent> {
-    const cleanExt = ext.startsWith('.') ? ext.slice(1) : ext;
-    const serializer = this.serializerRegistry[cleanExt];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${cleanExt}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-      );
-    }
-    return serializer.deserializeDocumentFileContents(content, {});
-  }
-
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
@@ -153,28 +131,37 @@ export class GithubStorageRepository extends StorageRepository {
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`The file at ${key} does not exist`));
         }
-        const [content, meta] = yield* Effect.all(
+        const [file, meta] = yield* Effect.all(
           [
             liftResult(this.dataSource.getFileContents(resolved.path)),
             liftResult(this.dataSource.getFileMeta(resolved.path)),
           ],
           { concurrency: 2 },
         );
-        const deserialized = yield* Effect.promise(() => this.deserialize(resolved.extension, content.content));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: resolved.extension,
+          raw: file.content,
+        });
         return {
           type: 'object',
           key: this.stripExtension(resolved.path),
           createdAt: meta.createdAt.toISOString(),
           updatedAt: meta.updatedAt.toISOString(),
-          content: deserialized,
-          metadata: { extension: resolved.extension, revisionId: meta.sha },
+          content,
+          // The sha read with the content, so the revision always describes what was returned.
+          metadata: { extension: resolved.extension, revisionId: file.sha },
         } satisfies StorageObject;
       })
     );
   }
 
+  /**
+   * Checks every registered extension first, then writes without a `sha`: GitHub
+   * refuses that write when a file appeared at the path in the meantime.
+   */
   createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
@@ -188,42 +175,55 @@ export class GithubStorageRepository extends StorageRepository {
           );
         }
         const ext = this.resolveExtension(create.key, create.metadata);
-        const serialized = yield* Effect.promise(() => this.serialize(ext, create.content!));
+        const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension: ext,
+          content: create.content,
+        });
         const path = `${this.stripExtension(create.key)}.${ext}`;
         yield* liftResult(
-          this.dataSource.createOrUpdate(path, serialized, {
+          this.dataSource.createFile(path, serialized, {
             commitMessage: `Create ${path}`,
             author: this.commitAuthor,
           }),
         );
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
+  /**
+   * With `metadata.revisionId` (the blob sha from an earlier read), the write sends that
+   * sha and GitHub refuses it when the file changed since. Without it, the last write wins.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const resolved = yield* Effect.promise(() => this.resolvePathWithExtension(update.key));
         if (!resolved) {
           return yield* Effect.fail(new NotFoundError(`The file at ${update.key} does not exist`));
         }
         if (update.content) {
-          const serialized = yield* Effect.promise(() => this.serialize(resolved.extension, update.content!));
+          const serialized = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: resolved.extension,
+            content: update.content,
+          });
+          const options = { commitMessage: `Update ${resolved.path}`, author: this.commitAuthor };
+          const expectedSha = update.metadata?.revisionId;
           yield* liftResult(
-            this.dataSource.createOrUpdate(resolved.path, serialized, {
-              commitMessage: `Update ${resolved.path}`,
-              author: this.commitAuthor,
-            }),
+            expectedSha
+              ? this.dataSource.updateFile(resolved.path, serialized, expectedSha, options)
+              : this.dataSource.createOrUpdate(resolved.path, serialized, options),
           );
         }
-        return yield* ContentiaTask.runValue(this.getObject(update.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
   }
 
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         // When metadata pins an extension, that's authoritative — don't let a stale
         // file at a different extension capture the write.
@@ -235,7 +235,11 @@ export class GithubStorageRepository extends StorageRepository {
         const ext = metadataExt ?? existing?.extension ?? this.resolveExtension(create.key, create.metadata);
         const path = existing?.path ?? `${this.stripExtension(create.key)}.${ext}`;
         const serialized = create.content
-          ? yield* Effect.promise(() => this.serialize(ext, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension: ext,
+            content: create.content,
+          })
           : '';
         yield* liftResult(
           this.dataSource.createOrUpdate(path, serialized, {
@@ -243,7 +247,7 @@ export class GithubStorageRepository extends StorageRepository {
             author: this.commitAuthor,
           }),
         );
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
@@ -372,28 +376,28 @@ export class GithubStorageRepository extends StorageRepository {
     });
   }
 
+  /**
+   * Removes objects, and folders that hold nothing but their `.keep` marker. A folder
+   * with anything else in it is refused with a recoverable `ForbiddenError`. The check
+   * and the delete are separate requests, so a file added in between is not seen; it
+   * is kept, and only the marker goes.
+   */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
         let removed = 0;
         let skipped = 0;
         for (const key of keys) {
-          const resolved = yield* Effect.promise(() => this.resolvePathWithExtension(key));
-          if (!resolved) {
-            yield* emit.recoverableError(new NotFoundError(`The file at ${key} does not exist`));
-            skipped += 1;
-            continue;
-          }
-          const metaResult = yield* Effect.result(liftResult(this.dataSource.getFileMeta(resolved.path)));
-          if (Result.isFailure(metaResult)) {
-            yield* emit.recoverableError(metaResult.failure);
+          const target = yield* Effect.result(this.removalTarget(key));
+          if (Result.isFailure(target)) {
+            yield* emit.recoverableError(target.failure);
             skipped += 1;
             continue;
           }
           const deleteResult = yield* Effect.result(
             liftResult(
-              this.dataSource.deleteFile(resolved.path, metaResult.success.sha, {
-                commitMessage: `Delete ${resolved.path}`,
+              this.dataSource.deleteFile(target.success.path, target.success.sha, {
+                commitMessage: `Delete ${target.success.path}`,
                 author: this.commitAuthor,
               }),
             ),
@@ -411,6 +415,28 @@ export class GithubStorageRepository extends StorageRepository {
     );
   }
 
+  /** The file to delete to remove `key`: the object's file, or an empty folder's `.keep`. */
+  private removalTarget(key: string): Effect.Effect<{ path: string, sha: string }, ContentiaError> {
+    return Effect.gen({ self: this }, function*() {
+      const resolved = yield* Effect.promise(() => this.resolvePathWithExtension(key));
+      if (resolved) {
+        const meta = yield* liftResult(this.dataSource.getFileMeta(resolved.path));
+        return { path: resolved.path, sha: meta.sha };
+      }
+      // GitHub answers a missing folder and an empty one alike, with no entries.
+      const entries = yield* liftResult(this.dataSource.listDirectory(key));
+      if (entries.length === 0) {
+        return yield* Effect.fail(new NotFoundError(`The file at ${key} does not exist`));
+      }
+      const keepPath = pathCombine(key, '.keep');
+      const keep = entries.find(entry => entry.path === keepPath);
+      if (!keep || entries.length > 1) {
+        return yield* Effect.fail(new ForbiddenError(`Folder "${key}" is not empty`));
+      }
+      return { path: keep.path, sha: keep.sha };
+    });
+  }
+
   getCapabilities(): ContentiaTask.ContentiaTask<Capabilities> {
     return ContentiaTask.succeed<Capabilities>({
       changes: unsupportedChanges,
@@ -425,6 +451,22 @@ export class GithubStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       compatibilityDate: CompatibilityDate.make('2024-06-01'),
+      writePreconditions: this.writePreconditions(),
     });
+  }
+
+  private writePreconditions(): Capabilities['writePreconditions'] {
+    const singleExtension = this.availableExtensions.length === 1;
+    return {
+      description: 'createObject writes without a sha, which GitHub refuses when a file is already at that path; '
+        + (singleExtension
+          ? 'with one registered extension that path is the only place the key can live. '
+          : 'with several registered extensions, a racing create under another extension is not caught. ')
+        + 'updateObject sends the revisionId (the blob sha) and GitHub refuses the write when it no longer matches. '
+        + 'removeAtoms lists a folder, then deletes its .keep marker in a separate request.',
+      ifAbsent: singleExtension ? 'enforced' : 'best-effort',
+      ifVersion: 'enforced',
+      ifEmpty: 'best-effort',
+    };
   }
 }

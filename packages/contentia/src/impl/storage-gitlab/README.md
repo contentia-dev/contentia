@@ -109,10 +109,11 @@ new GitlabStorageRepository({
 - **Extension hiding.** Keys are extension-free at the boundary, exactly like
   `contentia/storage-github` and `contentia/storage-fs`. The on-server file extension is chosen from
   the registered serializers and looked up on read.
-- **Upsert via POST → PUT.** `createOrUpdate` first tries `POST /repository/files/...` (create); on
-  the "already exists" path (HTTP 400 with the matching message) it transparently retries with `PUT`
-  (update). The `revisionId` returned in `metadata` is the file's `last_commit_id`, which you can
-  pass back via `update.metadata.revisionId` for optimistic-concurrency updates.
+- **Upsert via POST → PUT.** `createOrUpdateObject` first tries `POST /repository/files/...`
+  (create); on the "already exists" path (HTTP 400 with the matching message) it retries with `PUT`
+  (update). `createObject` only POSTs and `updateObject` only PUTs. The `revisionId` returned in
+  `metadata` is the file's `last_commit_id`; pass it back as `metadata.revisionId` on `updateObject`
+  to have GitLab check it. See [Concurrent writes](#concurrent-writes).
 - **Empty directories.** Git tracks files, not directories. `createFolder` writes a `.keep` file
   (filtered out of listings via the same ignore list as `storage-fs` and
   `contentia/storage-github`).
@@ -139,3 +140,13 @@ new GitlabStorageRepository({
   separately and invalidate your caches.
 - No LFS. Objects are stored as plain files; binary assets belong behind the assets API, not the
   storage API.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value                                                        | Why                                                                                                                                                                                                                                                                                              |
+| ------------ | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ifAbsent`   | `enforced` with one registered extension, else `best-effort` | `createObject` uses a `POST`, and GitLab refuses it with a 400 when a file is already at the path; the check runs in the commit itself. That guards one path, `<key>.<extension>`, so two racing creates that pick different extensions are not caught.                                          |
+| `ifVersion`  | `best-effort`                                                | `updateObject` sends `metadata.revisionId` as `last_commit_id`, and GitLab refuses the write with a 400 when a later commit changed the file. GitLab runs that check before it reads the branch head it commits on, so two updates that reach GitLab at nearly the same moment can both pass it. |
+| `ifEmpty`    | `best-effort`                                                | `removeAtoms` lists the folder, then deletes its `.keep` marker in a separate request. A file added in between is not seen: it is kept, and the marker goes.                                                                                                                                     |

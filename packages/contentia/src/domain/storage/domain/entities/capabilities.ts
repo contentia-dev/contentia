@@ -158,6 +158,42 @@ export const unsupportedChanges: StorageChangesCapability = {
     + 'and subscribeChanges are not implemented.',
 };
 
+/**
+ * How a write precondition holds up when two writers race:
+ *
+ * - `enforced`: the backing service checks the precondition as part of the
+ *   write (a conditional request, a compare-and-set, a unique constraint, a
+ *   transaction). Of two racing writes that conflict, one fails.
+ * - `best-effort`: the repository checks the precondition, then writes, in
+ *   separate requests. A write that lands between the two goes undetected.
+ */
+export const PreconditionEnforcementSchema = S.Literals(['enforced', 'best-effort']);
+export type PreconditionEnforcement = S.Schema.Type<typeof PreconditionEnforcementSchema>;
+
+/**
+ * Advertises how a storage repository guards its writes against concurrent
+ * writers: the storage side of the ADR-007 write-precondition ladder. Each
+ * axis names one precondition of the storage contract:
+ *
+ * - `ifAbsent`: `createObject` fails with `EntryAlreadyExistsError` when an
+ *   object exists at the key.
+ * - `ifVersion`: `updateObject` given the `metadata.revisionId` of an earlier
+ *   read fails with `VersionMismatchError` when the object changed since.
+ *   `unsupported`: the repository does not check it, and the last write wins.
+ * - `ifEmpty`: `removeAtoms` refuses a folder that has anything in it, with a
+ *   recoverable `ForbiddenError`.
+ *
+ * Every repository declares all three: a capability must not claim a
+ * guarantee the backend does not give.
+ */
+export const WritePreconditionsCapabilitySchema = S.Struct({
+  description: S.String,
+  ifAbsent: PreconditionEnforcementSchema,
+  ifVersion: S.Union([PreconditionEnforcementSchema, S.Literal('unsupported')]),
+  ifEmpty: PreconditionEnforcementSchema,
+});
+export type WritePreconditionsCapability = S.Schema.Type<typeof WritePreconditionsCapabilitySchema>;
+
 export const CapabilitiesSchema = S.toStandardSchemaV1(S.Struct({
   compatibilityDate: CompatibilityDate,
   fileExtensions: S.Union([UnsupportedCapability, FileExtensionsSupportEnabled]),
@@ -168,6 +204,9 @@ export const CapabilitiesSchema = S.toStandardSchemaV1(S.Struct({
    * the push subscription (`subscribeChanges`).
    */
   changes: StorageChangesCapabilitySchema,
+
+  /** How `createObject`, `updateObject` and `removeAtoms` hold up against concurrent writers. */
+  writePreconditions: WritePreconditionsCapabilitySchema,
 }));
 
 export type Capabilities = S.Schema.Type<typeof CapabilitiesSchema>;

@@ -2,7 +2,7 @@ import * as Result from 'effect/Result';
 
 import type { ContentiaResult } from 'contentia/core';
 import {
-  ConflictError,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
   NotFoundError,
@@ -308,11 +308,26 @@ export class GitlabDataSource {
   }
 
   /**
-   * Create or update a file. Uses `POST` for new files and falls back to `PUT`
-   * when the server reports the file already exists. `expectedLastCommitId`
-   * enables optimistic concurrency on updates.
+   * Create a file that must not exist yet (`POST`). GitLab refuses it when a file is
+   * already at the path, as part of the commit; that maps to `EntryAlreadyExistsError`.
    */
-  async createOrUpdate(
+  async createFile(
+    relativePath: string,
+    content: string,
+    options: { commitMessage?: string, author?: { name: string, email: string } } = {},
+  ): Promise<ContentiaResult<{ path: string }>> {
+    const target = trimSlashes(relativePath);
+    return this.tryWrite('POST', target, {
+      ...this.writeBody(content, options.author),
+      commit_message: options.commitMessage ?? `Create ${target}`,
+    });
+  }
+
+  /**
+   * Replace an existing file (`PUT`). With `expectedLastCommitId`, GitLab refuses the
+   * write when a later commit changed the file; that maps to `VersionMismatchError`.
+   */
+  async updateFile(
     relativePath: string,
     content: string,
     options: {
@@ -322,56 +337,52 @@ export class GitlabDataSource {
     } = {},
   ): Promise<ContentiaResult<{ path: string }>> {
     const target = trimSlashes(relativePath);
-    const url = this.url(`/repository/files/${encodeURIComponent(target)}`);
-    const baseBody = {
+    return this.tryWrite('PUT', target, {
+      ...this.writeBody(content, options.author),
+      commit_message: options.commitMessage ?? `Update ${target}`,
+      last_commit_id: options.expectedLastCommitId,
+    });
+  }
+
+  /**
+   * Create or replace a file, whatever is there: `POST`, then `PUT` when GitLab
+   * reports the file already exists. The last write wins.
+   */
+  async createOrUpdate(
+    relativePath: string,
+    content: string,
+    options: { commitMessage?: string, author?: { name: string, email: string } } = {},
+  ): Promise<ContentiaResult<{ path: string }>> {
+    const created = await this.createFile(relativePath, content, options);
+    if (Result.isSuccess(created) || !(created.failure instanceof EntryAlreadyExistsError)) return created;
+    return this.updateFile(relativePath, content, options);
+  }
+
+  private writeBody(content: string, author: { name: string, email: string } | undefined): Record<string, unknown> {
+    return {
       branch: this.branch,
       content: textToBase64(content),
       encoding: 'base64' as const,
-      author_name: options.author?.name,
-      author_email: options.author?.email,
+      author_name: author?.name,
+      author_email: author?.email,
     };
-
-    // First try POST (create). On the "already exists" path (400 with a known
-    // message) fall through to PUT (update) so the call is naturally upsert.
-    const post = await this.tryWrite('POST', url, {
-      ...baseBody,
-      commit_message: options.commitMessage ?? `Create ${target}`,
-    }, target);
-
-    if (Result.isSuccess(post)) return Result.succeed({ path: target });
-    if (!(post.failure instanceof ConflictError)) return Result.fail(post.failure);
-
-    return this.tryWrite('PUT', url, {
-      ...baseBody,
-      commit_message: options.commitMessage ?? `Update ${target}`,
-      last_commit_id: options.expectedLastCommitId,
-    }, target).then(r => Result.isFailure(r) ? Result.fail(r.failure) : Result.succeed({ path: target }));
   }
 
-  /** Issue a single create/update request and map errors. Used by {@link createOrUpdate}. */
+  /** Issue a single create/update request and map errors. */
   private async tryWrite(
     method: 'POST' | 'PUT',
-    url: string,
+    target: string,
     body: Record<string, unknown>,
-    contextPath: string,
-  ): Promise<ContentiaResult<void>> {
+  ): Promise<ContentiaResult<{ path: string }>> {
+    const url = this.url(`/repository/files/${encodeURIComponent(target)}`);
     let response: Response;
     try {
       response = await this.send(method, url, { body });
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('GitLab server unreachable', { cause }));
     }
-    if (response.ok) return Result.succeed(undefined);
-
-    // 400 with "already exists" is the create-on-existing path.
-    if (response.status === 400) {
-      const text = await response.text().catch(() => '');
-      if (/already exists/i.test(text)) {
-        return Result.fail(new ConflictError(`File at ${contextPath} already exists`));
-      }
-      return Result.fail(new InternalError(`GitLab rejected ${method} ${contextPath}: ${text}`));
-    }
-    return this.mapStatus(response.status, contextPath);
+    if (response.ok) return Result.succeed({ path: target });
+    return this.mapWriteFailure(response, `${method} ${target}`, target);
   }
 
   /** Delete a file. */
@@ -394,8 +405,31 @@ export class GitlabDataSource {
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('GitLab server unreachable', { cause }));
     }
-    if (!response.ok) return this.mapStatus(response.status, target);
+    if (!response.ok) return this.mapWriteFailure(response, `DELETE ${target}`, target);
     return Result.succeed({ path: target });
+  }
+
+  /**
+   * GitLab answers a refused file commit with a 400 and a message; read the message
+   * for the cases callers act on. Other statuses go through {@link mapStatus}.
+   */
+  private async mapWriteFailure<T>(response: Response, request: string, target: string): Promise<ContentiaResult<T>> {
+    if (response.status !== 400) return this.mapStatus(response.status, target);
+    const text = await response.text().catch(() => '');
+    if (/already exists/i.test(text)) {
+      return Result.fail(new EntryAlreadyExistsError(`A file already exists at ${target}`));
+    }
+    if (/changed since you started editing|has been previously updated/i.test(text)) {
+      return Result.fail(
+        new VersionMismatchError(
+          `Conflict writing ${target}: someone else modified the file since you last viewed it.`,
+        ),
+      );
+    }
+    if (/doesn't exist|does not exist/i.test(text)) {
+      return Result.fail(new NotFoundError(`GitLab resource not found: ${target}`));
+    }
+    return Result.fail(new InternalError(`GitLab rejected ${request}: ${text}`));
   }
 
   /**

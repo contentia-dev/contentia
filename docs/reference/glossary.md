@@ -95,6 +95,16 @@ previously obtained sync token, as `{ key, version?, deleted }` change summaries
 value carries the new sync token to resume from. Capability-gated via
 `getCapabilities().changes.changeFeed`.
 
+## write preconditions
+
+The conditions a storage write checks before it applies: `ifAbsent` (`createObject` refuses an
+existing key), `ifVersion` (`updateObject` with a stale `metadata.revisionId` fails with
+`VersionMismatchError`) and `ifEmpty` (`removeAtoms` refuses a folder with anything in it).
+`getCapabilities().writePreconditions` reports each as `enforced` (checked as part of the write, so
+of two racing writes one fails) or `best-effort` (checked, then written, so a write in between goes
+undetected); `ifVersion` can also be `unsupported`. The storage side of ADR-007's write-precondition
+ladder.
+
 ## atom / folder
 
 The storage domain's generic vocabulary: an atom is either a storage object or a folder. These are

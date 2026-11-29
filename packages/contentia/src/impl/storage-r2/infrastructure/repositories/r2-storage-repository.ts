@@ -2,13 +2,14 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
   ContentiaTask,
   EntryAlreadyExistsError,
   InvalidData,
+  NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -19,7 +20,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -30,15 +30,18 @@ import {
   CompatibilityDate,
   compileIgnoreList,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   type IgnoreMatcher,
   naturalCompare,
   pathCombine,
+  serializeStorageContent,
   StorageRepository,
   unsupportedChanges,
+  type WritePreconditionsCapability,
 } from 'contentia/storage';
 
-import { R2DataSource } from '../datasources/r2-datasource.js';
+import { CREATED_AT_METADATA_KEY, R2DataSource } from '../datasources/r2-datasource.js';
 
 const liftResult = <A>(p: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => p), Effect.fromResult);
@@ -49,6 +52,11 @@ const liftResult = <A>(p: Promise<ContentiaResult<A>>): Effect.Effect<A, Content
  * - Folders are represented by key prefixes
  * - Empty folders are represented by .keep files
  * - File extensions are handled transparently
+ *
+ * Writes are conditional: `createObject` puts with
+ * `onlyIf: { etagDoesNotMatch: '*' }` and `updateObject` with a `revisionId`
+ * (the object's etag) puts with `onlyIf: { etagMatches }`, so R2 refuses a
+ * conflicting write.
  */
 export class R2StorageRepository extends StorageRepository {
   private readonly isIgnored: IgnoreMatcher;
@@ -74,46 +82,6 @@ export class R2StorageRepository extends StorageRepository {
     this.isIgnored = compileIgnoreList(this.ignoreList);
   }
 
-  private async serialize(ext: string, content: StorageObjectContent): Promise<string> {
-    if (ext.startsWith('.')) ext = ext.slice(1);
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-        { translation: { message: 'storage.r2.invalidRequest' } },
-      );
-    }
-    try {
-      return await serializer.serializeDocumentFileContents(content, {});
-    } catch (error) {
-      throw new BadRequestError(
-        `Failed to serialize content: ${error instanceof Error ? error.message : String(error)}`,
-        { translation: { message: 'storage.r2.invalidRequest' } },
-      );
-    }
-  }
-
-  private async deserialize(ext: string, content: string): Promise<StorageObjectContent> {
-    if (ext.startsWith('.')) ext = ext.slice(1);
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-        { translation: { message: 'storage.r2.invalidRequest' } },
-      );
-    }
-    try {
-      return await serializer.deserializeDocumentFileContents(content, {});
-    } catch (error) {
-      throw new BadRequestError(
-        `Failed to deserialize content: ${error instanceof Error ? error.message : String(error)}`,
-        { translation: { message: 'storage.r2.invalidRequest' } },
-      );
-    }
-  }
-
   getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(() =>
       Effect.gen({ self: this }, function*() {
@@ -129,14 +97,14 @@ export class R2StorageRepository extends StorageRepository {
   }
 
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
-    return ContentiaTask.make<Atom>(() =>
+    return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
         const isFile = yield* Effect.promise(() => this.r2DataSource.isFile(key));
-        if (isFile) return yield* ContentiaTask.runValue(this.getObject(key));
+        if (isFile) return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit);
         const isDir = yield* liftResult(this.r2DataSource.isDirectory(key));
-        if (isDir) return yield* ContentiaTask.runValue(this.getFolder(key));
+        if (isDir) return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit);
         return yield* Effect.fail(
-          new BadRequestError(`Path not found: ${key}`, {
+          new NotFoundError(`Path not found: ${key}`, {
             translation: { message: 'storage.r2.fileNotFound' },
           }),
         );
@@ -147,39 +115,53 @@ export class R2StorageRepository extends StorageRepository {
   getObject(key: string): ContentiaTask.ContentiaTask<StorageObject> {
     return ContentiaTask.make<StorageObject>(() =>
       Effect.gen({ self: this }, function*() {
-        const [meta, contents] = yield* Effect.all(
-          [
-            liftResult(this.r2DataSource.getObjectMeta(key)),
-            liftResult(this.r2DataSource.getObjectContents(key)),
-          ],
-          { concurrency: 2 },
-        );
-        const ext = contents.extension;
-        const content = yield* Effect.promise(() => this.deserialize(ext, contents.content));
+        const object = yield* liftResult(this.r2DataSource.getObjectContents(key));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key: object.key,
+          extension: object.extension,
+          raw: object.content,
+        });
         return {
           type: 'object',
-          key: contents.key,
-          createdAt: meta.createdAt.toISOString(),
-          updatedAt: meta.updatedAt.toISOString(),
+          key: object.key,
+          createdAt: object.createdAt.toISOString(),
+          updatedAt: object.updatedAt.toISOString(),
           content,
-          metadata: { extension: ext },
+          metadata: { extension: object.extension, revisionId: object.etag },
         } satisfies StorageObject;
       })
     );
   }
 
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const meta = yield* liftResult(this.r2DataSource.getObjectMeta(update.key));
+        const base = update.metadata?.revisionId;
+        if (base !== undefined && base !== meta.etag) {
+          return yield* Effect.fail(new VersionMismatchError(`Object "${update.key}" changed since revision ${base}`));
+        }
         const ext = meta.extension;
         if (update.content) {
-          const stringified = yield* Effect.promise(() => this.serialize(ext, update.content!));
+          const stringified = yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: ext,
+            content: update.content,
+          });
           // Carry the original createdAt forward so R2's uploaded reset doesn't clobber it.
-          const customMetadata = { 'x-contentia-created-at': meta.createdAt.toISOString() };
-          yield* liftResult(this.r2DataSource.createOrUpdate(update.key, stringified, ext, customMetadata));
+          const customMetadata = { [CREATED_AT_METADATA_KEY]: meta.createdAt.toISOString() };
+          // The check above and this put are separate requests; `onlyIf` makes R2 repeat it.
+          yield* liftResult(
+            this.r2DataSource.createOrUpdate(
+              update.key,
+              stringified,
+              ext,
+              customMetadata,
+              base === undefined ? undefined : { kind: 'version', etag: base },
+            ),
+          );
         }
-        return yield* ContentiaTask.runValue(this.getObject(update.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
   }
@@ -204,14 +186,24 @@ export class R2StorageRepository extends StorageRepository {
           );
         }
         const ext = this.resolveExtension(create.key, create.metadata);
-        const stringified = yield* Effect.promise(() => this.serialize(ext, create.content!));
+        const stringified = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension: ext,
+          content: create.content,
+        });
         // Embed creation time in custom metadata so it survives later overwrites.
         // R2's `uploaded` field resets on every put, which would clobber createdAt.
         const createdAt = new Date().toISOString();
-        yield* liftResult(
-          this.r2DataSource.createOrUpdate(create.key, stringified, ext, { 'x-contentia-created-at': createdAt }),
+        const written = yield* liftResult(
+          this.r2DataSource.createOrUpdate(
+            create.key,
+            stringified,
+            ext,
+            { [CREATED_AT_METADATA_KEY]: createdAt },
+            { kind: 'absent' },
+          ),
         );
-        return yield* this.readbackOrSynthesize(create, ext, emit);
+        return yield* this.readbackOrSynthesize(create, ext, written.etag, emit);
       })
     );
   }
@@ -222,10 +214,14 @@ export class R2StorageRepository extends StorageRepository {
         const existingExt = yield* Effect.promise(() => this.r2DataSource.findExistingObjectExtension(create.key));
         const ext = existingExt ?? this.resolveExtension(create.key, create.metadata);
         const stringified = create.content
-          ? yield* Effect.promise(() => this.serialize(ext, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension: ext,
+            content: create.content,
+          })
           : '';
-        yield* liftResult(this.r2DataSource.createOrUpdate(create.key, stringified, ext));
-        return yield* this.readbackOrSynthesize(create, ext, emit);
+        const written = yield* liftResult(this.r2DataSource.createOrUpdate(create.key, stringified, ext));
+        return yield* this.readbackOrSynthesize(create, ext, written.etag, emit);
       })
     );
   }
@@ -242,6 +238,7 @@ export class R2StorageRepository extends StorageRepository {
   private readbackOrSynthesize(
     create: StorageObjectCreate,
     ext: string,
+    etag: string | undefined,
     emit: ContentiaTask.ContentiaTaskEmit,
   ): Effect.Effect<StorageObject, ContentiaError> {
     return Effect.gen({ self: this }, function*() {
@@ -255,7 +252,7 @@ export class R2StorageRepository extends StorageRepository {
         createdAt: now,
         updatedAt: now,
         content: create.content ?? {},
-        metadata: { extension: ext },
+        metadata: { extension: ext, ...(etag ? { revisionId: etag } : {}) },
       } satisfies StorageObject;
     });
   }
@@ -273,12 +270,12 @@ export class R2StorageRepository extends StorageRepository {
   }
 
   createFolder(folderCreate: FolderCreate): ContentiaTask.ContentiaTask<Folder> {
-    return ContentiaTask.make<Folder>(() =>
+    return ContentiaTask.make<Folder>(emit =>
       Effect.gen({ self: this }, function*() {
         yield* liftResult(
           this.r2DataSource.createOrUpdate(pathCombine(folderCreate.key, '.keep'), '', ''),
         );
-        return yield* ContentiaTask.runValue(this.getFolder(folderCreate.key));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(folderCreate.key), emit);
       })
     );
   }
@@ -433,6 +430,25 @@ export class R2StorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: this.writePreconditions(),
     });
+  }
+
+  private writePreconditions(): WritePreconditionsCapability {
+    // A conditional put guards one object name, `<key>.<extension>`. With
+    // several extensions registered, two creates that pick different ones
+    // both succeed.
+    const oneExtension = Object.keys(this.serializerRegistry).length === 1;
+    return {
+      description: "createObject puts with onlyIf: { etagDoesNotMatch: '*' } and updateObject with "
+        + "onlyIf: { etagMatches } on the revisionId (the object's etag); R2 checks the condition as part of the "
+        + 'write and stores nothing when it fails.'
+        + (oneExtension ? '' : ' Several extensions are registered, so creates that pick different ones are not '
+          + 'detected.')
+        + ' removeAtoms lists a folder, then deletes its marker, in separate requests.',
+      ifAbsent: oneExtension ? 'enforced' : 'best-effort',
+      ifVersion: 'enforced',
+      ifEmpty: 'best-effort',
+    };
   }
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ContentiaStream, ContentiaTask, NotFoundError, NotImplementedError } from 'contentia/core';
+import { ContentiaStream, ContentiaTask, InvalidData, NotFoundError, NotImplementedError } from 'contentia/core';
 
 import { jsonSerializer } from '../../serializers/storage-serializers-json/index.js';
 
@@ -87,9 +87,11 @@ describe('GithubCdnStorageRepository.getObject', () => {
     await expect(ContentiaTask.runPromise(repo.getObject('posts/missing'))).rejects.toBeInstanceOf(NotFoundError);
   });
 
-  it('fails when the CDN response body cannot be deserialized by the matched serializer', async () => {
+  it('fails with InvalidData when the CDN response body cannot be deserialized by the matched serializer', async () => {
     const { repo } = makeRepo({ ...FILE_BODIES, 'posts/hello.json': 'not valid json' });
-    await expect(ContentiaTask.runPromise(repo.getObject('posts/hello'))).rejects.toThrow();
+    await expect(ContentiaTask.runPromise(repo.getObject('posts/hello'))).rejects.toMatchObject({
+      code: InvalidData.CODE,
+    });
   });
 });
 
@@ -200,6 +202,12 @@ describe('GithubCdnStorageRepository.getCapabilities', () => {
     expect(caps.pagination.styles.cursor).toBe(false);
     if (!caps.fileExtensions.supported) throw new Error('expected file extension support');
     expect(caps.fileExtensions.supportedExtensions).toHaveProperty('json');
+  });
+
+  it('declares every write precondition enforced, since every write fails', async () => {
+    const { repo } = makeRepo();
+    const { writePreconditions } = await ContentiaTask.runPromise(repo.getCapabilities());
+    expect(writePreconditions).toMatchObject({ ifAbsent: 'enforced', ifVersion: 'enforced', ifEmpty: 'enforced' });
   });
 });
 

@@ -1,4 +1,11 @@
-# Contentia
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/public/contentia-mark-dark.svg">
+    <img src="docs/public/contentia-mark.svg" alt="Contentia logo" width="96" height="96">
+  </picture>
+</p>
+
+<h1 align="center">Contentia</h1>
 
 <p align="center">
   <strong>A modular, runtime-agnostic content API</strong>
@@ -30,16 +37,16 @@ swap storage backends without rewriting code.
 ## Quick Start
 
 ```bash
-pnpm add contentia
+pnpm add contentia@alpha
 ```
 
 ```typescript
 import { allowAll } from 'contentia/json-api';
-import { buildJsonApi } from 'contentia/storage-api';
-import { FileSystemStorageRepository } from 'contentia/storage-fs';
-import { rawSerializer } from 'contentia/storage-serializers-raw';
+import { markdownSerializer } from 'contentia/serializers/markdown';
+import { buildJsonApi } from 'contentia/storage/api';
+import { FileSystemStorageRepository } from 'contentia/storage/fs';
 
-const repo = new FileSystemStorageRepository('./content', { md: rawSerializer }, 'md');
+const repo = new FileSystemStorageRepository('./content', { md: markdownSerializer }, 'md');
 // `allowAll` = "this surface is intentionally open". Swap it for a real policy
 // (or use `contentiaApi`) before this is reachable from an untrusted network.
 const api = buildJsonApi({ repo, authorize: allowAll });
@@ -57,13 +64,14 @@ export default { fetch: api.fetch };
 ## Cloudflare Workers
 
 ```typescript
-import { buildJsonApi } from 'contentia/storage-api';
-import { R2StorageRepository } from 'contentia/storage-r2';
-import { rawSerializer } from 'contentia/storage-serializers-raw';
+import { allowAll } from 'contentia/json-api';
+import { markdownSerializer } from 'contentia/serializers/markdown';
+import { buildJsonApi } from 'contentia/storage/api';
+import { R2StorageRepository } from 'contentia/storage/r2';
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const repo = new R2StorageRepository(env.CONTENT_BUCKET, { md: rawSerializer }, 'md');
+    const repo = new R2StorageRepository(env.CONTENT_BUCKET, { md: markdownSerializer }, 'md');
     return buildJsonApi({ repo, authorize: allowAll }).fetch(request);
   },
 };
@@ -78,7 +86,7 @@ how to install each one.
 
 | Package     | Description                                                                                                                                                                               |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `contentia` | Core domain, APIs, default implementations, serializers, shared utilities (subpath exports: `contentia/storage-api`, `contentia/storage-fs`, `contentia/server/api`, `contentia/core`, …) |
+| `contentia` | Core domain, APIs, default implementations, serializers, shared utilities (subpath exports: `contentia/storage/api`, `contentia/storage/fs`, `contentia/server/api`, `contentia/core`, …) |
 
 See [docs/reference/imports.md](./docs/reference/imports.md) for every import path and its install
 command, including the packages that now live in separate repositories.
@@ -97,18 +105,20 @@ command, including the packages that now live in separate repositories.
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
-## Releasing
+## Versions and upgrades
 
-`contentia`, `@contentia/vite-plugin` and `@contentia/astro` are released together at the same
-version (changesets `fixed` group). Internal `workspace:*` references are pinned to the exact
-version on publish. Packages that were moved out of this repo (the adapters, `@contentia/cli`,
-`@contentia/git-gateway`, …) are now released from their own repositories.
+Contentia is in alpha, and new versions are published under the `alpha` npm tag. It follows semantic
+versioning: until 1.0, a minor release or an alpha can include breaking changes, and the
+[changelog](./packages/contentia/CHANGELOG.md) lists each one with what to change. `contentia`,
+`@contentia/vite-plugin` and `@contentia/astro` are released together at the same version.
 
-```
-pnpm changeset
-pnpm changeset version
-pnpm changeset publish
-```
+This README follows the `develop` branch, which can be ahead of the latest release. The README on
+npm is the one that shipped with that version. Pin exact versions (`pnpm add -E contentia@alpha`),
+commit your lockfile, and upgrade with the changelog open.
+
+Read the [roadmap](./ROADMAP.md), [security policy](./SECURITY.md) and
+[contribution guide](./CONTRIBUTING.md) before adopting it. [RELEASING.md](./RELEASING.md) has the
+release steps.
 
 ## History
 
@@ -136,13 +146,6 @@ version from shipping.
 This matters more now than it did then, and it is becoming more relevant. Writing code is cheaper,
 and LLMs need homogeneous access to information from different sources. Contentia is more than a CMS
 core: it is a protocol for making content from those sources addressable through one surface.
-
-If you do not trust AI-assisted code, don't use Contentia for now. I am choosing highly creative and
-fast growth over stability at this stage. Stability will come from production use, open-source
-contributions, sponsorship, and the commercial success of projects using Contentia.
-
-Read the [roadmap](./ROADMAP.md), [security policy](./SECURITY.md),
-[changelog](./docs/CHANGELOG.md), and [contribution guide](./CONTRIBUTING.md) before adopting it.
 
 ## License
 

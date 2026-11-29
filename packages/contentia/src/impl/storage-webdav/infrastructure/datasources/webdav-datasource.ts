@@ -4,11 +4,13 @@ import type { ContentiaResult } from 'contentia/core';
 import {
   AuthenticationError,
   ConflictError,
+  EntryAlreadyExistsError,
   ForbiddenError,
   InternalError,
   NotFoundError,
   ServiceUnavailableError,
   TooManyRequestsError,
+  VersionMismatchError,
 } from 'contentia/core';
 import { pathCombine, pathToSegments } from 'contentia/storage';
 
@@ -40,7 +42,26 @@ export interface WebDavConfig {
   readonly basePath?: string;
   /** `fetch` implementation override — handy for tests and non-standard runtimes. */
   readonly fetch?: typeof fetch;
+  /**
+   * Set to `true` only when the server evaluates `If-None-Match: *` and `If-Match` on `PUT` and
+   * answers `412 Precondition Failed` when they fail, and reports a strong `getetag` for every
+   * resource. Nextcloud and ownCloud (sabre/dav) and Apache `mod_dav` do; servers built on Go's
+   * `x/net/webdav` (`rclone serve webdav`, `hacdias/webdav`) ignore both headers.
+   *
+   * The repository sends the headers either way. This flag only decides whether
+   * `getCapabilities().writePreconditions` may claim the server enforces them.
+   *
+   * @default false
+   */
+  readonly conditionalRequests?: boolean;
 }
+
+/**
+ * A precondition for {@link WebDavDataSource.writeFile}, sent as an RFC 9110 conditional header:
+ * `{ ifNoneMatch: '*' }` writes only when nothing exists at the target, `{ ifMatch: etag }` only
+ * when the target's current ETag is `etag`.
+ */
+export type WebDavWritePrecondition = { readonly ifNoneMatch: '*' } | { readonly ifMatch: string };
 
 /** A resolved resource, carrying its storage key relative to the configured root. */
 export interface WebDavResource extends WebDavEntry {
@@ -265,19 +286,33 @@ export class WebDavDataSource {
     return Result.succeed(await response.text());
   }
 
-  /** `PUT` `content` to `${key}.${extension}`, creating any missing parent collections first. */
-  async writeFile(key: string, extension: string, content: string): Promise<ContentiaResult<void>> {
+  /**
+   * `PUT` `content` to `${key}.${extension}`, creating any missing parent collections first. With a
+   * `precondition`, a `412 Precondition Failed` fails with `EntryAlreadyExistsError` (`ifNoneMatch`)
+   * or `VersionMismatchError` (`ifMatch`).
+   */
+  async writeFile(
+    key: string,
+    extension: string,
+    content: string,
+    precondition?: WebDavWritePrecondition,
+  ): Promise<ContentiaResult<void>> {
     const parent = pathToSegments(key).slice(0, -1).join('/');
     if (parent !== '') {
       const ensured = await this.ensureCollection(parent);
       if (Result.isFailure(ensured)) return ensured;
     }
     const target = `${key}.${extension}`;
+    const conditional: Record<string, string> = precondition === undefined
+      ? {}
+      : 'ifMatch' in precondition
+      ? { 'If-Match': precondition.ifMatch }
+      : { 'If-None-Match': precondition.ifNoneMatch };
     let response: Response;
     try {
       response = await this.send('PUT', target, {
         body: content,
-        headers: { 'Content-Type': 'application/octet-stream' },
+        headers: { 'Content-Type': 'application/octet-stream', ...conditional },
       });
     } catch (cause) {
       return Result.fail(
@@ -285,6 +320,15 @@ export class WebDavDataSource {
           cause,
           translation: { message: 'storage.webdav.serverUnreachable' },
         }),
+      );
+    }
+    if (response.status === 412 && precondition !== undefined) {
+      return Result.fail(
+        'ifMatch' in precondition
+          ? new VersionMismatchError(`${target} changed since revision ${precondition.ifMatch} was read`)
+          : new EntryAlreadyExistsError(`${target} already exists`, {
+            translation: { message: 'storage.webdav.entryAlreadyExists' },
+          }),
       );
     }
     if (!response.ok) return errorForStatus(response.status, target);

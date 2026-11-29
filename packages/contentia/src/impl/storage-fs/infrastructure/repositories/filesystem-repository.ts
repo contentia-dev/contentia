@@ -6,7 +6,6 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -14,6 +13,7 @@ import {
   EntryAlreadyExistsError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 import type {
   Atom,
@@ -26,7 +26,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -39,10 +38,12 @@ import {
   CompatibilityDate,
   compileIgnoreList,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   type IgnoreMatcher,
   naturalCompare,
   pathCombine,
+  serializeStorageContent,
   StorageRepository,
 } from 'contentia/storage';
 
@@ -54,28 +55,6 @@ import { FileSystemDataSource } from '../datasources/filesystem-datasource.js';
  */
 const liftResult = <A>(p: Promise<ContentiaResult<A>>): Effect.Effect<A, ContentiaError> =>
   Effect.flatMap(Effect.promise(() => p), Effect.fromResult);
-
-/**
- * Lift a Promise that may reject with a `ContentiaError` (or a plain `Error`)
- * into a typed `Effect<A, ContentiaError>`. Unlike `Effect.promise`, rejections
- * become typed failures rather than defects — this is essential for keeping
- * the ContentiaTask channel alive when a serializer throws, because defects
- * bypass `Effect.matchEffect` and leave the task's queue unsignalled (hang).
- */
-const liftSerialize = <A>(p: Promise<A>): Effect.Effect<A, ContentiaError> =>
-  Effect.tryPromise({
-    try: () => p,
-    catch: err => {
-      if (err instanceof ContentiaError) return err;
-      if (err instanceof Error) {
-        return new BadRequestError(err.message, {
-          cause: err,
-          translation: { message: 'storage.fs.invalidRequest' },
-        });
-      }
-      return new BadRequestError(String(err), { translation: { message: 'storage.fs.invalidRequest' } });
-    },
-  });
 
 /** Quiet window before a coalesced change batch is delivered to listeners. */
 const CHANGE_DEBOUNCE_MS = 50;
@@ -119,48 +98,6 @@ export class FileSystemStorageRepository extends StorageRepository {
     this.isIgnored = compileIgnoreList(this.ignoreList);
   }
 
-  /** Serialize StorageObjectContent to a string for storage on disk. */
-  private async serialize(ext: string, content: StorageObjectContent): Promise<string> {
-    if (ext.startsWith('.')) ext = ext.slice(1);
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-        { translation: { message: 'storage.fs.invalidRequest' } },
-      );
-    }
-    try {
-      return await serializer.serializeDocumentFileContents(content, {});
-    } catch (error) {
-      throw new BadRequestError(
-        `Failed to serialize content: ${error instanceof Error ? error.message : String(error)}`,
-        { translation: { message: 'storage.fs.invalidRequest' } },
-      );
-    }
-  }
-
-  /** Deserialize raw file contents back into StorageObjectContent. */
-  private async deserialize(ext: string, content: string): Promise<StorageObjectContent> {
-    if (ext.startsWith('.')) ext = ext.slice(1);
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-        { translation: { message: 'storage.fs.invalidRequest' } },
-      );
-    }
-    try {
-      return await serializer.deserializeDocumentFileContents(content, {});
-    } catch (error) {
-      throw new BadRequestError(
-        `Failed to deserialize content: ${error instanceof Error ? error.message : String(error)}`,
-        { translation: { message: 'storage.fs.invalidRequest' } },
-      );
-    }
-  }
-
   getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(() =>
       Effect.gen({ self: this }, function*() {
@@ -178,15 +115,21 @@ export class FileSystemStorageRepository extends StorageRepository {
   }
 
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
-    return ContentiaTask.make<Atom>(() =>
+    return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
         const isDir = yield* Effect.promise(() =>
           this.fileSystemDataSource.isDir(this.rootDirectory, key).catch(() => false)
         );
         if (isDir) {
-          return yield* ContentiaTask.runValue(this.getFolder(key)) as Effect.Effect<Atom, ContentiaError>;
+          return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit) as Effect.Effect<
+            Atom,
+            ContentiaError
+          >;
         }
-        return yield* ContentiaTask.runValue(this.getObject(key)) as Effect.Effect<Atom, ContentiaError>;
+        return yield* ContentiaTask.runValueForwarding(this.getObject(key), emit) as Effect.Effect<
+          Atom,
+          ContentiaError
+        >;
       })
     );
   }
@@ -203,7 +146,11 @@ export class FileSystemStorageRepository extends StorageRepository {
         );
 
         const ext = contents.extension;
-        const content = yield* liftSerialize(this.deserialize(ext, contents.content));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: ext,
+          raw: contents.content,
+        });
 
         return {
           type: 'object',
@@ -211,33 +158,65 @@ export class FileSystemStorageRepository extends StorageRepository {
           createdAt: meta.createdAt.toISOString(),
           updatedAt: meta.updatedAt.toISOString(),
           content,
-          metadata: { extension: ext },
+          metadata: { extension: ext, revisionId: contents.revision },
         } satisfies StorageObject;
       })
     );
   }
 
+  /**
+   * Overwrite an object in place. Given `metadata.revisionId`, the file's
+   * current revision is compared with it right before the write and a mismatch
+   * fails with `VersionMismatchError`. The filesystem has no compare-and-swap,
+   * so a write landing between that check and this write goes undetected.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const meta = yield* liftResult(
           this.fileSystemDataSource.getFileMeta(this.rootDirectory, update.key),
         );
         const ext = meta.extension;
+        // Serialize before checking the revision, so the check sits right before the write.
+        const raw = update.content
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: ext,
+            content: update.content,
+          })
+          : undefined;
 
-        if (update.content) {
-          const stringified = yield* liftSerialize(this.serialize(ext, update.content!));
+        const expected = update.metadata?.revisionId;
+        if (expected !== undefined) {
+          const current = yield* liftResult(
+            this.fileSystemDataSource.getFileContents(this.rootDirectory, update.key),
+          );
+          if (current.revision !== expected) {
+            return yield* Effect.fail(
+              new VersionMismatchError(
+                `Object "${update.key}" changed since revision ${expected}; it is now at ${current.revision}`,
+              ),
+            );
+          }
+        }
+
+        if (raw !== undefined) {
           yield* liftResult(
-            this.fileSystemDataSource.createOrUpdate(this.rootDirectory, update.key, stringified, ext),
+            this.fileSystemDataSource.createOrUpdate(this.rootDirectory, update.key, raw, ext),
           );
         }
-        return yield* ContentiaTask.runValue(this.getObject(update.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
   }
 
+  /**
+   * Create an object. Fails with `EntryAlreadyExistsError` when the key exists
+   * under any registered extension; the file itself is opened with the
+   * exclusive-create flag, so a racing create of the same file fails too.
+   */
   createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         if (!create.content) {
           return yield* Effect.fail(
@@ -258,35 +237,43 @@ export class FileSystemStorageRepository extends StorageRepository {
           );
         }
         const ext = this.resolveExtension(create.key, create.metadata);
-        const stringified = yield* liftSerialize(this.serialize(ext, create.content!));
+        const raw = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension: ext,
+          content: create.content,
+        });
         yield* liftResult(
-          this.fileSystemDataSource.createOrUpdate(this.rootDirectory, create.key, stringified, ext),
+          this.fileSystemDataSource.createOrUpdate(this.rootDirectory, create.key, raw, ext, { exclusive: true }),
         );
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const existingExt = yield* Effect.promise(() =>
           this.fileSystemDataSource.findExistingFileExtension(this.rootDirectory, create.key)
         );
         const ext = existingExt ?? this.resolveExtension(create.key, create.metadata);
-        const stringified = create.content
-          ? yield* liftSerialize(this.serialize(ext, create.content!))
+        const raw = create.content
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension: ext,
+            content: create.content,
+          })
           : '';
         yield* liftResult(
-          this.fileSystemDataSource.createOrUpdate(this.rootDirectory, create.key, stringified, ext),
+          this.fileSystemDataSource.createOrUpdate(this.rootDirectory, create.key, raw, ext),
         );
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
   createFolder(folderCreate: FolderCreate): ContentiaTask.ContentiaTask<Folder> {
-    return ContentiaTask.make<Folder>(() =>
+    return ContentiaTask.make<Folder>(emit =>
       Effect.gen({ self: this }, function*() {
         yield* liftResult(
           this.fileSystemDataSource.createOrUpdate(
@@ -296,11 +283,17 @@ export class FileSystemStorageRepository extends StorageRepository {
             '',
           ),
         );
-        return yield* ContentiaTask.runValue(this.getFolder(folderCreate.key));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(folderCreate.key), emit);
       })
     );
   }
 
+  /**
+   * Remove objects and empty folders. A folder with anything in it (anything
+   * the ignore list does not hide) is refused with a recoverable
+   * `ForbiddenError` and counted as skipped; the folder is removed with
+   * `rmdir`, so a child written concurrently keeps it in place.
+   */
   removeAtoms(keys: readonly string[]): ContentiaStream.ContentiaStream<string, RemoveAtomsDone> {
     return ContentiaStream.make<string, RemoveAtomsDone>(emit =>
       Effect.gen({ self: this }, function*() {
@@ -350,6 +343,7 @@ export class FileSystemStorageRepository extends StorageRepository {
             const batch of this.fileSystemDataSource.deleteEntries(
               this.rootDirectory,
               resolvedEntries,
+              this.isIgnored,
             )
           ) out.push(batch);
           return out;
@@ -547,7 +541,31 @@ export class FileSystemStorageRepository extends StorageRepository {
         changeFeed: false,
         subscription: true,
       },
+      writePreconditions: this.writePreconditions(),
     });
+  }
+
+  /**
+   * `createObject` opens the file with `wx`, which guards one file. A key can be
+   * stored under any registered extension, so with more than one registered,
+   * two creates that pick different extensions write different files and both
+   * succeed: `ifAbsent` is then only best-effort.
+   */
+  private writePreconditions(): Capabilities['writePreconditions'] {
+    const singleExtension = Object.keys(this.serializerRegistry).length === 1;
+    return {
+      description: (singleExtension
+        ? 'createObject opens the file with the exclusive-create flag (wx), so of two racing creates one fails. '
+        : 'createObject checks every registered extension, then opens the file with the exclusive-create flag '
+          + '(wx); two racing creates that pick different extensions write different files and both succeed. ')
+        + 'updateObject compares metadata.revisionId (a SHA-256 of the file) with the file on disk, then writes, '
+        + 'in separate steps: the filesystem has no compare-and-swap. '
+        + 'removeAtoms removes a folder with rmdir, which fails on a non-empty directory. '
+        + 'A network file system that does not honour the exclusive flag makes ifAbsent best-effort.',
+      ifAbsent: singleExtension ? 'enforced' : 'best-effort',
+      ifVersion: 'best-effort',
+      ifEmpty: 'enforced',
+    };
   }
 
   /**

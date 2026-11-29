@@ -10,9 +10,15 @@ import { GithubStorageRepository } from '../github-storage-repository.js';
 //
 // Operations simulated:
 //   octokit.repos.getContent        → GET a file or directory listing
-//   octokit.repos.createOrUpdateFileContents → PUT/PATCH a file
-//   octokit.repos.deleteFile        → DELETE a file
+//   octokit.repos.createOrUpdateFileContents → PUT a file. Like GitHub: without a
+//     `sha` on an existing file → 422 `"sha" wasn't supplied`; with a `sha` that is
+//     not the file's current blob sha → 409.
+//   octokit.repos.deleteFile        → DELETE a file (409 on a stale `sha`)
 //   octokit.rest.repos.listCommits  → list commits for a path (for createdAt/updatedAt)
+//
+// `interleaveAfterRead(path, fn)` runs `fn` once, right after the next
+// `getContent` of `path` is answered: another writer acting between the
+// repository's check and its write.
 // ---------------------------------------------------------------------------
 
 interface StoredFile {
@@ -28,11 +34,24 @@ function textToBase64(text: string): string {
   return btoa(binary);
 }
 
-const createMockOctokit = () => {
+const octokitError = (status: number, message: string): Error & { status: number } =>
+  Object.assign(new Error(message), { status, response: { data: { message } } });
+
+export const createMockOctokit = () => {
   const files = new Map<string, StoredFile>();
   let shaCounter = 0;
   const newSha = () => `sha${(++shaCounter).toString().padStart(40, '0')}`;
   const createdAt = new Date('2026-01-01');
+  const afterRead = new Map<string, () => void>();
+
+  /** Another writer's commit: stores `content` at `path` under a new blob sha. */
+  const writeFile = (path: string, content: string): void => {
+    files.set(path, { content, sha: newSha(), path });
+  };
+
+  const interleaveAfterRead = (path: string, fn: () => void): void => {
+    afterRead.set(path, fn);
+  };
 
   const getContentData = (path: string) => {
     const exactFile = files.get(path);
@@ -85,8 +104,13 @@ const createMockOctokit = () => {
   const octokit = {
     repos: {
       getContent: async ({ path }: { owner: string, repo: string, path: string, ref?: string }) => {
-        const data = getContentData(path);
-        return { data };
+        try {
+          return { data: getContentData(path) };
+        } finally {
+          const hook = afterRead.get(path);
+          afterRead.delete(path);
+          hook?.();
+        }
       },
       createOrUpdateFileContents: async ({
         path,
@@ -103,10 +127,11 @@ const createMockOctokit = () => {
         committer?: unknown,
       }) => {
         const existing = files.get(path);
-        if (existing && expectedSha && existing.sha !== expectedSha) {
-          const err = new Error('Conflict') as Error & { status: number };
-          err.status = 409;
-          throw err;
+        if (existing && !expectedSha) {
+          throw octokitError(422, 'Invalid request.\n\n"sha" wasn\'t supplied.');
+        }
+        if (expectedSha && existing?.sha !== expectedSha) {
+          throw octokitError(409, `${path} does not match ${expectedSha}`);
         }
         const sha = newSha();
         const decoded = (() => {
@@ -172,7 +197,7 @@ const createMockOctokit = () => {
     },
   };
 
-  return { files, octokit };
+  return { files, octokit, writeFile, interleaveAfterRead };
 };
 
 const makeSerializerRegistry = () => ({

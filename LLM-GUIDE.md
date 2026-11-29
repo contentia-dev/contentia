@@ -280,6 +280,16 @@ which `StorageRepository` you construct:
 | `GitlabStorageRepository`     | `contentia/storage-gitlab`    | Runtime-agnostic (`fetch`-only); GitLab repos    |
 | `BitbucketStorageRepository`  | `contentia/storage-bitbucket` | Runtime-agnostic (`fetch`-only); Bitbucket repos |
 
+These are the general-purpose ones. Contentia also ships an adapter per service under
+`contentia/storage/<key>` and `contentia/assets/<key>`: databases (`mongodb`, `dynamodb`, `couchdb`,
+`firestore`, `libsql`, `d1`, `postgrest`, …), headless CMSes (`contentful`, `sanity`, `hygraph`,
+`pocketbase`, `airtable`), file and blob hosts (`dropbox`, `google-drive`, `onedrive`, `azure-blob`,
+`vercel-blob`, `b2`) and asset services (`cloudinary`, `cloudflare-images`, `s3`). Almost all of
+them only need `fetch`; the few that wrap a vendor SDK (DynamoDB, S3 assets, Azure Blob, MongoDB,
+LDAP) take the caller's client through a structural interface, so `contentia` never depends on the
+SDK. [`adapters.yaml`](./adapters.yaml) is the full list, and each adapter's README sits next to its
+implementation.
+
 Wrap the repo in `CatalogDocumentsRepository` / `CatalogAssetsRepository`, pass them to
 `contentiaApi(...)`, and mount `.fetch` from your framework's catch-all route. `contentiaApi(...)`
 returns `{ fetch, authenticateRequest }`. For server-side render reads, call the `documents` /

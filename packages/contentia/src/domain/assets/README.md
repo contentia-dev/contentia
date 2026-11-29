@@ -87,3 +87,6 @@ abstract class AssetsRepository {
 - `contentia/assets/obsidian` - Obsidian vault files (read-oriented)
 - `contentia/assets/catalog` - Assets on top of a Catalog storage backend
 - `contentia/assets/jsonapi-proxy` - Assets JSON:API proxy
+- `contentia/assets/s3` - Any S3-compatible object store
+- `contentia/assets/cloudflare-images` - Assets in Cloudflare Images
+- `contentia/assets/cloudinary` - Assets in Cloudinary, with URL transforms as variations

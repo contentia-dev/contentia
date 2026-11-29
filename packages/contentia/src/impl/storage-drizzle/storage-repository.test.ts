@@ -9,6 +9,7 @@ import {
   InternalError,
   InvalidData,
   NotFoundError,
+  VersionMismatchError,
 } from 'contentia/core';
 
 import {
@@ -17,12 +18,15 @@ import {
   DrizzleStorageRepository,
   type StorageModel,
 } from './storage-repository.js';
+import { drizzleStorageContractCase, makeInMemoryDrizzleStore } from './testing.js';
 
 type Cond = { kind: 'eq', key: string };
 
 const defaultQueryBuilders: DrizzleStorageQueryBuilders = {
   keyEquals: value => ({ kind: 'eq', key: value }) as Cond,
+  revisionEquals: () => ({}),
   keyStartsWith: () => ({}),
+  depthGt: () => ({}),
   depthLte: () => ({}),
   and: () => ({}),
 };
@@ -69,6 +73,7 @@ const row = (key: string): StorageModel => ({
   type: 'object',
   content: '{}',
   depth: 1,
+  revision: 'r1',
   createdAt: '2026-01-01T00:00:00Z',
   updatedAt: '2026-01-01T00:00:00Z',
 });
@@ -343,23 +348,54 @@ describe('DrizzleStorageRepository.createOrUpdateObject', () => {
 });
 
 describe('DrizzleStorageRepository.createFolder', () => {
-  it('inserts a .keep placeholder and returns the Folder', async () => {
-    const insertedKeys: string[] = [];
+  it('inserts a .keep marker for the folder and each folder above it, then returns the Folder', async () => {
+    const inserted: StorageModel[] = [];
     const repo = makeRepoFull({
       async insert({ values }) {
-        insertedKeys.push(values.key);
+        inserted.push(values);
         return [values];
       },
       async select() {
-        return [row('blog/.keep')];
+        return inserted.length > 0 ? [inserted[inserted.length - 1]!] : [];
       },
     });
 
-    const result = await ContentiaTask.runPromise(repo.createFolder({ key: 'blog' }));
+    const result = await ContentiaTask.runPromise(repo.createFolder({ key: 'blog/drafts' }));
 
-    expect(insertedKeys).toContain('blog/.keep');
+    // The marker of the first lookup ('blog/drafts/.keep') comes back from the second
+    // lookup in this mock, which stops the walk; the depth is the folder's own.
+    expect(inserted[0]).toMatchObject({ key: 'blog/drafts/.keep', type: 'keep-file', depth: 2 });
     expect(result.type).toBe('folder');
-    expect(result.key).toBe('blog');
+    expect(result.key).toBe('blog/drafts');
+  });
+});
+
+describe('DrizzleStorageRepository folders, against the in-memory store', () => {
+  const keysIn = async (repo: Awaited<ReturnType<typeof drizzleStorageContractCase.makeRepo>>, folder: string) =>
+    (await repo.listAtomSummaries(folder, { depth: 1, pagination: { offset: 0, limit: 100 } }).collect()).items
+      .map(s => `${s.type}:${s.key}`);
+
+  it('lists sub-folders, and never the listed folder itself', async () => {
+    const repo = await drizzleStorageContractCase.makeRepo();
+    await repo.createFolder({ type: 'folder', key: 'blog' });
+    await repo.createFolder({ type: 'folder', key: 'blog/drafts' });
+    await repo.createObject({ type: 'object', key: 'blog/post', content: { a: 1 } });
+
+    expect((await keysIn(repo, 'blog')).sort()).toEqual(['folder-summary:blog/drafts', 'object-summary:blog/post']);
+    expect(await keysIn(repo, '')).toEqual(['folder-summary:blog']);
+  });
+
+  it('removes an empty folder, and refuses a non-empty one', async () => {
+    const repo = await drizzleStorageContractCase.makeRepo();
+    await repo.createFolder({ type: 'folder', key: 'blog/drafts' });
+
+    const refused = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['blog']));
+    expect(refused.done).toEqual({ removed: 0, skipped: 1 });
+    expect(refused.recoverableErrors[0]).toBeInstanceOf(ForbiddenError);
+
+    const removed = await ContentiaStream.runPromiseCollect(repo.removeAtoms(['blog/drafts']));
+    expect(removed.done).toEqual({ removed: 1, skipped: 0 });
+    expect(await keysIn(repo, 'blog')).toEqual([]);
   });
 });
 
@@ -441,8 +477,8 @@ describe('DrizzleStorageRepository.listAtoms', () => {
     expect(collected.done.total).toBe(42);
   });
 
-  it('skips keep-file rows', async () => {
-    const keepRow: StorageModel = { ...row('blog/.keep'), type: 'keep-file', content: 'null' };
+  it('lists a sub-folder marker row as a folder', async () => {
+    const keepRow: StorageModel = { ...row('blog/drafts/.keep'), type: 'keep-file', content: 'null', depth: 2 };
     const repo = makeRepoFull({
       async select() {
         return [keepRow, row('blog/post')];
@@ -455,8 +491,7 @@ describe('DrizzleStorageRepository.listAtoms', () => {
       ),
     );
 
-    expect(collected.data).toHaveLength(1);
-    expect(collected.data[0]!.key).toBe('blog/post');
+    expect(collected.data.map(a => `${a.type}:${a.key}`)).toEqual(['folder:blog/drafts', 'object:blog/post']);
   });
 
   it('emits recoverableError for rows with invalid JSON content', async () => {
@@ -644,5 +679,157 @@ describe('DrizzleStorageRepository logger', () => {
     await expect(
       Effect.runPromise(Effect.result(ContentiaTask.runValue(repo.getObject('any')))),
     ).resolves.toBeDefined();
+  });
+});
+
+const failureOf = async (task: ContentiaTask.ContentiaTask<unknown>): Promise<{ code?: unknown }> => {
+  const result = await ContentiaTask.runPromiseResult(task);
+  if (result._tag !== 'Failure') throw new Error('expected the task to fail, and it succeeded');
+  return result.failure as { code?: unknown };
+};
+
+/** A repository over the in-memory store, with some of its callbacks wrapped. */
+const repoOver = (
+  store: ReturnType<typeof makeInMemoryDrizzleStore>,
+  wrap: (callbacks: DrizzleStorageCallbacks) => Partial<DrizzleStorageCallbacks> = () => ({}),
+) =>
+  new DrizzleStorageRepository({
+    queryBuilders: store.queryBuilders,
+    callbacks: { ...store.callbacks, ...wrap(store.callbacks) },
+  });
+
+describe('DrizzleStorageRepository write preconditions', () => {
+  it('declares ifAbsent and ifVersion enforced, ifEmpty best-effort', async () => {
+    const { writePreconditions } = await ContentiaTask.runPromise(
+      repoOver(makeInMemoryDrizzleStore()).getCapabilities(),
+    );
+    expect(writePreconditions).toMatchObject({ ifAbsent: 'enforced', ifVersion: 'enforced', ifEmpty: 'best-effort' });
+  });
+
+  it('reports a revisionId that changes on every write', async () => {
+    const repo = repoOver(makeInMemoryDrizzleStore());
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ key: 'posts/a', type: 'object', content: { v: 1 } }),
+    );
+    const updated = await ContentiaTask.runPromise(repo.updateObject({ key: 'posts/a', content: { v: 1 } }));
+    expect(created.metadata?.revisionId).toEqual(expect.any(String));
+    expect(updated.metadata?.revisionId).not.toBe(created.metadata?.revisionId);
+  });
+
+  it('updateObject from a current revisionId succeeds when the update callback returns no rows', async () => {
+    const store = makeInMemoryDrizzleStore();
+    // A driver without RETURNING (MySQL) may hand back no rows for an UPDATE that matched.
+    const repo = repoOver(store, callbacks => ({
+      async update(query) {
+        await callbacks.update(query);
+        return [];
+      },
+    }));
+    const created = await ContentiaTask.runPromise(
+      repo.createObject({ key: 'posts/a', type: 'object', content: { v: 1 } }),
+    );
+
+    const updated = await ContentiaTask.runPromise(
+      repo.updateObject({ key: 'posts/a', content: { v: 2 }, metadata: { revisionId: created.metadata?.revisionId } }),
+    );
+    expect(updated.content).toEqual({ v: 2 });
+  });
+
+  it('updateObject from a revisionId of a missing object fails with NotFoundError', async () => {
+    const failure = await failureOf(
+      repoOver(makeInMemoryDrizzleStore()).updateObject({
+        key: 'posts/a',
+        content: {},
+        metadata: { revisionId: 'r1' },
+      }),
+    );
+    expect(failure.code).toBe(NotFoundError.CODE);
+  });
+
+  it('createObject with content JSON cannot encode fails with InvalidData', async () => {
+    const failure = await failureOf(
+      repoOver(makeInMemoryDrizzleStore()).createObject({ key: 'posts/a', type: 'object', content: { n: 1n } }),
+    );
+    expect(failure.code).toBe(InvalidData.CODE);
+  });
+});
+
+// Each race test lets another writer act right before the repository's own
+// statement runs, after any check the repository made. The repository's write
+// must fail and the other writer's row must survive.
+describe('DrizzleStorageRepository concurrent writes', () => {
+  const otherRow = (values: StorageModel): StorageModel => ({
+    ...values,
+    content: '{"by":"other writer"}',
+    revision: 'other-writer',
+  });
+
+  it('ifAbsent: a create racing the existence check fails and keeps the other row', async () => {
+    const store = makeInMemoryDrizzleStore();
+    let injected = false;
+    const repo = repoOver(store, callbacks => ({
+      async insert(query) {
+        if (!injected && query.values.key === 'posts/a') {
+          injected = true;
+          await callbacks.insert({ values: otherRow(query.values) });
+        }
+        return callbacks.insert(query);
+      },
+    }));
+
+    const failure = await failureOf(repo.createObject({ key: 'posts/a', type: 'object', content: { by: 'us' } }));
+
+    expect(injected).toBe(true);
+    expect(failure.code).toBe(EntryAlreadyExistsError.CODE);
+    expect((await ContentiaTask.runPromise(repo.getObject('posts/a'))).content).toEqual({ by: 'other writer' });
+  });
+
+  it('createOrUpdateObject that loses a create race updates the row instead', async () => {
+    const store = makeInMemoryDrizzleStore();
+    let injected = false;
+    const repo = repoOver(store, callbacks => ({
+      async insert(query) {
+        if (!injected && query.values.key === 'posts/a') {
+          injected = true;
+          await callbacks.insert({ values: otherRow(query.values) });
+        }
+        return callbacks.insert(query);
+      },
+    }));
+
+    const result = await ContentiaTask.runPromise(
+      repo.createOrUpdateObject({ key: 'posts/a', type: 'object', content: { by: 'us' } }),
+    );
+    expect(injected).toBe(true);
+    expect(result.content).toEqual({ by: 'us' });
+  });
+
+  it('ifVersion: an update racing another from the same revision fails and keeps the other update', async () => {
+    const store = makeInMemoryDrizzleStore();
+    const other = repoOver(store);
+    const created = await ContentiaTask.runPromise(
+      other.createObject({ key: 'posts/a', type: 'object', content: { v: 1 } }),
+    );
+    const base = created.metadata?.revisionId;
+    let injected = false;
+    const repo = repoOver(store, callbacks => ({
+      async update(query) {
+        if (!injected) {
+          injected = true;
+          await ContentiaTask.runPromise(
+            other.updateObject({ key: 'posts/a', content: { by: 'other writer' }, metadata: { revisionId: base } }),
+          );
+        }
+        return callbacks.update(query);
+      },
+    }));
+
+    const failure = await failureOf(
+      repo.updateObject({ key: 'posts/a', content: { by: 'us' }, metadata: { revisionId: base } }),
+    );
+
+    expect(injected).toBe(true);
+    expect(failure.code).toBe(VersionMismatchError.CODE);
+    expect((await ContentiaTask.runPromise(repo.getObject('posts/a'))).content).toEqual({ by: 'other writer' });
   });
 });

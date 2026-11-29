@@ -2,7 +2,6 @@ import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 
 import {
-  BadRequestError,
   type ContentiaError,
   type ContentiaResult,
   ContentiaStream,
@@ -21,7 +20,6 @@ import type {
   ListAtomsOptions,
   RemoveAtomsDone,
   StorageObject,
-  StorageObjectContent,
   StorageObjectCreate,
   StorageObjectUpdate,
   StorageSerializerRegistry,
@@ -32,9 +30,11 @@ import {
   CompatibilityDate,
   compileIgnoreList,
   defaultDetermineExtension,
+  deserializeStorageContent,
   type DetermineExtension,
   type IgnoreMatcher,
   naturalCompare,
+  serializeStorageContent,
   StorageRepository,
   unsupportedChanges,
 } from 'contentia/storage';
@@ -142,6 +142,10 @@ const NO_DEFAULT_ROOT_MESSAGE = 'WebFsStorageRepository: no `root` option was pr
  * - Every operation is scoped under a real `namespace` subdirectory so
  *   distinct repositories can share one root without colliding.
  *
+ * `metadata.revisionId` is a hash of the file's content. The File System API
+ * has no conditional write, so creates and revision-checked updates check,
+ * then write; only folder deletes are refused by the browser itself.
+ *
  * The default backing root (`navigator.storage.getDirectory()`) is resolved
  * lazily, on first use — never at import or construction time — so this
  * module and an unused repository instance are safe to include in
@@ -233,42 +237,6 @@ export class WebFsStorageRepository extends StorageRepository {
     return storageManager.getDirectory();
   }
 
-  private async serialize(ext: string, content: StorageObjectContent): Promise<string> {
-    if (ext.startsWith('.')) ext = ext.slice(1);
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-      );
-    }
-    try {
-      return await serializer.serializeDocumentFileContents(content, {});
-    } catch (error) {
-      throw new BadRequestError(
-        `Failed to serialize content: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
-
-  private async deserialize(ext: string, content: string): Promise<StorageObjectContent> {
-    if (ext.startsWith('.')) ext = ext.slice(1);
-    const serializer = this.serializerRegistry[ext];
-    if (!serializer) {
-      throw new BadRequestError(
-        `No serializer found for file extension: .${ext}. `
-          + `Available formats: ${Object.keys(this.serializerRegistry).join(', ')}`,
-      );
-    }
-    try {
-      return await serializer.deserializeDocumentFileContents(content, {});
-    } catch (error) {
-      throw new BadRequestError(
-        `Failed to deserialize content: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
-
   getFolder(key: string): ContentiaTask.ContentiaTask<Folder> {
     return ContentiaTask.make<Folder>(() =>
       Effect.gen({ self: this }, function*() {
@@ -290,14 +258,17 @@ export class WebFsStorageRepository extends StorageRepository {
    * swallowed boolean check.
    */
   getAtom(key: string): ContentiaTask.ContentiaTask<Atom> {
-    return ContentiaTask.make<Atom>(() =>
+    return ContentiaTask.make<Atom>(emit =>
       Effect.gen({ self: this }, function*() {
-        const objectResult = yield* Effect.result(ContentiaTask.runValue(this.getObject(key)));
+        const objectResult = yield* Effect.result(ContentiaTask.runValueForwarding(this.getObject(key), emit));
         if (Result.isSuccess(objectResult)) return objectResult.success;
         if (!(objectResult.failure instanceof NotFoundError)) {
           return yield* Effect.fail(objectResult.failure);
         }
-        return yield* ContentiaTask.runValue(this.getFolder(key)) as Effect.Effect<Atom, ContentiaError>;
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(key), emit) as Effect.Effect<
+          Atom,
+          ContentiaError
+        >;
       })
     );
   }
@@ -313,35 +284,49 @@ export class WebFsStorageRepository extends StorageRepository {
           { concurrency: 2 },
         );
         const ext = contents.extension;
-        const content = yield* Effect.promise(() => this.deserialize(ext, contents.content));
+        const content = yield* deserializeStorageContent(this.serializerRegistry, {
+          key,
+          extension: ext,
+          raw: contents.content,
+        });
         return {
           type: 'object',
           key: contents.key,
           createdAt: meta.createdAt.toISOString(),
           updatedAt: meta.updatedAt.toISOString(),
           content,
-          metadata: { extension: ext },
+          metadata: { extension: ext, revisionId: contents.revision },
         } satisfies StorageObject;
       })
     );
   }
 
+  /**
+   * With `metadata.revisionId`, re-reads the file and fails with
+   * `VersionMismatchError` when its content hash differs, then writes. Without
+   * one, the write is unconditional.
+   */
   updateObject(update: StorageObjectUpdate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const meta = yield* liftResult(this.dataSource.getObjectMeta(update.key));
         const ext = meta.extension;
-        if (update.content) {
-          const stringified = yield* Effect.promise(() => this.serialize(ext, update.content!));
-          yield* liftResult(this.dataSource.createOrUpdate(update.key, stringified, ext));
-        }
-        return yield* ContentiaTask.runValue(this.getObject(update.key));
+        const stringified = update.content
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: update.key,
+            extension: ext,
+            content: update.content,
+          })
+          : undefined;
+        yield* liftResult(this.dataSource.update(update.key, ext, stringified, update.metadata?.revisionId));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(update.key), emit);
       })
     );
   }
 
+  /** Checks every registered extension for an existing object, then writes. */
   createObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         if (!create.content) {
           return yield* Effect.fail(new InvalidData('Object content is required for creation'));
@@ -355,32 +340,40 @@ export class WebFsStorageRepository extends StorageRepository {
           );
         }
         const ext = this.resolveExtension(create.key, create.metadata);
-        const stringified = yield* Effect.promise(() => this.serialize(ext, create.content!));
-        yield* liftResult(this.dataSource.createOrUpdate(create.key, stringified, ext));
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        const stringified = yield* serializeStorageContent(this.serializerRegistry, {
+          key: create.key,
+          extension: ext,
+          content: create.content,
+        });
+        yield* liftResult(this.dataSource.createIfAbsent(create.key, stringified, ext));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
   createOrUpdateObject(create: StorageObjectCreate): ContentiaTask.ContentiaTask<StorageObject> {
-    return ContentiaTask.make<StorageObject>(() =>
+    return ContentiaTask.make<StorageObject>(emit =>
       Effect.gen({ self: this }, function*() {
         const existingExt = yield* Effect.promise(() => this.dataSource.findExistingObjectExtension(create.key));
         const ext = existingExt ?? this.resolveExtension(create.key, create.metadata);
         const stringified = create.content
-          ? yield* Effect.promise(() => this.serialize(ext, create.content!))
+          ? yield* serializeStorageContent(this.serializerRegistry, {
+            key: create.key,
+            extension: ext,
+            content: create.content,
+          })
           : '';
         yield* liftResult(this.dataSource.createOrUpdate(create.key, stringified, ext));
-        return yield* ContentiaTask.runValue(this.getObject(create.key));
+        return yield* ContentiaTask.runValueForwarding(this.getObject(create.key), emit);
       })
     );
   }
 
   createFolder(folderCreate: FolderCreate): ContentiaTask.ContentiaTask<Folder> {
-    return ContentiaTask.make<Folder>(() =>
+    return ContentiaTask.make<Folder>(emit =>
       Effect.gen({ self: this }, function*() {
         yield* liftResult(this.dataSource.createFolder(folderCreate.key));
-        return yield* ContentiaTask.runValue(this.getFolder(folderCreate.key));
+        return yield* ContentiaTask.runValueForwarding(this.getFolder(folderCreate.key), emit);
       })
     );
   }
@@ -533,6 +526,15 @@ export class WebFsStorageRepository extends StorageRepository {
         styles: { offset: true, page: true, cursor: false },
       },
       changes: unsupportedChanges,
+      writePreconditions: {
+        description: 'The File System API has no conditional write: createObject checks every registered '
+          + 'extension, then writes, and updateObject compares revisionId (a hash of the file content), then '
+          + 'writes. removeAtoms calls removeEntry() without recursive, which the browser refuses for a '
+          + 'non-empty directory.',
+        ifAbsent: 'best-effort',
+        ifVersion: 'best-effort',
+        ifEmpty: 'enforced',
+      },
     });
   }
 }

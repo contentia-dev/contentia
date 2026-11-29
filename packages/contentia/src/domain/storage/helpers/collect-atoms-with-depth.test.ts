@@ -1,7 +1,7 @@
 import * as Effect from 'effect/Effect';
 import { describe, expect, it } from 'vitest';
 
-import { NotFoundError } from 'contentia/core';
+import { ForbiddenError, NotFoundError } from 'contentia/core';
 
 import type { AtomSummary } from '../domain/entities/index.js';
 import { collectAtomSummariesWithDepth } from './collect-atoms-with-depth.js';
@@ -77,7 +77,7 @@ describe('collectAtomSummariesWithDepth', () => {
     expect(result.map(s => s.key).sort()).toEqual(['a', 'a/b', 'a/b/c', 'a/b/c/leaf']);
   });
 
-  it('swallows sub-folder listing failures and continues with accessible siblings', async () => {
+  it('leaves out a sub-folder removed mid-walk and continues with its siblings', async () => {
     const tree: Record<string, AtomSummary[]> = {
       '': [folder('ok'), folder('bad'), folder('also-ok')],
       'ok': [obj('ok/file')],
@@ -89,8 +89,16 @@ describe('collectAtomSummariesWithDepth', () => {
     };
 
     const result = await run(collectAtomSummariesWithDepth('', listFolderLevel, 2));
-    // 'bad' sub-tree silently omitted; the rest come through
+    // 'bad' sub-tree omitted; the rest come through
     expect(result.map(s => s.key).sort()).toEqual(['also-ok', 'also-ok/file', 'bad', 'ok', 'ok/file']);
+  });
+
+  it('fails the listing when a sub-folder fails for any other reason', async () => {
+    const tree: Record<string, AtomSummary[]> = { '': [folder('ok'), folder('denied')], 'ok': [obj('ok/file')] };
+    const listFolderLevel = (key: string) =>
+      key === 'denied' ? Effect.fail(new ForbiddenError('no access')) : Effect.succeed(tree[key] ?? []);
+
+    await expect(run(collectAtomSummariesWithDepth('', listFolderLevel, 2))).rejects.toThrow(/no access/);
   });
 
   it('does not recurse into object-summary atoms even at depth > 1', async () => {

@@ -2,6 +2,7 @@ import * as Result from 'effect/Result';
 
 import type { ContentiaResult } from 'contentia/core';
 import {
+  ConflictError,
   ForbiddenError,
   InternalError,
   NotFoundError,
@@ -54,6 +55,16 @@ const base64Utf8 = (value: string): string => {
   return btoa(binary);
 };
 
+/** git blob object id of `bytes`: sha1("blob " + length + "\0" + bytes), via Web Crypto. */
+const gitBlobSha = async (bytes: Uint8Array): Promise<string> => {
+  const header = new TextEncoder().encode(`blob ${bytes.byteLength}\0`);
+  const data = new Uint8Array(header.byteLength + bytes.byteLength);
+  data.set(header, 0);
+  data.set(bytes, header.byteLength);
+  const digest = await crypto.subtle.digest('SHA-1', data);
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+};
+
 const safeText = async (response: Response): Promise<string> => {
   try {
     return await response.text();
@@ -77,6 +88,8 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
       return Result.fail(new ForbiddenError(`Bitbucket access denied for ${context}${detail}`));
     case 404:
       return Result.fail(new NotFoundError(`Bitbucket resource not found: ${context}`));
+    case 409:
+      return Result.fail(new ConflictError(`Bitbucket refused the commit for ${context}: the branch moved${detail}`));
     case 429:
       return Result.fail(new TooManyRequestsError(`Bitbucket rate-limited request for ${context}`));
     case 503:
@@ -104,6 +117,11 @@ const errorForResponse = <T>(status: number, body: string, context: string): Con
  *   returns the file's body (when it's a file).
  *
  * The datasource normalizes both quirks behind a clean method surface.
+ *
+ * Reads default to the branch; pass a commit hash as `ref` to read a fixed
+ * snapshot. {@link commit} with a `parent` asks Bitbucket to assert that the
+ * parent is still the branch head, which it answers with a 409
+ * (`ConflictError`) when it is not.
  */
 export class BitbucketDataSource {
   private readonly fetchImpl: typeof fetch;
@@ -165,30 +183,50 @@ export class BitbucketDataSource {
     return this.fetchImpl(url, { method, headers, body: init?.body });
   }
 
-  /** Fetch a file's raw content. */
-  async getFileContents(path: string): Promise<ContentiaResult<string>> {
-    const encoded = this.encodePath(path);
+  /** The commit hash at the head of the branch. */
+  async getBranchHead(): Promise<ContentiaResult<string>> {
     let response: Response;
     try {
-      response = await this.request('GET', this.repoPath(`/src/${encodeURIComponent(this.branch)}/${encoded}`));
+      response = await this.request('GET', this.repoPath(`/refs/branches/${encodeURIComponent(this.branch)}`));
+    } catch (cause) {
+      return Result.fail(new ServiceUnavailableError('Bitbucket unreachable', { cause }));
+    }
+    if (!response.ok) return errorForResponse(response.status, await safeText(response), `branch ${this.branch}`);
+    const data = (await response.json()) as { target?: { hash?: string } };
+    const hash = data.target?.hash;
+    if (!hash) return Result.fail(new InternalError(`Bitbucket returned no head commit for branch ${this.branch}`));
+    return Result.succeed(hash);
+  }
+
+  /** `/src/{ref}/{path}`, where `ref` defaults to the branch. */
+  private srcUrl(path: string, ref: string | undefined): string {
+    return this.repoPath(`/src/${encodeURIComponent(ref ?? this.branch)}/${this.encodePath(path)}`);
+  }
+
+  /**
+   * Fetch a file's raw content and its git blob sha, computed from the bytes. The
+   * sha changes exactly when the content does, wherever and whenever it is read.
+   */
+  async getFileContents(path: string, ref?: string): Promise<ContentiaResult<{ content: string, sha: string }>> {
+    let response: Response;
+    try {
+      response = await this.request('GET', this.srcUrl(path, ref));
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Bitbucket unreachable', { cause }));
     }
     if (!response.ok) return errorForResponse(response.status, await safeText(response), path);
-    return Result.succeed(await response.text());
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return Result.succeed({ content: new TextDecoder('utf-8').decode(bytes), sha: await gitBlobSha(bytes) });
   }
 
-  /** Metadata for a file (size + last commit). `null` on 404. */
+  /** Metadata for a file (size + the commit it was read at). `null` on 404. */
   async getFileMeta(
     path: string,
+    ref?: string,
   ): Promise<ContentiaResult<{ size: number, commit?: string, createdAt?: Date, updatedAt?: Date } | null>> {
-    const encoded = this.encodePath(path);
     let response: Response;
     try {
-      response = await this.request(
-        'GET',
-        `${this.repoPath(`/src/${encodeURIComponent(this.branch)}/${encoded}`)}?format=meta`,
-      );
+      response = await this.request('GET', `${this.srcUrl(path, ref)}?format=meta`);
     } catch (cause) {
       return Result.fail(new ServiceUnavailableError('Bitbucket unreachable', { cause }));
     }
@@ -213,10 +251,9 @@ export class BitbucketDataSource {
   }
 
   /** List a directory's direct children. Pages through `next` until exhausted. */
-  async listDirectory(path: string): Promise<ContentiaResult<BitbucketDirEntry[]>> {
-    const encoded = this.encodePath(path);
+  async listDirectory(path: string, ref?: string): Promise<ContentiaResult<BitbucketDirEntry[]>> {
     // Bitbucket only returns a directory listing when the URL has a trailing slash.
-    const initialUrl = `${this.repoPath(`/src/${encodeURIComponent(this.branch)}/${encoded}`)}/?pagelen=100`;
+    const initialUrl = `${this.srcUrl(path, ref)}/?pagelen=100`;
     let url = initialUrl;
     const out: BitbucketDirEntry[] = [];
     let safety = 0;
@@ -258,7 +295,8 @@ export class BitbucketDataSource {
   /**
    * Commit one or more file additions/updates and/or deletions in a single
    * Bitbucket commit. `commitMessage` is the commit subject; `author` is the
-   * optional `Name <email>` byline.
+   * optional `Name <email>` byline. With `parent`, Bitbucket asserts that it is
+   * still the branch head and answers a 409 (`ConflictError`) when it is not.
    */
   async commit(
     options: {
@@ -266,11 +304,13 @@ export class BitbucketDataSource {
       deletes?: ReadonlyArray<string>,
       commitMessage: string,
       author?: { name: string, email: string },
+      parent?: string,
     },
   ): Promise<ContentiaResult<void>> {
     const form = new FormData();
     form.set('branch', this.branch);
     form.set('message', options.commitMessage);
+    if (options.parent) form.set('parents', options.parent);
     if (options.author) {
       form.set('author', `${options.author.name} <${options.author.email}>`);
     }
@@ -307,12 +347,13 @@ export class BitbucketDataSource {
   async createOrUpdate(
     path: string,
     content: string,
-    options: { commitMessage?: string, author?: { name: string, email: string } } = {},
+    options: { commitMessage?: string, author?: { name: string, email: string }, parent?: string } = {},
   ): Promise<ContentiaResult<{ path: string }>> {
     const result = await this.commit({
       puts: [{ path, content }],
       commitMessage: options.commitMessage ?? `Update ${path}`,
       author: options.author,
+      parent: options.parent,
     });
     if (Result.isFailure(result)) return Result.fail(result.failure);
     return Result.succeed({ path });
@@ -321,12 +362,13 @@ export class BitbucketDataSource {
   /** Convenience wrapper around {@link commit} for the common case of one delete. */
   async deleteFile(
     path: string,
-    options: { commitMessage?: string, author?: { name: string, email: string } } = {},
+    options: { commitMessage?: string, author?: { name: string, email: string }, parent?: string } = {},
   ): Promise<ContentiaResult<{ path: string }>> {
     const result = await this.commit({
       deletes: [path],
       commitMessage: options.commitMessage ?? `Delete ${path}`,
       author: options.author,
+      parent: options.parent,
     });
     if (Result.isFailure(result)) return Result.fail(result.failure);
     return Result.succeed({ path });

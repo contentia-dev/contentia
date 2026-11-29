@@ -126,6 +126,16 @@
       "import": "./dist/impl/assets-r2/index.js",
       "default": "./dist/impl/assets-r2/index.js"
     },
+    "./assets/cloudflare-images": {
+      "types": "./dist/impl/assets-cloudflare-images/index.d.ts",
+      "import": "./dist/impl/assets-cloudflare-images/index.js",
+      "default": "./dist/impl/assets-cloudflare-images/index.js"
+    },
+    "./assets/cloudinary": {
+      "types": "./dist/impl/assets-cloudinary/index.d.ts",
+      "import": "./dist/impl/assets-cloudinary/index.js",
+      "default": "./dist/impl/assets-cloudinary/index.js"
+    },
     "./catalog-decap": {
       "types": "./dist/impl/catalog-decap/index.d.ts",
       "import": "./dist/impl/catalog-decap/index.js",
@@ -220,6 +230,186 @@
       "types": "./dist/impl/storage-webdav/index.d.ts",
       "import": "./dist/impl/storage-webdav/index.js",
       "default": "./dist/impl/storage-webdav/index.js"
+    },
+    "./storage/airtable": {
+      "types": "./dist/impl/storage-airtable/index.d.ts",
+      "import": "./dist/impl/storage-airtable/index.js",
+      "default": "./dist/impl/storage-airtable/index.js"
+    },
+    "./storage/algolia": {
+      "types": "./dist/impl/storage-algolia/index.d.ts",
+      "import": "./dist/impl/storage-algolia/index.js",
+      "default": "./dist/impl/storage-algolia/index.js"
+    },
+    "./storage/arangodb": {
+      "types": "./dist/impl/storage-arangodb/index.d.ts",
+      "import": "./dist/impl/storage-arangodb/index.js",
+      "default": "./dist/impl/storage-arangodb/index.js"
+    },
+    "./storage/atproto": {
+      "types": "./dist/impl/storage-atproto/index.d.ts",
+      "import": "./dist/impl/storage-atproto/index.js",
+      "default": "./dist/impl/storage-atproto/index.js"
+    },
+    "./storage/azure-blob": {
+      "types": "./dist/impl/storage-azure-blob/index.d.ts",
+      "import": "./dist/impl/storage-azure-blob/index.js",
+      "default": "./dist/impl/storage-azure-blob/index.js"
+    },
+    "./storage/b2": {
+      "types": "./dist/impl/storage-b2/index.d.ts",
+      "import": "./dist/impl/storage-b2/index.js",
+      "default": "./dist/impl/storage-b2/index.js"
+    },
+    "./storage/clickhouse": {
+      "types": "./dist/impl/storage-clickhouse/index.d.ts",
+      "import": "./dist/impl/storage-clickhouse/index.js",
+      "default": "./dist/impl/storage-clickhouse/index.js"
+    },
+    "./storage/contentful": {
+      "types": "./dist/impl/storage-contentful/index.d.ts",
+      "import": "./dist/impl/storage-contentful/index.js",
+      "default": "./dist/impl/storage-contentful/index.js"
+    },
+    "./storage/convex": {
+      "types": "./dist/impl/storage-convex/index.d.ts",
+      "import": "./dist/impl/storage-convex/index.js",
+      "default": "./dist/impl/storage-convex/index.js"
+    },
+    "./storage/couchdb": {
+      "types": "./dist/impl/storage-couchdb/index.d.ts",
+      "import": "./dist/impl/storage-couchdb/index.js",
+      "default": "./dist/impl/storage-couchdb/index.js"
+    },
+    "./storage/d1": {
+      "types": "./dist/impl/storage-d1/index.d.ts",
+      "import": "./dist/impl/storage-d1/index.js",
+      "default": "./dist/impl/storage-d1/index.js"
+    },
+    "./storage/dropbox": {
+      "types": "./dist/impl/storage-dropbox/index.d.ts",
+      "import": "./dist/impl/storage-dropbox/index.js",
+      "default": "./dist/impl/storage-dropbox/index.js"
+    },
+    "./storage/dynamodb": {
+      "types": "./dist/impl/storage-dynamodb/index.d.ts",
+      "import": "./dist/impl/storage-dynamodb/index.js",
+      "default": "./dist/impl/storage-dynamodb/index.js"
+    },
+    "./storage/etcd": {
+      "types": "./dist/impl/storage-etcd/index.d.ts",
+      "import": "./dist/impl/storage-etcd/index.js",
+      "default": "./dist/impl/storage-etcd/index.js"
+    },
+    "./storage/firestore": {
+      "types": "./dist/impl/storage-firestore/index.d.ts",
+      "import": "./dist/impl/storage-firestore/index.js",
+      "default": "./dist/impl/storage-firestore/index.js"
+    },
+    "./storage/gel": {
+      "types": "./dist/impl/storage-gel/index.d.ts",
+      "import": "./dist/impl/storage-gel/index.js",
+      "default": "./dist/impl/storage-gel/index.js"
+    },
+    "./storage/gist": {
+      "types": "./dist/impl/storage-gist/index.d.ts",
+      "import": "./dist/impl/storage-gist/index.js",
+      "default": "./dist/impl/storage-gist/index.js"
+    },
+    "./storage/google-drive": {
+      "types": "./dist/impl/storage-google-drive/index.d.ts",
+      "import": "./dist/impl/storage-google-drive/index.js",
+      "default": "./dist/impl/storage-google-drive/index.js"
+    },
+    "./storage/hygraph": {
+      "types": "./dist/impl/storage-hygraph/index.d.ts",
+      "import": "./dist/impl/storage-hygraph/index.js",
+      "default": "./dist/impl/storage-hygraph/index.js"
+    },
+    "./storage/influxdb": {
+      "types": "./dist/impl/storage-influxdb/index.d.ts",
+      "import": "./dist/impl/storage-influxdb/index.js",
+      "default": "./dist/impl/storage-influxdb/index.js"
+    },
+    "./storage/ldap": {
+      "types": "./dist/impl/storage-ldap/index.d.ts",
+      "import": "./dist/impl/storage-ldap/index.js",
+      "default": "./dist/impl/storage-ldap/index.js"
+    },
+    "./storage/libsql": {
+      "types": "./dist/impl/storage-libsql/index.d.ts",
+      "import": "./dist/impl/storage-libsql/index.js",
+      "default": "./dist/impl/storage-libsql/index.js"
+    },
+    "./storage/meilisearch": {
+      "types": "./dist/impl/storage-meilisearch/index.d.ts",
+      "import": "./dist/impl/storage-meilisearch/index.js",
+      "default": "./dist/impl/storage-meilisearch/index.js"
+    },
+    "./storage/mongodb": {
+      "types": "./dist/impl/storage-mongodb/index.d.ts",
+      "import": "./dist/impl/storage-mongodb/index.js",
+      "default": "./dist/impl/storage-mongodb/index.js"
+    },
+    "./storage/neo4j": {
+      "types": "./dist/impl/storage-neo4j/index.d.ts",
+      "import": "./dist/impl/storage-neo4j/index.js",
+      "default": "./dist/impl/storage-neo4j/index.js"
+    },
+    "./storage/notion": {
+      "types": "./dist/impl/storage-notion/index.d.ts",
+      "import": "./dist/impl/storage-notion/index.js",
+      "default": "./dist/impl/storage-notion/index.js"
+    },
+    "./storage/onedrive": {
+      "types": "./dist/impl/storage-onedrive/index.d.ts",
+      "import": "./dist/impl/storage-onedrive/index.js",
+      "default": "./dist/impl/storage-onedrive/index.js"
+    },
+    "./storage/pinata": {
+      "types": "./dist/impl/storage-pinata/index.d.ts",
+      "import": "./dist/impl/storage-pinata/index.js",
+      "default": "./dist/impl/storage-pinata/index.js"
+    },
+    "./storage/pocketbase": {
+      "types": "./dist/impl/storage-pocketbase/index.d.ts",
+      "import": "./dist/impl/storage-pocketbase/index.js",
+      "default": "./dist/impl/storage-pocketbase/index.js"
+    },
+    "./storage/postgrest": {
+      "types": "./dist/impl/storage-postgrest/index.d.ts",
+      "import": "./dist/impl/storage-postgrest/index.js",
+      "default": "./dist/impl/storage-postgrest/index.js"
+    },
+    "./storage/sanity": {
+      "types": "./dist/impl/storage-sanity/index.d.ts",
+      "import": "./dist/impl/storage-sanity/index.js",
+      "default": "./dist/impl/storage-sanity/index.js"
+    },
+    "./storage/solid": {
+      "types": "./dist/impl/storage-solid/index.d.ts",
+      "import": "./dist/impl/storage-solid/index.js",
+      "default": "./dist/impl/storage-solid/index.js"
+    },
+    "./storage/surrealdb": {
+      "types": "./dist/impl/storage-surrealdb/index.d.ts",
+      "import": "./dist/impl/storage-surrealdb/index.js",
+      "default": "./dist/impl/storage-surrealdb/index.js"
+    },
+    "./storage/trello": {
+      "types": "./dist/impl/storage-trello/index.d.ts",
+      "import": "./dist/impl/storage-trello/index.js",
+      "default": "./dist/impl/storage-trello/index.js"
+    },
+    "./storage/upstash-redis": {
+      "types": "./dist/impl/storage-upstash-redis/index.d.ts",
+      "import": "./dist/impl/storage-upstash-redis/index.js",
+      "default": "./dist/impl/storage-upstash-redis/index.js"
+    },
+    "./storage/vercel-blob": {
+      "types": "./dist/impl/storage-vercel-blob/index.d.ts",
+      "import": "./dist/impl/storage-vercel-blob/index.js",
+      "default": "./dist/impl/storage-vercel-blob/index.js"
     },
     "./serializers/json": {
       "types": "./dist/serializers/storage-serializers-json/index.d.ts",
@@ -331,6 +521,16 @@
       "import": "./dist/impl/assets-r2/index.js",
       "default": "./dist/impl/assets-r2/index.js"
     },
+    "./assets-cloudflare-images": {
+      "types": "./dist/impl/assets-cloudflare-images/index.d.ts",
+      "import": "./dist/impl/assets-cloudflare-images/index.js",
+      "default": "./dist/impl/assets-cloudflare-images/index.js"
+    },
+    "./assets-cloudinary": {
+      "types": "./dist/impl/assets-cloudinary/index.d.ts",
+      "import": "./dist/impl/assets-cloudinary/index.js",
+      "default": "./dist/impl/assets-cloudinary/index.js"
+    },
     "./documents-catalog": {
       "types": "./dist/impl/documents-catalog/index.d.ts",
       "import": "./dist/impl/documents-catalog/index.js",
@@ -410,6 +610,186 @@
       "types": "./dist/impl/storage-webdav/index.d.ts",
       "import": "./dist/impl/storage-webdav/index.js",
       "default": "./dist/impl/storage-webdav/index.js"
+    },
+    "./storage-airtable": {
+      "types": "./dist/impl/storage-airtable/index.d.ts",
+      "import": "./dist/impl/storage-airtable/index.js",
+      "default": "./dist/impl/storage-airtable/index.js"
+    },
+    "./storage-algolia": {
+      "types": "./dist/impl/storage-algolia/index.d.ts",
+      "import": "./dist/impl/storage-algolia/index.js",
+      "default": "./dist/impl/storage-algolia/index.js"
+    },
+    "./storage-arangodb": {
+      "types": "./dist/impl/storage-arangodb/index.d.ts",
+      "import": "./dist/impl/storage-arangodb/index.js",
+      "default": "./dist/impl/storage-arangodb/index.js"
+    },
+    "./storage-atproto": {
+      "types": "./dist/impl/storage-atproto/index.d.ts",
+      "import": "./dist/impl/storage-atproto/index.js",
+      "default": "./dist/impl/storage-atproto/index.js"
+    },
+    "./storage-azure-blob": {
+      "types": "./dist/impl/storage-azure-blob/index.d.ts",
+      "import": "./dist/impl/storage-azure-blob/index.js",
+      "default": "./dist/impl/storage-azure-blob/index.js"
+    },
+    "./storage-b2": {
+      "types": "./dist/impl/storage-b2/index.d.ts",
+      "import": "./dist/impl/storage-b2/index.js",
+      "default": "./dist/impl/storage-b2/index.js"
+    },
+    "./storage-clickhouse": {
+      "types": "./dist/impl/storage-clickhouse/index.d.ts",
+      "import": "./dist/impl/storage-clickhouse/index.js",
+      "default": "./dist/impl/storage-clickhouse/index.js"
+    },
+    "./storage-contentful": {
+      "types": "./dist/impl/storage-contentful/index.d.ts",
+      "import": "./dist/impl/storage-contentful/index.js",
+      "default": "./dist/impl/storage-contentful/index.js"
+    },
+    "./storage-convex": {
+      "types": "./dist/impl/storage-convex/index.d.ts",
+      "import": "./dist/impl/storage-convex/index.js",
+      "default": "./dist/impl/storage-convex/index.js"
+    },
+    "./storage-couchdb": {
+      "types": "./dist/impl/storage-couchdb/index.d.ts",
+      "import": "./dist/impl/storage-couchdb/index.js",
+      "default": "./dist/impl/storage-couchdb/index.js"
+    },
+    "./storage-d1": {
+      "types": "./dist/impl/storage-d1/index.d.ts",
+      "import": "./dist/impl/storage-d1/index.js",
+      "default": "./dist/impl/storage-d1/index.js"
+    },
+    "./storage-dropbox": {
+      "types": "./dist/impl/storage-dropbox/index.d.ts",
+      "import": "./dist/impl/storage-dropbox/index.js",
+      "default": "./dist/impl/storage-dropbox/index.js"
+    },
+    "./storage-dynamodb": {
+      "types": "./dist/impl/storage-dynamodb/index.d.ts",
+      "import": "./dist/impl/storage-dynamodb/index.js",
+      "default": "./dist/impl/storage-dynamodb/index.js"
+    },
+    "./storage-etcd": {
+      "types": "./dist/impl/storage-etcd/index.d.ts",
+      "import": "./dist/impl/storage-etcd/index.js",
+      "default": "./dist/impl/storage-etcd/index.js"
+    },
+    "./storage-firestore": {
+      "types": "./dist/impl/storage-firestore/index.d.ts",
+      "import": "./dist/impl/storage-firestore/index.js",
+      "default": "./dist/impl/storage-firestore/index.js"
+    },
+    "./storage-gel": {
+      "types": "./dist/impl/storage-gel/index.d.ts",
+      "import": "./dist/impl/storage-gel/index.js",
+      "default": "./dist/impl/storage-gel/index.js"
+    },
+    "./storage-gist": {
+      "types": "./dist/impl/storage-gist/index.d.ts",
+      "import": "./dist/impl/storage-gist/index.js",
+      "default": "./dist/impl/storage-gist/index.js"
+    },
+    "./storage-google-drive": {
+      "types": "./dist/impl/storage-google-drive/index.d.ts",
+      "import": "./dist/impl/storage-google-drive/index.js",
+      "default": "./dist/impl/storage-google-drive/index.js"
+    },
+    "./storage-hygraph": {
+      "types": "./dist/impl/storage-hygraph/index.d.ts",
+      "import": "./dist/impl/storage-hygraph/index.js",
+      "default": "./dist/impl/storage-hygraph/index.js"
+    },
+    "./storage-influxdb": {
+      "types": "./dist/impl/storage-influxdb/index.d.ts",
+      "import": "./dist/impl/storage-influxdb/index.js",
+      "default": "./dist/impl/storage-influxdb/index.js"
+    },
+    "./storage-ldap": {
+      "types": "./dist/impl/storage-ldap/index.d.ts",
+      "import": "./dist/impl/storage-ldap/index.js",
+      "default": "./dist/impl/storage-ldap/index.js"
+    },
+    "./storage-libsql": {
+      "types": "./dist/impl/storage-libsql/index.d.ts",
+      "import": "./dist/impl/storage-libsql/index.js",
+      "default": "./dist/impl/storage-libsql/index.js"
+    },
+    "./storage-meilisearch": {
+      "types": "./dist/impl/storage-meilisearch/index.d.ts",
+      "import": "./dist/impl/storage-meilisearch/index.js",
+      "default": "./dist/impl/storage-meilisearch/index.js"
+    },
+    "./storage-mongodb": {
+      "types": "./dist/impl/storage-mongodb/index.d.ts",
+      "import": "./dist/impl/storage-mongodb/index.js",
+      "default": "./dist/impl/storage-mongodb/index.js"
+    },
+    "./storage-neo4j": {
+      "types": "./dist/impl/storage-neo4j/index.d.ts",
+      "import": "./dist/impl/storage-neo4j/index.js",
+      "default": "./dist/impl/storage-neo4j/index.js"
+    },
+    "./storage-notion": {
+      "types": "./dist/impl/storage-notion/index.d.ts",
+      "import": "./dist/impl/storage-notion/index.js",
+      "default": "./dist/impl/storage-notion/index.js"
+    },
+    "./storage-onedrive": {
+      "types": "./dist/impl/storage-onedrive/index.d.ts",
+      "import": "./dist/impl/storage-onedrive/index.js",
+      "default": "./dist/impl/storage-onedrive/index.js"
+    },
+    "./storage-pinata": {
+      "types": "./dist/impl/storage-pinata/index.d.ts",
+      "import": "./dist/impl/storage-pinata/index.js",
+      "default": "./dist/impl/storage-pinata/index.js"
+    },
+    "./storage-pocketbase": {
+      "types": "./dist/impl/storage-pocketbase/index.d.ts",
+      "import": "./dist/impl/storage-pocketbase/index.js",
+      "default": "./dist/impl/storage-pocketbase/index.js"
+    },
+    "./storage-postgrest": {
+      "types": "./dist/impl/storage-postgrest/index.d.ts",
+      "import": "./dist/impl/storage-postgrest/index.js",
+      "default": "./dist/impl/storage-postgrest/index.js"
+    },
+    "./storage-sanity": {
+      "types": "./dist/impl/storage-sanity/index.d.ts",
+      "import": "./dist/impl/storage-sanity/index.js",
+      "default": "./dist/impl/storage-sanity/index.js"
+    },
+    "./storage-solid": {
+      "types": "./dist/impl/storage-solid/index.d.ts",
+      "import": "./dist/impl/storage-solid/index.js",
+      "default": "./dist/impl/storage-solid/index.js"
+    },
+    "./storage-surrealdb": {
+      "types": "./dist/impl/storage-surrealdb/index.d.ts",
+      "import": "./dist/impl/storage-surrealdb/index.js",
+      "default": "./dist/impl/storage-surrealdb/index.js"
+    },
+    "./storage-trello": {
+      "types": "./dist/impl/storage-trello/index.d.ts",
+      "import": "./dist/impl/storage-trello/index.js",
+      "default": "./dist/impl/storage-trello/index.js"
+    },
+    "./storage-upstash-redis": {
+      "types": "./dist/impl/storage-upstash-redis/index.d.ts",
+      "import": "./dist/impl/storage-upstash-redis/index.js",
+      "default": "./dist/impl/storage-upstash-redis/index.js"
+    },
+    "./storage-vercel-blob": {
+      "types": "./dist/impl/storage-vercel-blob/index.d.ts",
+      "import": "./dist/impl/storage-vercel-blob/index.js",
+      "default": "./dist/impl/storage-vercel-blob/index.js"
     },
     "./storage-serializers-json": {
       "types": "./dist/serializers/storage-serializers-json/index.d.ts",

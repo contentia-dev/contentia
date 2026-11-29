@@ -38,18 +38,20 @@ form field whose name is a file path _adds or updates_ that file; each form fiel
 
 This repository keeps the storage-contract surface one-file-at-a-time for parity with the other git
 platforms, but the underlying `dataSource.commit({puts, deletes, commitMessage, author})` is a
-single round-trip multi-file commit you can call directly when you want one.
+single round-trip multi-file commit you can call directly when you want one. Pass `parent` to have
+Bitbucket refuse the commit with a 409 when that commit is no longer the branch head.
 
 ### How operations map
 
-| Operation                                                | Bitbucket call                                                                                          |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `getObject`                                              | `GET /src/{branch}/{path}` for content + `GET /src/{branch}/{path}?format=meta` for metadata            |
-| `createObject` / `updateObject` / `createOrUpdateObject` | `POST /src` with the path as a form-field name                                                          |
-| `removeAtoms`                                            | `POST /src` with `files=<path>` for each delete                                                         |
-| `getFolder`                                              | `GET /src/{branch}/{path}/` (trailing slash) — Bitbucket only returns a listing for trailing-slash URLs |
-| `listAtomSummaries`                                      | same; paginates through `next` until exhausted                                                          |
-| `createFolder`                                           | writes a `.keep` placeholder (git tracks files, not folders)                                            |
+| Operation                       | Bitbucket call                                                                                                   |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `getObject`                     | `GET /src/{branch}/{path}` for content + `GET /src/{branch}/{path}?format=meta` for metadata                     |
+| `createObject` / `updateObject` | `GET /refs/branches/{branch}`, the check at that head, then `POST /src` with `parents=<head>`                    |
+| `createOrUpdateObject`          | `POST /src` with the path as a form-field name                                                                   |
+| `removeAtoms`                   | `GET /refs/branches/{branch}`, the check at that head, then `POST /src` with `files=<path>` and `parents=<head>` |
+| `getFolder`                     | `GET /src/{branch}/{path}/` (trailing slash) — Bitbucket only returns a listing for trailing-slash URLs          |
+| `listAtomSummaries`             | same; paginates through `next` until exhausted                                                                   |
+| `createFolder`                  | writes a `.keep` placeholder (git tracks files, not folders)                                                     |
 
 ### Auth model
 
@@ -119,16 +121,30 @@ app passwords, `Bearer <token>` for OAuth), so misconfiguration surfaces early.
 - **Extension hiding.** Keys are extension-free at the boundary; the on-server file name is
   `<key>.<ext>` where `<ext>` is picked from the registered serializers (matches every other
   git-platform repository in the suite).
-- **`metadata.revisionId`** is the commit hash that most recently touched the file. No native
-  optimistic-concurrency on update — Bitbucket's commit endpoint doesn't accept an `If-Match`
-  parallel.
+- **`metadata.revisionId`** is the git blob sha of the file's content, computed from the bytes read.
+  It changes exactly when the content does.
 - **Pagination.** `next`-URL drained to completion, then in-memory `offset`/`page` styles applied.
 - **Errors.** 401 → `UpstreamUnAuthorizedError` (Bitbucket is an upstream, so a rejected credential
   surfaces as `UpstreamUnAuthorizedError`, not `AuthenticationError`), 403 → `ForbiddenError`, 404 →
-  `NotFoundError`, 429 → `TooManyRequestsError`, 5xx → `ServiceUnavailableError`.
+  `NotFoundError`, 409 → `ConflictError`, 429 → `TooManyRequestsError`, 5xx →
+  `ServiceUnavailableError`.
 
 ### What this does not do
 
 - No commit signing.
 - No PR / merge-request integration. Writes go directly to the configured branch.
 - No webhook subscriptions.
+
+## Concurrent writes
+
+`getCapabilities().writePreconditions` declares:
+
+| Precondition | Value      | Why                                                                                                                                                                                                                                                 |
+| ------------ | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ifAbsent`   | `enforced` | `createObject` reads the branch head, checks every registered extension at that commit, and commits with it as `parents`. Bitbucket refuses the commit with a 409 when the branch moved, so a create that raced in, under any extension, is caught. |
+| `ifVersion`  | `enforced` | `updateObject` compares `metadata.revisionId` with the file at the head commit, then commits with that head as `parents`. A change that landed after the read makes Bitbucket refuse the commit.                                                    |
+| `ifEmpty`    | `enforced` | `removeAtoms` lists the folder at the head commit and deletes its `.keep` marker with that head as `parents`, so a file added in between makes Bitbucket refuse the delete.                                                                         |
+
+A 409 caused by an unrelated commit is not a conflict for this key: the write reruns on the new
+head, up to five times, and then fails with `ConflictError`. `createOrUpdateObject` and
+`createFolder` write without `parents`; the last write wins.
