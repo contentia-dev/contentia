@@ -3,7 +3,13 @@ name: Deploy site
 # Builds the VitePress docs and publishes them to GitHub Pages. The docs are the
 # whole site: contentia.dev is served from the build's root (VitePress base '/').
 #
-# Deploys only from the primary branch
+# The built site is deployed as-is: no Jekyll, so no .nojekyll. This needs the
+# repo's Pages source set to "GitHub Actions". With a branch source, GitHub runs
+# its own Jekyll build over the raw markdown instead, and Liquid chokes on the
+# `{{ }}` in code samples.
+#
+# Deploys from main, like the npm release, so the site documents what is
+# published. The github-pages environment's branch policy must allow main.
 on:
   push:
     branches: [ main ]
@@ -11,13 +17,12 @@ on:
       - 'docs/**'
       - 'adapters.yaml'
       - 'packages/**'
+      - 'pnpm-lock.yaml'
       - '.github/workflows/deploy-site.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # One deploy at a time; a newer push supersedes an in-flight one.
 concurrency:
@@ -25,7 +30,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  docs:
+  build:
     name: Build docs
     runs-on: ubuntu-latest
     steps:
@@ -49,37 +54,22 @@ jobs:
             turbo-docs-${{ runner.os }}-
       - name: Build
         run: pnpm turbo run build --filter=@contentia/docs
-      - name: Finalize static tree
-        run: |
-          # .nojekyll keeps underscore dirs from being stripped by Jekyll.
-          touch docs/.vitepress/dist/.nojekyll
-      - name: Upload docs dist
-        uses: actions/upload-artifact@v7
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
         with:
-          name: docs-dist
           path: docs/.vitepress/dist
 
   deploy:
     name: Deploy
-    needs: [ docs ]
+    needs: [ build ]
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Download docs dist
-        uses: actions/download-artifact@v8
-        with:
-          name: docs-dist
-          path: site-dist
-      - name: Configure Pages
-        uses: actions/configure-pages@v6
-        with:
-          enablement: true
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v5
-        with:
-          path: site-dist
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
