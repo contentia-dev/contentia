@@ -1,6 +1,41 @@
-# contentia
+<p align="center">
+  <picture>
+    <source
+      media="(prefers-color-scheme: dark)"
+      srcset="https://raw.githubusercontent.com/contentia-dev/contentia/develop/docs/public/contentia-mark-dark.svg"
+    >
+    <img
+      src="https://raw.githubusercontent.com/contentia-dev/contentia/develop/docs/public/contentia-mark.svg"
+      alt="Contentia logo"
+      width="96"
+      height="96"
+    >
+  </picture>
+</p>
 
-> A modular, runtime-agnostic content API.
+<h1 align="center">contentia</h1>
+
+<p align="center">
+  <strong>A modular, runtime-agnostic content API</strong>
+</p>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/contentia"><img src="https://img.shields.io/npm/v/contentia?label=npm" alt="npm version"></a>
+  <a href="https://www.npmjs.com/package/contentia"><img src="https://img.shields.io/npm/dm/contentia" alt="npm downloads"></a>
+  <a href="https://github.com/contentia-dev/contentia/blob/develop/LICENSE"><img src="https://img.shields.io/github/license/contentia-dev/contentia" alt="License"></a>
+  <a href="https://github.com/contentia-dev/contentia/commits/develop"><img src="https://img.shields.io/github/last-commit/contentia-dev/contentia/develop" alt="Last Commit"></a>
+</p>
+<p align="center">
+  <a href="https://github.com/contentia-dev/contentia/pulse"><img src="https://img.shields.io/github/commit-activity/m/contentia-dev/contentia/develop" alt="Commit Activity"></a>
+  <a href="https://github.com/contentia-dev/contentia/network/dependencies"><img src="https://img.shields.io/librariesio/github/contentia-dev/contentia" alt="Dependencies"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/contentia-dev/contentia"><img src="https://api.scorecard.dev/projects/github.com/contentia-dev/contentia/badge" alt="OpenSSF Scorecard"></a>
+  <a href="https://socket.dev/npm/package/contentia"><img src="https://socket.dev/api/badge/npm/package/contentia" alt="Socket supply-chain score"></a>
+</p>
+<p align="center">
+  <a href="https://sonarcloud.io/summary/overall?id=contentia-dev_contentia"><img src="https://sonarcloud.io/api/project_badges/measure?project=contentia-dev_contentia&amp;metric=security_rating" alt="Security Rating"></a>
+  <a href="https://sonarcloud.io/summary/overall?id=contentia-dev_contentia"><img src="https://sonarcloud.io/api/project_badges/measure?project=contentia-dev_contentia&amp;metric=vulnerabilities" alt="Vulnerabilities"></a>
+  <a href="https://sonarcloud.io/summary/overall?id=contentia-dev_contentia"><img src="https://sonarcloud.io/api/project_badges/measure?project=contentia-dev_contentia&amp;metric=alert_status" alt="Quality Gate"></a>
+</p>
 
 One content API over any storage backend. Put your own UI or an existing admin in front of it, and
 swap storage backends (filesystem, R2, GitHub, …) without rewriting code. Runs on Node, Bun, and
@@ -44,113 +79,16 @@ export default {
 
 ## What's in the box
 
-`contentia` is a single package with many focused subpath exports. Import only what you need.
+Contentia gives you one way to work with content across storage providers and runtimes. The package
+includes:
 
-### APIs (JSON:API HTTP layer)
+- Interfaces for storage, documents, assets, and settings.
+- Adapters for local files, cloud storage, databases, Git hosts, and existing content services.
+- JSON:API endpoints, authentication, and server integrations.
+- Serializers and testing utilities for building your own integrations.
 
-| Export                    | Purpose                            |
-| ------------------------- | ---------------------------------- |
-| `contentia/storage/api`   | Storage CRUD over JSON:API         |
-| `contentia/documents/api` | Document/record CRUD over JSON:API |
-| `contentia/assets/api`    | Asset metadata + uploads           |
-| `contentia/catalog-api`   | Catalog settings management        |
-
-### Domain (interfaces & entities)
-
-| Export                | Purpose                         |
-| --------------------- | ------------------------------- |
-| `contentia/storage`   | `StorageRepository` interface   |
-| `contentia/documents` | `DocumentsRepository` interface |
-| `contentia/assets`    | `AssetsRepository` interface    |
-| `contentia/catalog`   | `SettingsProvider` interface    |
-
-### Implementations
-
-| Export                               | Backs                                                                                                                                     |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `contentia/storage/fs`               | Filesystem                                                                                                                                |
-| `contentia/storage/r2`               | Cloudflare R2                                                                                                                             |
-| `contentia/storage/s3`               | Any S3-compatible store (AWS S3, MinIO, B2, R2 over its S3 endpoint, …)                                                                   |
-| `contentia/storage/webdav`           | WebDAV server                                                                                                                             |
-| `contentia/storage/drizzle`          | SQL via Drizzle                                                                                                                           |
-| `contentia/storage/jsonapi-proxy`    | Remote JSON:API server                                                                                                                    |
-| `contentia/storage/web`              | Web Storage (`localStorage` / `sessionStorage`) — browser / SSR-safe                                                                      |
-| `contentia/storage/web-fs`           | Browser File System API (`FileSystemDirectoryHandle`) — local-first, no server required                                                   |
-| `contentia/storage-github-cdn`       | Read-only public GitHub repo via jsDelivr CDN — no token, no `@octokit/*` dependency                                                      |
-| `contentia/storage/airtable`         | Airtable base (one record per object)                                                                                                     |
-| `contentia/storage/algolia`          | Algolia index                                                                                                                             |
-| `contentia/storage/arangodb`         | ArangoDB (AQL over HTTP)                                                                                                                  |
-| `contentia/storage/atproto`          | AT Protocol repository (Bluesky PDS)                                                                                                      |
-| `contentia/storage/azure-blob`       | Azure Blob Storage container (bring your own `ContainerClient`)                                                                           |
-| `contentia/storage/b2`               | Backblaze B2 native API (use `contentia/storage/s3` for B2's S3 endpoint)                                                                 |
-| `contentia/storage/clickhouse`       | ClickHouse (HTTP interface)                                                                                                               |
-| `contentia/storage/contentful`       | Contentful (Content Management API)                                                                                                       |
-| `contentia/storage/convex`           | Convex deployment                                                                                                                         |
-| `contentia/storage/couchdb`          | Apache CouchDB                                                                                                                            |
-| `contentia/storage/d1`               | Cloudflare D1                                                                                                                             |
-| `contentia/storage/dropbox`          | Dropbox (HTTP API v2)                                                                                                                     |
-| `contentia/storage/dynamodb`         | Amazon DynamoDB (bring your own `DynamoDBDocumentClient`)                                                                                 |
-| `contentia/storage/etcd`             | etcd v3                                                                                                                                   |
-| `contentia/storage/firestore`        | Cloud Firestore (REST)                                                                                                                    |
-| `contentia/storage/gel`              | Gel, formerly EdgeDB (EdgeQL over HTTP)                                                                                                   |
-| `contentia/storage/gist`             | A GitHub Gist                                                                                                                             |
-| `contentia/storage/google-drive`     | Google Drive                                                                                                                              |
-| `contentia/storage/hygraph`          | Hygraph (GraphQL Content API)                                                                                                             |
-| `contentia/storage/influxdb`         | InfluxDB v2                                                                                                                               |
-| `contentia/storage/ldap`             | LDAP directory (bring your own client)                                                                                                    |
-| `contentia/storage/libsql`           | libSQL / Turso over HTTP, no driver                                                                                                       |
-| `contentia/storage/meilisearch`      | Meilisearch index                                                                                                                         |
-| `contentia/storage/mongodb`          | MongoDB collection (bring your own driver)                                                                                                |
-| `contentia/storage/neo4j`            | Neo4j (Cypher over HTTP)                                                                                                                  |
-| `contentia/storage/notion`           | Notion pages                                                                                                                              |
-| `contentia/storage/onedrive`         | OneDrive / SharePoint via Microsoft Graph                                                                                                 |
-| `contentia/storage/pinata`           | IPFS via Pinata                                                                                                                           |
-| `contentia/storage/pocketbase`       | PocketBase                                                                                                                                |
-| `contentia/storage/postgrest`        | PostgREST, including Supabase                                                                                                             |
-| `contentia/storage/sanity`           | Sanity dataset                                                                                                                            |
-| `contentia/storage/solid`            | Solid Pod (Linked Data Platform)                                                                                                          |
-| `contentia/storage/surrealdb`        | SurrealDB                                                                                                                                 |
-| `contentia/storage/trello`           | Trello board                                                                                                                              |
-| `contentia/storage/upstash-redis`    | Upstash Redis (REST API)                                                                                                                  |
-| `contentia/storage/vercel-blob`      | Vercel Blob                                                                                                                               |
-| `contentia/documents/catalog`        | Documents on top of `storage`                                                                                                             |
-| `contentia/documents/drizzle`        | Documents in SQL                                                                                                                          |
-| `contentia/documents/jsonapi-proxy`  | Documents via JSON:API proxy                                                                                                              |
-| `contentia/documents/obsidian`       | Obsidian-vault-backed documents                                                                                                           |
-| `contentia/assets/catalog`           | Assets on top of `storage`                                                                                                                |
-| `contentia/assets/r2`                | Assets in R2                                                                                                                              |
-| `contentia/assets/jsonapi-proxy`     | Assets via JSON:API proxy                                                                                                                 |
-| `contentia/assets/obsidian`          | Obsidian-vault-backed assets — **Node.js / Bun only** (uses `node:fs` / `node:path` / `node:stream`; not available on Cloudflare Workers) |
-| `contentia/assets/s3`                | Assets in any S3-compatible store                                                                                                         |
-| `contentia/assets/cloudflare-images` | Assets in Cloudflare Images                                                                                                               |
-| `contentia/assets/cloudinary`        | Assets in Cloudinary, with URL transforms as variations                                                                                   |
-| `contentia/catalog-convention`       | In-memory / file-backed settings                                                                                                          |
-| `contentia/catalog-decap`            | Decap-CMS-compatible settings                                                                                                             |
-| `contentia/locks/in-process`         | In-process advisory document locking (ADR-007) — `InProcessLockManager`, single-node only (`scope: 'in-process'`)                         |
-
-### Server
-
-`contentia/server/api` (the JSON:API router, `contentiaApi`) · `contentia/server/oauth2` (OAuth 2.0
-authorization server) · `contentia/server/mcp` (MCP server for AI agents;
-`@modelcontextprotocol/sdk` is an optional peer). See
-[`src/server/README.md`](./src/server/README.md).
-
-### Testing utilities
-
-| Export                        | Purpose                                                         |
-| ----------------------------- | --------------------------------------------------------------- |
-| `contentia/documents/testing` | Contract test harness for `DocumentsRepository` implementations |
-| `contentia/storage/testing`   | Contract test harness for `StorageRepository` implementations   |
-| `contentia/assets/testing`    | Contract test harness for `AssetsRepository` implementations    |
-
-### Serializers
-
-`contentia/serializers/json` · `…-yaml` · `…-markdown` · `…-raw`
-
-### Shared utilities
-
-`contentia/core` · `contentia/crypto` · `contentia/file-sanitizer` · `contentia/sanitizer` ·
-`contentia/json-api` · `contentia/i18n` (`/en`, `/nl`) · `contentia/auth`
+Import only the parts you need. Browse the [adapters](https://contentia.dev/adapters/) and
+[documentation](https://contentia.dev/) for setup guides and available exports.
 
 ## Companion packages
 
@@ -171,7 +109,7 @@ needs Effect:
 // A task is awaitable
 const post = await repo.getObject('posts/hello');
 
-// A stream is async-iterable: items arrive one at a time
+// A stream is async-iterable: process each item as it becomes available
 for await (const atom of repo.listAtoms('posts', { depth: 1, pagination: {} })) {
   console.log(atom.key);
 }
@@ -179,6 +117,13 @@ for await (const atom of repo.listAtoms('posts', { depth: 1, pagination: {} })) 
 // ...or load them all at once
 const { items, done } = await repo.listAtoms('posts', { depth: 1, pagination: {} }).collect();
 ```
+
+The uniterated `repo.listAtoms(...)` result is a lazy stream of chunks. Each backend can fetch a
+page or batch in the way that suits it. Chunk-aware stream operations can carry those batches
+through a pipeline between backends; the one-item-at-a-time `for await` view is a convenience at the
+consumer end. It yields buffered items without another backend request until more data is needed.
+Loading full objects may still require extra reads on some backends, and the destination controls
+how it writes them. Use `listAtomSummaries` when you only need keys and types.
 
 `task.run(options)` and `stream.collect(options)` take an optional `onProgress` callback, called for
 every `ContentiaMetadata` event — both `Progress` and `RecoverableError` — as the task or stream

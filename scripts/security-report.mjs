@@ -102,7 +102,18 @@ async function gitleaks() {
   const dir = mkdtempSync(join(tmpdir(), 'contentia-gitleaks-'));
   const reportPath = join(dir, 'report.json');
   try {
-    const args = ['git', '--no-banner', '--redact', '--report-format', 'json', '--report-path', reportPath, '.'];
+    const args = [
+      'git',
+      '--gitleaks-ignore-path',
+      '.github/workflows/.gitleaksignore',
+      '--no-banner',
+      '--redact',
+      '--report-format',
+      'json',
+      '--report-path',
+      reportPath,
+      '.',
+    ];
     const result = await run('gitleaks', args);
     if (result.missing) return notInstalled('gitleaks');
     return { counts: { leaks: JSON.parse(readFileSync(reportPath, 'utf8')).length } };

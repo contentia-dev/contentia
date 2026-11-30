@@ -57,9 +57,9 @@ jobs:
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       # Every commit reachable from this one, not just the ones in this push:
       # the first push to main brings the whole history. Known false positives
-      # are listed by fingerprint in .gitleaksignore.
+      # are listed by fingerprint in .github/workflows/.gitleaksignore.
       - name: Scan the history
-        run: gitleaks git --redact --verbose --no-banner --log-opts='--full-history
+        run: gitleaks git --gitleaks-ignore-path=.github/workflows/.gitleaksignore --redact --verbose --no-banner --log-opts='--full-history
           HEAD' .
 
   checks:

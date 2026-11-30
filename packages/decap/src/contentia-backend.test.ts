@@ -21,11 +21,15 @@
  * We do NOT test the authentication flow because that requires a running server.
  */
 
-import type { CmsMediaPage } from '@laikacms/decap-cms/lib/util';
+import type { BackendImplementation } from '@laikacms/decap-cms/lib/backend';
+import type { CmsConfig, CmsCredentials, CmsMediaPage } from '@laikacms/decap-cms/lib/util';
+import type { AssetsRepository } from 'contentia/assets';
 import { type ContentiaError, ContentiaStream, ContentiaTask, InternalError, NotFoundError } from 'contentia/core';
-import type { ListChangesDone } from 'contentia/documents';
+import type { DocumentsRepository, ListChangesDone } from 'contentia/documents';
 import { type ChangeSummary, SyncToken } from 'contentia/storage';
+import type React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PKCEAuthPageProps } from './authentication-page.js';
 
 // ---------------------------------------------------------------------------
 // Mock browser-only deps BEFORE any import that transitively loads them.
@@ -137,8 +141,8 @@ function succeed<T>(value: T): ContentiaTask.ContentiaTask<T> {
   return ContentiaTask.succeed(value);
 }
 
-function fail(error: any): ContentiaTask.ContentiaTask<never> {
-  return ContentiaTask.fail(new NotFoundError(error?.message ?? String(error)));
+function fail(error: { message?: string, code?: string }): ContentiaTask.ContentiaTask<never> {
+  return ContentiaTask.fail(new NotFoundError(error.message ?? String(error)));
 }
 
 function failWith(
@@ -216,7 +220,7 @@ function makeConfig(overrides: Record<string, unknown> = {}) {
     },
     collections: [],
     ...overrides,
-  } as any;
+  } as unknown as CmsConfig;
 }
 
 // ---------------------------------------------------------------------------
@@ -225,6 +229,32 @@ function makeConfig(overrides: Record<string, unknown> = {}) {
 
 import { unsentRequest } from '@laikacms/decap-cms/lib/util';
 import createContentiaBackend from './contentia-backend.js';
+
+type TestBackend =
+  & Omit<
+    Required<BackendImplementation>,
+    'authComponent' | 'authenticate' | 'restoreUser' | 'persistEntry' | 'persistMedia' | 'traverseCursor'
+  >
+  & {
+    authComponent: () => React.ComponentType<PKCEAuthPageProps>,
+    authenticate: (
+      credentials: CmsCredentials & { expires_in?: number },
+    ) => ReturnType<BackendImplementation['authenticate']>,
+    restoreUser: () => ReturnType<BackendImplementation['restoreUser']>,
+    persistEntry: (entry: unknown, options: unknown) => ReturnType<BackendImplementation['persistEntry']>,
+    persistMedia: (file: unknown, options: unknown) => ReturnType<BackendImplementation['persistMedia']>,
+    traverseCursor: (
+      cursor: InstanceType<typeof Cursor>,
+      action: string,
+    ) => ReturnType<NonNullable<BackendImplementation['traverseCursor']>>,
+    unpublishEntry: (paths: string[], status: string, message: string) => Promise<void>,
+    documentsRepository: ReturnType<typeof makeMockDocumentsRepository>,
+    assetsRepository: ReturnType<typeof makeMockAssetsRepository>,
+    tokenPromise: () => Promise<string>,
+    getDocumentsRepo: () => DocumentsRepository,
+    getAssetsRepo: () => AssetsRepository,
+    apiUrl: string,
+  };
 
 // ---------------------------------------------------------------------------
 // Suite: createContentiaBackend factory
@@ -238,13 +268,13 @@ describe('createContentiaBackend()', () => {
 
   it('constructed instance is not a git backend', () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
     expect(backend.isGitBackend()).toBe(false);
   });
 
   it('constructed instance exposes authComponent', () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
     const comp = backend.authComponent();
     expect(comp).toBeDefined();
   });
@@ -254,7 +284,7 @@ describe('createContentiaBackend()', () => {
   // facing warning that this must never be set in production.
   it('authComponent() returns PKCEAuthenticationPage when dev_token is unset', () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
     const comp = backend.authComponent();
     expect(comp.name).toBe('PKCEAuthenticationPage');
   });
@@ -270,33 +300,35 @@ describe('createContentiaBackend()', () => {
           dev_token: 'dev-secret-token',
         },
       }),
-    ) as any;
+    ) as unknown as TestBackend;
 
     const comp = backend.authComponent();
 
     expect(comp.name).not.toBe('PKCEAuthenticationPage');
     // The dev wrapper closes over devToken and forwards it to DevAuthenticationPage
     // as a prop — rendering it returns a React element carrying that token.
-    const element = comp({ onLogin: vi.fn() }) as { props: { devToken?: string } };
+    const element = (comp as React.FunctionComponent<PKCEAuthPageProps>)({ onLogin: vi.fn() }) as {
+      props: { devToken?: string },
+    };
     expect(element.props.devToken).toBe('dev-secret-token');
   });
 
   it('getToken() throws synchronously when not authenticated', () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
     // getToken() throws synchronously before returning a promise when tokenPromise is unset
     expect(() => backend.getToken()).toThrow();
   });
 
   it('getDocumentsRepo() throws when not authenticated', () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
     expect(() => backend.getDocumentsRepo()).toThrow();
   });
 
   it('getAssetsRepo() throws when not authenticated', () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
     expect(() => backend.getAssetsRepo()).toThrow();
   });
 });
@@ -307,17 +339,17 @@ describe('createContentiaBackend()', () => {
 
 describe('ContentiaBackend.getEntry()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('returns a BackendEntry when the document exists', async () => {
@@ -528,16 +560,16 @@ describe('ContentiaBackend.getEntry()', () => {
     const Effect = await import('effect/Effect');
     const doc = { key: 'articles/onwarning', content: { title: 'OW' }, type: 'published' };
 
-    const observed: NotFoundError[] = [];
+    const observed: ContentiaError[] = [];
     const localMockRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => localMockRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
-      onWarning: (e: any) => {
+      getDocumentsRepository: () => localMockRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
+      onWarning: e => {
         observed.push(e);
       },
     });
-    const localBackend = new ContentiaBackend(makeConfig()) as any;
+    const localBackend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
     localBackend.documentsRepository = localMockRepo;
     localBackend.tokenPromise = () => Promise.resolve('fake-token');
 
@@ -573,24 +605,24 @@ describe('ContentiaBackend.getEntry()', () => {
 
 describe('ContentiaBackend.entriesByFolder()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('returns an array of ImplementationEntry for published records', async () => {
     mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany([
       { key: 'articles/a', content: { title: 'A' }, type: 'published' },
       { key: 'articles/b', content: { title: 'B' }, type: 'published' },
-    ] as any[], {}));
+    ], {}));
 
     const entries = await backend.entriesByFolder('articles', 'json', 1);
 
@@ -603,7 +635,7 @@ describe('ContentiaBackend.entriesByFolder()', () => {
     mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany([
       { key: 'articles/pub', content: { title: 'Pub' }, type: 'published' },
       { key: 'articles/draft', content: { title: 'Draft' }, type: 'unpublished' },
-    ] as any[], {}));
+    ], {}));
 
     const entries = await backend.entriesByFolder('articles', 'json', 1);
 
@@ -624,7 +656,7 @@ describe('ContentiaBackend.entriesByFolder()', () => {
     // the backend's loop skips them and continues with Data elements.
     mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany([
       { key: 'articles/ok', content: { title: 'OK' }, type: 'published' },
-    ] as any[], {}));
+    ], {}));
 
     const entries = await backend.entriesByFolder('articles', 'json', 1);
 
@@ -645,8 +677,8 @@ describe('ContentiaBackend.entriesByFolder()', () => {
     }));
 
     mockDocRepo.listRecords
-      .mockReturnValueOnce(ContentiaStream.succeedMany(page1 as any[], {}))
-      .mockReturnValueOnce(ContentiaStream.succeedMany(page2 as any[], {}));
+      .mockReturnValueOnce(ContentiaStream.succeedMany(page1, {}))
+      .mockReturnValueOnce(ContentiaStream.succeedMany(page2, {}));
 
     const entries = await backend.entriesByFolder('articles', 'json', 1);
 
@@ -665,7 +697,7 @@ describe('ContentiaBackend.entriesByFolder()', () => {
       expect.objectContaining({ pagination: { limit: 100, offset: 100 } }),
     );
     // Cursor is attached and has 'next' action because there are more pages
-    const cursor = (entries as any)[CURSOR_COMPATIBILITY_SYMBOL];
+    const cursor = (entries as unknown as Record<symbol, InstanceType<typeof Cursor>>)[CURSOR_COMPATIBILITY_SYMBOL];
     expect(cursor).toBeDefined();
     expect(cursor.actions.has('next')).toBe(true);
     expect(cursor.actions.has('prev')).toBe(false);
@@ -678,7 +710,7 @@ describe('ContentiaBackend.entriesByFolder()', () => {
 
 describe('ContentiaBackend.traverseCursor()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   function makeEntries(count: number) {
     return Array.from({ length: count }, (_, i) => ({
@@ -691,17 +723,17 @@ describe('ContentiaBackend.traverseCursor()', () => {
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it("'next' advances to page 2 and returns the correct slice of entries", async () => {
     // Seed 25 entries so there are 2 pages (20 + 5)
-    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(25) as any[], {}));
+    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(25), {}));
     await backend.entriesByFolder('posts', 'json', 1); // populates allEntriesCache
 
     const page1Cursor = new Cursor({
@@ -718,7 +750,7 @@ describe('ContentiaBackend.traverseCursor()', () => {
   });
 
   it('returned cursor reflects the new page position', async () => {
-    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(25) as any[], {}));
+    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(25), {}));
     await backend.entriesByFolder('posts', 'json', 1);
 
     const page1Cursor = new Cursor({
@@ -744,7 +776,7 @@ describe('ContentiaBackend.traverseCursor()', () => {
   });
 
   it("'first' resets to page 1 regardless of current position", async () => {
-    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(45) as any[], {}));
+    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(45), {}));
     await backend.entriesByFolder('posts', 'json', 1);
 
     const page3Cursor = new Cursor({
@@ -763,7 +795,7 @@ describe('ContentiaBackend.traverseCursor()', () => {
   });
 
   it("'prev' goes back one page from page 3", async () => {
-    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(45) as any[], {}));
+    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(45), {}));
     await backend.entriesByFolder('posts', 'json', 1);
 
     const page3Cursor = new Cursor({
@@ -782,7 +814,7 @@ describe('ContentiaBackend.traverseCursor()', () => {
   });
 
   it("'last' jumps to the final page regardless of current position", async () => {
-    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(45) as any[], {}));
+    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(45), {}));
     await backend.entriesByFolder('posts', 'json', 1);
 
     const page1Cursor = new Cursor({
@@ -801,10 +833,11 @@ describe('ContentiaBackend.traverseCursor()', () => {
   });
 
   it('round-trip: cursor built by entriesByFolder round-trips through traverseCursor', async () => {
-    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(25) as any[], {}));
+    mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany(makeEntries(25), {}));
     const page1Entries = await backend.entriesByFolder('posts', 'json', 1);
 
-    const page1Cursor = (page1Entries as any)[CURSOR_COMPATIBILITY_SYMBOL];
+    const page1Cursor =
+      (page1Entries as unknown as Record<symbol, InstanceType<typeof Cursor>>)[CURSOR_COMPATIBILITY_SYMBOL];
 
     expect(page1Cursor).toBeDefined();
     expect(page1Cursor.data['folder']).toBe('posts');
@@ -823,19 +856,19 @@ describe('ContentiaBackend.traverseCursor()', () => {
 describe('ContentiaBackend.deleteFiles()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
   let mockAssetsRepo: ReturnType<typeof makeMockAssetsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     mockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).assetsRepository = mockAssetsRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.assetsRepository = mockAssetsRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('calls deleteDocument with the normalised key', async () => {
@@ -886,12 +919,12 @@ describe('ContentiaBackend.deleteFiles()', () => {
 
   it('deletes the bare file name from an assets store rooted at the media folder', async () => {
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    const flat: any = new ContentiaBackend(
+    const flat = new ContentiaBackend(
       makeConfig({ backend: { ...makeConfig().backend, assets_folder: '' } }),
-    );
+    ) as unknown as TestBackend;
     flat.assetsRepository = mockAssetsRepo;
     flat.tokenPromise = () => Promise.resolve('fake-token');
     mockAssetsRepo.deleteAsset.mockImplementation(() => succeed(undefined));
@@ -929,19 +962,19 @@ describe('ContentiaBackend.deleteFiles()', () => {
 describe('ContentiaBackend.unpublishEntry()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
   let mockAssetsRepo: ReturnType<typeof makeMockAssetsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     mockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).assetsRepository = mockAssetsRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.assetsRepository = mockAssetsRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('calls the native unpublish transition instead of deleting the document', async () => {
@@ -1030,11 +1063,11 @@ describe('ContentiaBackend.unpublishEntry()', () => {
 describe('ContentiaBackend.logout()', () => {
   it('clears tokenPromise and repositories after logout', async () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
 
     backend.tokenPromise = () => Promise.resolve('fake-token');
-    backend.documentsRepository = {};
-    backend.assetsRepository = {};
+    backend.documentsRepository = {} as ReturnType<typeof makeMockDocumentsRepository>;
+    backend.assetsRepository = {} as ReturnType<typeof makeMockAssetsRepository>;
 
     await backend.logout();
 
@@ -1050,24 +1083,24 @@ describe('ContentiaBackend.logout()', () => {
 
 describe('ContentiaBackend.allEntriesByFolder()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('returns all entries when no pathRegex provided', async () => {
     mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany([
       { key: 'articles/a', content: {}, type: 'published' },
       { key: 'articles/b', content: {}, type: 'published' },
-    ] as any[], {}));
+    ], {}));
 
     const entries = await backend.allEntriesByFolder('articles', 'json', 1);
     expect(entries).toHaveLength(2);
@@ -1077,7 +1110,7 @@ describe('ContentiaBackend.allEntriesByFolder()', () => {
     mockDocRepo.listRecords.mockReturnValue(ContentiaStream.succeedMany([
       { key: 'articles/alpha', content: {}, type: 'published' },
       { key: 'articles/beta', content: {}, type: 'published' },
-    ] as any[], {}));
+    ], {}));
 
     const entries = await backend.allEntriesByFolder('articles', 'json', 1, /alpha/);
     expect(entries).toHaveLength(1);
@@ -1092,7 +1125,7 @@ describe('ContentiaBackend.allEntriesByFolder()', () => {
 describe('ContentiaBackend.getDeployPreview()', () => {
   it('always returns null', async () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(makeConfig());
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
     const result = await backend.getDeployPreview('articles', 'hello');
     expect(result).toBeNull();
   });
@@ -1105,10 +1138,10 @@ describe('ContentiaBackend.getDeployPreview()', () => {
 describe('ContentiaBackend.status()', () => {
   it('returns api.status=false when fetch throws a network error', async () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
 
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockRejectedValue(new Error('Network error')) as any;
+    globalThis.fetch = vi.fn().mockRejectedValue(new Error('Network error')) as unknown as typeof fetch;
 
     const result = await backend.status();
 
@@ -1120,10 +1153,10 @@ describe('ContentiaBackend.status()', () => {
 
   it('returns api.status=false when fetch returns non-ok', async () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
 
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false }) as any;
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false }) as unknown as typeof fetch;
 
     const result = await backend.status();
 
@@ -1134,10 +1167,10 @@ describe('ContentiaBackend.status()', () => {
 
   it('returns api.status=true when fetch returns ok', async () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
 
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true }) as any;
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: true }) as unknown as typeof fetch;
 
     const result = await backend.status();
 
@@ -1155,12 +1188,12 @@ describe('ContentiaBackend.entriesByFiles()', () => {
   it('fetches each file and returns entries', async () => {
     const mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    const backend = new ContentiaBackend(makeConfig()) as any;
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
 
     const doc1 = { key: 'articles/one', content: { title: 'One' }, type: 'published' };
     const doc2 = { key: 'articles/two', content: { title: 'Two' }, type: 'published' };
@@ -1183,12 +1216,12 @@ describe('ContentiaBackend.entriesByFiles()', () => {
   it('skips files that fail to fetch', async () => {
     const mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    const backend = new ContentiaBackend(makeConfig()) as any;
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
 
     const doc = { key: 'articles/ok', content: { title: 'OK' }, type: 'published' };
 
@@ -1216,17 +1249,17 @@ describe('ContentiaBackend.entriesByFiles()', () => {
 
 describe('ContentiaBackend.persistEntry()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('persists a JSON entry as a parsed object (not a double-serialised string)', async () => {
@@ -1422,10 +1455,10 @@ describe('ContentiaBackend.persistEntry()', () => {
       id: 'asset-1',
       name: 'image.jpg',
       url: 'http://example.com/image.jpg',
-    } as any);
+    } as unknown as Awaited<ReturnType<TestBackend['persistMedia']>>);
 
     const raw = '---\ntitle: My Post\n---\n\nBody text here.';
-    const asset = { path: 'uploads/image.jpg', fileObj: new File(['a'], 'image.jpg', { type: 'image/jpeg' }) } as any;
+    const asset = { path: 'uploads/image.jpg', fileObj: new File(['a'], 'image.jpg', { type: 'image/jpeg' }) };
 
     await expect(
       backend.persistEntry(
@@ -1445,10 +1478,10 @@ describe('ContentiaBackend.persistEntry()', () => {
       id: 'asset-1',
       name: 'image.jpg',
       url: 'http://example.com/image.jpg',
-    } as any);
+    } as unknown as Awaited<ReturnType<TestBackend['persistMedia']>>);
 
-    const asset1 = { path: 'uploads/image.jpg', fileObj: new File(['a'], 'image.jpg', { type: 'image/jpeg' }) } as any;
-    const asset2 = { path: 'uploads/doc.pdf', fileObj: new File(['b'], 'doc.pdf', { type: 'application/pdf' }) } as any;
+    const asset1 = { path: 'uploads/image.jpg', fileObj: new File(['a'], 'image.jpg', { type: 'image/jpeg' }) };
+    const asset2 = { path: 'uploads/doc.pdf', fileObj: new File(['b'], 'doc.pdf', { type: 'application/pdf' }) };
 
     await backend.persistEntry(
       {
@@ -1469,7 +1502,7 @@ describe('ContentiaBackend.persistEntry()', () => {
 
     vi.spyOn(backend, 'persistMedia').mockRejectedValue(new Error('upload failed'));
 
-    const asset = { path: 'uploads/image.jpg', fileObj: new File(['a'], 'image.jpg', { type: 'image/jpeg' }) } as any;
+    const asset = { path: 'uploads/image.jpg', fileObj: new File(['a'], 'image.jpg', { type: 'image/jpeg' }) };
 
     await expect(
       backend.persistEntry(
@@ -1488,19 +1521,19 @@ describe('ContentiaBackend.persistEntry()', () => {
 
 describe('ContentiaBackend.unpublishedEntries()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
     backend = new ContentiaBackend(makeConfig({
       collections: [{ name: 'articles' }, { name: 'pages' }],
-    }));
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    })) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('returns keys for all unpublished records across collections', async () => {
@@ -1513,7 +1546,7 @@ describe('ContentiaBackend.unpublishedEntries()', () => {
           status: 'draft',
           updatedAt: '2024-01-01T00:00:00Z',
         },
-      ] as any[], {}))
+      ], {}))
       .mockReturnValueOnce(ContentiaStream.succeedMany([
         {
           key: 'pages/draft-page',
@@ -1522,7 +1555,7 @@ describe('ContentiaBackend.unpublishedEntries()', () => {
           status: 'draft',
           updatedAt: '2024-01-02T00:00:00Z',
         },
-      ] as any[], {}));
+      ], {}));
 
     const keys = await backend.unpublishedEntries();
 
@@ -1583,7 +1616,7 @@ describe('ContentiaBackend.unpublishedEntries()', () => {
           status: 'draft',
           updatedAt: '2024-01-01T00:00:00Z',
         },
-      ] as any[], {}));
+      ], {}));
 
     await backend.unpublishedEntries();
     await backend.unpublishedEntries();
@@ -1604,7 +1637,7 @@ describe('ContentiaBackend.unpublishedEntries()', () => {
           status: 'draft',
           updatedAt: '2024-01-01T00:00:00Z',
         },
-      ] as any[], {}))
+      ], {}))
       .mockReturnValueOnce(empty());
 
     await backend.unpublishedEntries();
@@ -1635,10 +1668,10 @@ describe('ContentiaBackend.unpublishedEntries()', () => {
     }));
 
     mockDocRepo.listRecords
-      .mockReturnValueOnce(ContentiaStream.succeedMany(page1 as any[], {}))
-      .mockReturnValueOnce(ContentiaStream.succeedMany(page2 as any[], {}))
+      .mockReturnValueOnce(ContentiaStream.succeedMany(page1, {}))
+      .mockReturnValueOnce(ContentiaStream.succeedMany(page2, {}))
       // second collection (pages) returns empty
-      .mockReturnValueOnce(ContentiaStream.succeedMany([] as any[], {}));
+      .mockReturnValueOnce(ContentiaStream.succeedMany([], {}));
 
     const keys = await backend.unpublishedEntries();
 
@@ -1669,15 +1702,17 @@ describe('ContentiaBackend.unpublishedEntries()', () => {
     const observed: unknown[] = [];
     const localMockRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => localMockRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => localMockRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
       onWarning: (e: unknown) => {
         observed.push(e);
       },
     });
-    const localBackend = new ContentiaBackend(makeConfig({ collections: [{ name: 'articles' }] })) as any;
-    (localBackend as any).documentsRepository = localMockRepo;
-    (localBackend as any).tokenPromise = () => Promise.resolve('fake-token');
+    const localBackend = new ContentiaBackend(
+      makeConfig({ collections: [{ name: 'articles' }] }),
+    ) as unknown as TestBackend;
+    localBackend.documentsRepository = localMockRepo;
+    localBackend.tokenPromise = () => Promise.resolve('fake-token');
 
     const mixedStream = LS.make<
       { key: string, content: object, type: string, status: string, updatedAt: string },
@@ -1695,7 +1730,7 @@ describe('ContentiaBackend.unpublishedEntries()', () => {
         return {};
       })
     );
-    localMockRepo.listRecords.mockReturnValueOnce(mixedStream as any);
+    localMockRepo.listRecords.mockReturnValueOnce(mixedStream);
 
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
@@ -1716,17 +1751,17 @@ describe('ContentiaBackend.unpublishedEntries()', () => {
 
 describe('ContentiaBackend.unpublishedEntry()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('returns correct shape when fetched by id', async () => {
@@ -1816,17 +1851,17 @@ describe('ContentiaBackend.unpublishedEntry()', () => {
 
 describe('ContentiaBackend.unpublishedEntryDataFile()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('returns stringified content for an object payload', async () => {
@@ -1896,17 +1931,17 @@ describe('ContentiaBackend.unpublishedEntryDataFile()', () => {
 
 describe('ContentiaBackend.updateUnpublishedEntryStatus()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('calls repo.updateUnpublished with normalised key and new status', async () => {
@@ -1946,17 +1981,17 @@ describe('ContentiaBackend.updateUnpublishedEntryStatus()', () => {
 
 describe('ContentiaBackend.deleteUnpublishedEntry()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('calls repo.deleteUnpublished with the normalised key', async () => {
@@ -1988,17 +2023,17 @@ describe('ContentiaBackend.deleteUnpublishedEntry()', () => {
 
 describe('ContentiaBackend.publishUnpublishedEntry()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockDocRepo = makeMockDocumentsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).documentsRepository = mockDocRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.documentsRepository = mockDocRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('calls repo.publish with the normalised key', async () => {
@@ -2036,26 +2071,26 @@ describe('ContentiaBackend.publishUnpublishedEntry()', () => {
 
 describe('ContentiaBackend.getMedia()', () => {
   let mockAssetsRepo: ReturnType<typeof makeMockAssetsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).assetsRepository = mockAssetsRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.assetsRepository = mockAssetsRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('returns mapped ImplementationMediaFile array from listResources', async () => {
     const asset = { key: 'assets/uploads/logo.svg', type: 'asset', content: { size: 1234 } };
     mockAssetsRepo.listResources.mockReturnValue(
-      ContentiaStream.succeedMany([asset as any], { total: 1 }),
+      ContentiaStream.succeedMany([asset], { total: 1 }),
     );
     mockAssetsRepo.getUrls.mockReturnValue(
-      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/logo.svg' }] as any, { total: 1 }),
+      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/logo.svg' }], { total: 1 }),
     );
 
     const media = await backend.getMedia('assets/uploads');
@@ -2086,10 +2121,10 @@ describe('ContentiaBackend.getMedia()', () => {
     const folder = { key: 'assets/uploads/subfolder', type: 'folder', content: {} };
     const asset = { key: 'assets/uploads/image.png', type: 'asset', content: { size: 500 } };
     mockAssetsRepo.listResources.mockReturnValue(
-      ContentiaStream.succeedMany([folder as any, asset as any], { total: 2 }),
+      ContentiaStream.succeedMany([folder, asset], { total: 2 }),
     );
     mockAssetsRepo.getUrls.mockReturnValue(
-      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/image.png' }] as any, { total: 1 }),
+      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/image.png' }], { total: 1 }),
     );
 
     const media = await backend.getMedia('assets/uploads');
@@ -2102,14 +2137,14 @@ describe('ContentiaBackend.getMedia()', () => {
     const asset1 = { key: 'assets/uploads/a.jpg', type: 'asset', content: { size: 100 } };
     const asset2 = { key: 'assets/uploads/b.jpg', type: 'asset', content: { size: 200 } };
     mockAssetsRepo.listResources.mockReturnValue(
-      ContentiaStream.succeedMany([asset1 as any, asset2 as any], { total: 2 }),
+      ContentiaStream.succeedMany([asset1, asset2], { total: 2 }),
     );
     mockAssetsRepo.getUrls
       .mockReturnValueOnce(
-        ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/a.jpg' }] as any, { total: 1 }),
+        ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/a.jpg' }], { total: 1 }),
       )
       .mockReturnValueOnce(
-        ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/b.jpg' }] as any, { total: 1 }),
+        ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/b.jpg' }], { total: 1 }),
       );
 
     const media = await backend.getMedia('assets/uploads');
@@ -2136,15 +2171,15 @@ describe('ContentiaBackend.getMedia()', () => {
     const observed: unknown[] = [];
     const localMockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => localMockAssetsRepo as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => localMockAssetsRepo as unknown as AssetsRepository,
       onWarning: (e: unknown) => {
         observed.push(e);
       },
     });
-    const localBackend = new ContentiaBackend(makeConfig()) as any;
-    (localBackend as any).assetsRepository = localMockAssetsRepo;
-    (localBackend as any).tokenPromise = () => Promise.resolve('fake-token');
+    const localBackend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    localBackend.assetsRepository = localMockAssetsRepo;
+    localBackend.tokenPromise = () => Promise.resolve('fake-token');
 
     const asset = { key: 'assets/uploads/good.png', type: 'asset', content: { size: 50 } };
     const mixedStream = LS.make<typeof asset, object>(emit =>
@@ -2154,9 +2189,9 @@ describe('ContentiaBackend.getMedia()', () => {
         return {};
       })
     );
-    localMockAssetsRepo.listResources.mockReturnValue(mixedStream as any);
+    localMockAssetsRepo.listResources.mockReturnValue(mixedStream);
     localMockAssetsRepo.getUrls.mockReturnValue(
-      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/good.png' }] as any, { total: 1 }),
+      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/good.png' }], { total: 1 }),
     );
 
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -2180,12 +2215,12 @@ describe('ContentiaBackend.getMedia()', () => {
     const page2 = [{ key: 'assets/uploads/img-100.jpg', type: 'asset', content: { size: 200 } }];
 
     mockAssetsRepo.listResources
-      .mockReturnValueOnce(ContentiaStream.succeedMany(page1 as any[], {}))
-      .mockReturnValueOnce(ContentiaStream.succeedMany(page2 as any[], {}));
+      .mockReturnValueOnce(ContentiaStream.succeedMany(page1, {}))
+      .mockReturnValueOnce(ContentiaStream.succeedMany(page2, {}));
 
-    mockAssetsRepo.getUrls.mockImplementation((resources: any[]) =>
+    mockAssetsRepo.getUrls.mockImplementation((resources: Array<{ key: string }>) =>
       ContentiaStream.succeedMany(
-        [{ url: `https://cdn.example.com/${resources[0].key}` }] as any,
+        [{ url: `https://cdn.example.com/${resources[0].key}` }],
         { total: 1 },
       )
     );
@@ -2232,12 +2267,12 @@ describe('ContentiaBackend.getMedia()', () => {
   ])('lists below assets_folder %j for folder %j', async (assetsFolder, folder, expected) => {
     const localMockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => localMockAssetsRepo as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => localMockAssetsRepo as unknown as AssetsRepository,
     });
-    const localBackend: any = new ContentiaBackend(
+    const localBackend = new ContentiaBackend(
       makeConfig({ backend: { ...makeConfig().backend, assets_folder: assetsFolder } }),
-    );
+    ) as unknown as TestBackend;
     localBackend.assetsRepository = localMockAssetsRepo;
     localBackend.tokenPromise = () => Promise.resolve('fake-token');
     localMockAssetsRepo.listResources.mockReturnValue(ContentiaStream.empty({ total: 0 }));
@@ -2272,12 +2307,12 @@ describe('ContentiaBackend.getMedia()', () => {
   it('maps public_folder onto the assets folder when it differs from media_folder', async () => {
     const localMockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => localMockAssetsRepo as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => localMockAssetsRepo as unknown as AssetsRepository,
     });
-    const localBackend: any = new ContentiaBackend(
+    const localBackend = new ContentiaBackend(
       makeConfig({ media_folder: 'static/img', public_folder: '/img' }),
-    );
+    ) as unknown as TestBackend;
     localBackend.assetsRepository = localMockAssetsRepo;
     localBackend.tokenPromise = () => Promise.resolve('fake-token');
     localMockAssetsRepo.listResources.mockReturnValue(ContentiaStream.empty({ total: 0 }));
@@ -2295,15 +2330,15 @@ describe('ContentiaBackend.getMedia()', () => {
     const observed: unknown[] = [];
     const localMockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => localMockAssetsRepo as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => localMockAssetsRepo as unknown as AssetsRepository,
       onWarning: (e: unknown) => {
         observed.push(e);
       },
     });
-    const localBackend = new ContentiaBackend(makeConfig()) as any;
-    (localBackend as any).assetsRepository = localMockAssetsRepo;
-    (localBackend as any).tokenPromise = () => Promise.resolve('fake-token');
+    const localBackend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    localBackend.assetsRepository = localMockAssetsRepo;
+    localBackend.tokenPromise = () => Promise.resolve('fake-token');
 
     localMockAssetsRepo.listResources.mockReturnValue(
       ContentiaStream.fail(new NotFoundError('folder not found')),
@@ -2328,17 +2363,17 @@ describe('ContentiaBackend.getMedia()', () => {
 
 describe('ContentiaBackend.getMediaPage()', () => {
   let mockAssetsRepo: ReturnType<typeof makeMockAssetsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).assetsRepository = mockAssetsRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.assetsRepository = mockAssetsRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   // Same storage-space rule as getMedia: the paginated surface lists where
@@ -2359,12 +2394,12 @@ describe('ContentiaBackend.getMediaPage()', () => {
 
   it('lists from the root of an assets store rooted at the media folder', async () => {
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    const flat: any = new ContentiaBackend(
+    const flat = new ContentiaBackend(
       makeConfig({ backend: { ...makeConfig().backend, assets_folder: '' } }),
-    );
+    ) as unknown as TestBackend;
     flat.assetsRepository = mockAssetsRepo;
     flat.tokenPromise = () => Promise.resolve('fake-token');
     mockAssetsRepo.listResources.mockReturnValue(ContentiaStream.succeedMany([], { pagination: {} }));
@@ -2383,11 +2418,11 @@ describe('ContentiaBackend.getMediaPage()', () => {
     const folder = { key: 'assets/uploads/subfolder', type: 'folder', content: {} };
     const asset = { key: 'assets/uploads/image.png', type: 'asset', content: { size: 500 } };
     mockAssetsRepo.listResources.mockReturnValue(
-      ContentiaStream.succeedMany([folder as any, asset as any], { pagination: {} }),
+      ContentiaStream.succeedMany([folder, asset], { pagination: {} }),
     );
     mockAssetsRepo.getUrls.mockReturnValue(
       ContentiaStream.succeedMany(
-        [{ key: 'assets/uploads/image.png', url: 'https://cdn.example.com/image.png' }] as any,
+        [{ key: 'assets/uploads/image.png', url: 'https://cdn.example.com/image.png' }],
         {
           total: 1,
         },
@@ -2405,11 +2440,11 @@ describe('ContentiaBackend.getMediaPage()', () => {
     const folder = { key: 'assets/uploads/subfolder', type: 'folder', content: {} };
     const asset = { key: 'assets/uploads/image.png', type: 'asset', content: { size: 500 } };
     mockAssetsRepo.listResources.mockReturnValue(
-      ContentiaStream.succeedMany([folder as any, asset as any], { pagination: {} }),
+      ContentiaStream.succeedMany([folder, asset], { pagination: {} }),
     );
     mockAssetsRepo.getUrls.mockReturnValue(
       ContentiaStream.succeedMany(
-        [{ key: 'assets/uploads/image.png', url: 'https://cdn.example.com/image.png' }] as any,
+        [{ key: 'assets/uploads/image.png', url: 'https://cdn.example.com/image.png' }],
         {
           total: 1,
         },
@@ -2436,17 +2471,17 @@ describe('ContentiaBackend.getMediaPage()', () => {
 
 describe('ContentiaBackend.getMediaDisplayURL()', () => {
   let mockAssetsRepo: ReturnType<typeof makeMockAssetsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).assetsRepository = mockAssetsRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.assetsRepository = mockAssetsRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('returns string DisplayURL unchanged', async () => {
@@ -2459,10 +2494,10 @@ describe('ContentiaBackend.getMediaDisplayURL()', () => {
     const asset = { key: 'image.png', content: { size: 100 } };
     mockAssetsRepo.getAsset.mockReturnValue(succeed(asset));
     mockAssetsRepo.getMetadata.mockReturnValue(
-      ContentiaStream.succeedMany([{ metadata: { mimeType: 'image/png' } }] as any, { total: 1 }),
+      ContentiaStream.succeedMany([{ metadata: { mimeType: 'image/png' } }], { total: 1 }),
     );
     mockAssetsRepo.getUrls.mockReturnValue(
-      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/image.png' }] as any, { total: 1 }),
+      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/image.png' }], { total: 1 }),
     );
 
     const displayURL = { id: 'image.png', path: 'image.png' };
@@ -2478,27 +2513,27 @@ describe('ContentiaBackend.getMediaDisplayURL()', () => {
 
 describe('ContentiaBackend.getMediaFile()', () => {
   let mockAssetsRepo: ReturnType<typeof makeMockAssetsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).assetsRepository = mockAssetsRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.assetsRepository = mockAssetsRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   it('returns correct ImplementationMediaFile shape', async () => {
     const asset = { key: 'photo.jpg', content: { size: 2048 } };
     mockAssetsRepo.getAsset.mockReturnValue(succeed(asset));
     mockAssetsRepo.getMetadata.mockReturnValue(
-      ContentiaStream.succeedMany([{ metadata: { mimeType: 'image/jpeg' } }] as any, { total: 1 }),
+      ContentiaStream.succeedMany([{ metadata: { mimeType: 'image/jpeg' } }], { total: 1 }),
     );
     mockAssetsRepo.getUrls.mockReturnValue(
-      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/photo.jpg' }] as any, { total: 1 }),
+      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/photo.jpg' }], { total: 1 }),
     );
 
     const result = await backend.getMediaFile('photo.jpg');
@@ -2514,8 +2549,8 @@ describe('ContentiaBackend.getMediaFile()', () => {
       url: 'https://cdn.example.com/photo.jpg',
     });
     expect(result.file).toBeInstanceOf(File);
-    expect(result.file.name).toBe('photo.jpg');
-    expect(result.file.type).toBe('image/jpeg');
+    expect(result.file?.name).toBe('photo.jpg');
+    expect(result.file?.type).toBe('image/jpeg');
   });
 
   it.each([
@@ -2535,19 +2570,19 @@ describe('ContentiaBackend.getMediaFile()', () => {
         backend: { ...makeConfig().backend, ...(assetsFolder === undefined ? {} : { assets_folder: assetsFolder }) },
       });
       const ContentiaBackend = createContentiaBackend({
-        getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-        getAssetsRepository: () => mockAssetsRepo as any,
+        getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+        getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
       });
-      const localBackend = new ContentiaBackend(cfg) as any;
+      const localBackend = new ContentiaBackend(cfg) as unknown as TestBackend;
       localBackend.assetsRepository = mockAssetsRepo;
       localBackend.tokenPromise = () => Promise.resolve('fake-token');
 
       mockAssetsRepo.getAsset.mockReturnValue(succeed({ key, content: { size: 512 } }));
       mockAssetsRepo.getMetadata.mockReturnValue(
-        ContentiaStream.succeedMany([{ metadata: { mimeType: 'image/jpeg' } }] as any, { total: 1 }),
+        ContentiaStream.succeedMany([{ metadata: { mimeType: 'image/jpeg' } }], { total: 1 }),
       );
       mockAssetsRepo.getUrls.mockReturnValue(
-        ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/photo.jpg' }] as any, { total: 1 }),
+        ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/photo.jpg' }], { total: 1 }),
       );
 
       await localBackend.getMediaFile(path);
@@ -2571,17 +2606,17 @@ describe('ContentiaBackend.getMediaFile()', () => {
 
 describe('ContentiaBackend.persistMedia()', () => {
   let mockAssetsRepo: ReturnType<typeof makeMockAssetsRepository>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     mockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
-    (backend as any).assetsRepository = mockAssetsRepo;
-    (backend as any).tokenPromise = () => Promise.resolve('fake-token');
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
+    backend.assetsRepository = mockAssetsRepo;
+    backend.tokenPromise = () => Promise.resolve('fake-token');
   });
 
   function makeAssetProxy(overrides: Record<string, unknown> = {}) {
@@ -2596,7 +2631,7 @@ describe('ContentiaBackend.persistMedia()', () => {
   it('throws APIError when fileObj is absent', async () => {
     const proxy = { path: 'assets/uploads/photo.jpg', fileObj: undefined };
     await expect(
-      backend.persistMedia(proxy as any, {}),
+      backend.persistMedia(proxy, {}),
     ).rejects.toMatchObject({ name: API_ERROR, status: 400 });
   });
 
@@ -2604,11 +2639,11 @@ describe('ContentiaBackend.persistMedia()', () => {
     const newAsset = { key: 'assets/uploads/photo.jpg', content: { size: 13 } };
     mockAssetsRepo.createAsset.mockReturnValue(succeed(newAsset));
     mockAssetsRepo.getUrls.mockReturnValue(
-      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/photo.jpg' }] as any, { total: 1 }),
+      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/photo.jpg' }], { total: 1 }),
     );
 
     const proxy = makeAssetProxy();
-    const result = await backend.persistMedia(proxy as any, {});
+    const result = await backend.persistMedia(proxy, {});
 
     expect(mockAssetsRepo.createAsset).toHaveBeenCalledWith(
       expect.objectContaining({ key: 'assets/uploads/photo.jpg' }),
@@ -2624,20 +2659,20 @@ describe('ContentiaBackend.persistMedia()', () => {
 
   it('stores the bare file name in an assets store rooted at the media folder', async () => {
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    const flat: any = new ContentiaBackend(
+    const flat = new ContentiaBackend(
       makeConfig({ backend: { ...makeConfig().backend, assets_folder: '' } }),
-    );
+    ) as unknown as TestBackend;
     flat.assetsRepository = mockAssetsRepo;
     flat.tokenPromise = () => Promise.resolve('fake-token');
     mockAssetsRepo.createAsset.mockReturnValue(succeed({ key: 'photo.jpg', content: { size: 13 } }));
     mockAssetsRepo.getUrls.mockReturnValue(
-      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/photo.jpg' }] as any, { total: 1 }),
+      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/photo.jpg' }], { total: 1 }),
     );
 
-    const result = await flat.persistMedia(makeAssetProxy() as any, {});
+    const result = await flat.persistMedia(makeAssetProxy(), {});
 
     expect(mockAssetsRepo.createAsset).toHaveBeenCalledWith(expect.objectContaining({ key: 'photo.jpg' }));
     // Stored flat under the bare filename, but reported back under the
@@ -2649,12 +2684,12 @@ describe('ContentiaBackend.persistMedia()', () => {
     const newAsset = { key: 'photo.jpg', content: { size: 13 } };
     mockAssetsRepo.createAsset.mockReturnValue(succeed(newAsset));
     mockAssetsRepo.getUrls.mockReturnValue(
-      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/photo.jpg' }] as any, { total: 1 }),
+      ContentiaStream.succeedMany([{ url: 'https://cdn.example.com/photo.jpg' }], { total: 1 }),
     );
 
     const fileBlob = new File(['file content'], 'photo.jpg', { type: 'image/jpeg' });
     const proxy = makeAssetProxy({ fileObj: fileBlob });
-    const result = await backend.persistMedia(proxy as any, {});
+    const result = await backend.persistMedia(proxy, {});
 
     expect(result.file).toBe(fileBlob);
     expect(result.size).toBe(fileBlob.size);
@@ -2664,7 +2699,7 @@ describe('ContentiaBackend.persistMedia()', () => {
     mockAssetsRepo.createAsset.mockReturnValue(fail({ message: 'storage error', code: 'INTERNAL' }));
 
     await expect(
-      backend.persistMedia(makeAssetProxy() as any, {}),
+      backend.persistMedia(makeAssetProxy(), {}),
     ).rejects.toMatchObject({ name: API_ERROR });
   });
 });
@@ -2696,25 +2731,25 @@ function makeSessionStorageMock() {
 describe('ContentiaBackend.authenticate()', () => {
   let mockDocRepo: ReturnType<typeof makeMockDocumentsRepository>;
   let mockAssetsRepo: ReturnType<typeof makeMockAssetsRepository>;
-  let backend: any;
+  let backend: TestBackend;
   let sessionStorageMock: ReturnType<typeof makeSessionStorageMock>;
 
   beforeEach(() => {
     sessionStorageMock = makeSessionStorageMock();
-    (globalThis as any).sessionStorage = sessionStorageMock;
+    Reflect.set(globalThis, 'sessionStorage', sessionStorageMock);
 
     mockDocRepo = makeMockDocumentsRepository();
     mockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    backend = new ContentiaBackend(makeConfig());
+    backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
     vi.mocked(unsentRequest.fetchWithTimeout).mockReset();
   });
 
   afterEach(() => {
-    delete (globalThis as any).sessionStorage;
+    Reflect.deleteProperty(globalThis, 'sessionStorage');
   });
 
   it('success: valid token + ok /session response → returns User with correct shape', async () => {
@@ -2731,7 +2766,7 @@ describe('ContentiaBackend.authenticate()', () => {
             },
           },
         }),
-    } as any);
+    } as unknown as Response);
 
     const user = await backend.authenticate({ token: 'valid-token-abc' });
 
@@ -2747,7 +2782,7 @@ describe('ContentiaBackend.authenticate()', () => {
     vi.mocked(unsentRequest.fetchWithTimeout).mockResolvedValue({
       ok: true,
       json: () => Promise.resolve({ data: { attributes: { name: 'Alice', email: 'alice@example.com' } } }),
-    } as any);
+    } as unknown as Response);
 
     // Before auth: getDocumentsRepo() and getAssetsRepo() throw
     expect(() => backend.getDocumentsRepo()).toThrow();
@@ -2773,7 +2808,7 @@ describe('ContentiaBackend.authenticate()', () => {
             },
           },
         }),
-    } as any);
+    } as unknown as Response);
 
     const user = await backend.authenticate({ token: 'valid-token-abc' });
 
@@ -2784,7 +2819,7 @@ describe('ContentiaBackend.authenticate()', () => {
     vi.mocked(unsentRequest.fetchWithTimeout).mockResolvedValue({
       ok: true,
       json: () => Promise.resolve({ data: { attributes: { name: 'Alice', email: 'alice@example.com' } } }),
-    } as any);
+    } as unknown as Response);
 
     await backend.authenticate({ token: 'my-token-xyz' });
 
@@ -2795,7 +2830,7 @@ describe('ContentiaBackend.authenticate()', () => {
     vi.mocked(unsentRequest.fetchWithTimeout).mockResolvedValue({
       ok: true,
       json: () => Promise.resolve({ data: { attributes: { name: 'Alice', email: 'alice@example.com' } } }),
-    } as any);
+    } as unknown as Response);
 
     await backend.authenticate({ token: 'stored-token' });
 
@@ -2807,7 +2842,7 @@ describe('ContentiaBackend.authenticate()', () => {
     vi.mocked(unsentRequest.fetchWithTimeout).mockResolvedValue({
       ok: false,
       text: () => Promise.resolve('Unauthorized'),
-    } as any);
+    } as unknown as Response);
 
     await expect(backend.authenticate({ token: 'bad-token' })).rejects.toMatchObject({
       name: API_ERROR,
@@ -2821,14 +2856,14 @@ describe('ContentiaBackend.authenticate()', () => {
     vi.mocked(unsentRequest.fetchWithTimeout).mockResolvedValue({
       ok: false,
       text: () => Promise.resolve('Unauthorized'),
-    } as any);
+    } as unknown as Response);
 
     await expect(backend.authenticate({ token: 'bad-token' })).rejects.toBeDefined();
     expect(sessionStorageMock.getItem('contentia_access_token')).toBeNull();
   });
 
   it('throws AccessTokenError when credentials has no token', async () => {
-    await expect(backend.authenticate({} as any)).rejects.toMatchObject({
+    await expect(backend.authenticate({} as CmsCredentials)).rejects.toMatchObject({
       name: ACCESS_TOKEN_ERROR,
     });
   });
@@ -2847,8 +2882,8 @@ describe('ContentiaBackend.authenticate() acceptRoles enforcement', () => {
     mockDocRepo = makeMockDocumentsRepository();
     mockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
     return new ContentiaBackend(makeConfig({
       backend: {
@@ -2857,17 +2892,17 @@ describe('ContentiaBackend.authenticate() acceptRoles enforcement', () => {
         api_root: '',
         acceptRoles,
       },
-    })) as any;
+    })) as unknown as TestBackend;
   }
 
   beforeEach(() => {
     sessionStorageMock = makeSessionStorageMock();
-    (globalThis as any).sessionStorage = sessionStorageMock;
+    Reflect.set(globalThis, 'sessionStorage', sessionStorageMock);
     vi.mocked(unsentRequest.fetchWithTimeout).mockReset();
   });
 
   afterEach(() => {
-    delete (globalThis as any).sessionStorage;
+    Reflect.deleteProperty(globalThis, 'sessionStorage');
   });
 
   it('denies access when the session role is not in acceptRoles', async () => {
@@ -2885,7 +2920,7 @@ describe('ContentiaBackend.authenticate() acceptRoles enforcement', () => {
             },
           },
         }),
-    } as any);
+    } as unknown as Response);
 
     await expect(backend.authenticate({ token: 'valid-token-abc' })).rejects.toMatchObject({
       name: API_ERROR,
@@ -2913,7 +2948,7 @@ describe('ContentiaBackend.authenticate() acceptRoles enforcement', () => {
             },
           },
         }),
-    } as any);
+    } as unknown as Response);
 
     await expect(backend.authenticate({ token: 'valid-token-abc' })).rejects.toMatchObject({
       name: API_ERROR,
@@ -2936,7 +2971,7 @@ describe('ContentiaBackend.authenticate() acceptRoles enforcement', () => {
             },
           },
         }),
-    } as any);
+    } as unknown as Response);
 
     const user = await backend.authenticate({ token: 'valid-token-abc' });
 
@@ -2949,10 +2984,10 @@ describe('ContentiaBackend.authenticate() acceptRoles enforcement', () => {
     mockDocRepo = makeMockDocumentsRepository();
     mockAssetsRepo = makeMockAssetsRepository();
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
 
     vi.mocked(unsentRequest.fetchWithTimeout).mockResolvedValue({
       ok: true,
@@ -2962,7 +2997,7 @@ describe('ContentiaBackend.authenticate() acceptRoles enforcement', () => {
             attributes: { name: 'Anyone', email: 'anyone@example.com', role: 'anything' },
           },
         }),
-    } as any);
+    } as unknown as Response);
 
     const user = await backend.authenticate({ token: 'valid-token-abc' });
     expect(user).toMatchObject({ name: 'Anyone', role: 'anything' });
@@ -2990,7 +3025,7 @@ describe('ContentiaBackend.authenticate() acceptRoles enforcement', () => {
             },
           },
         }),
-    } as any);
+    } as unknown as Response);
 
     const user = await backend.authenticate({ token: 'valid-token-abc' });
 
@@ -3015,11 +3050,11 @@ describe('ContentiaBackend.restoreUser()', () => {
       Promise.resolve({
         data: { attributes: { name: 'Alice', email: 'alice@example.com' } },
       }),
-  } as any;
+  } as unknown as Response;
 
   beforeEach(() => {
     sessionStorageMock = makeSessionStorageMock();
-    (globalThis as any).sessionStorage = sessionStorageMock;
+    Reflect.set(globalThis, 'sessionStorage', sessionStorageMock);
 
     mockDocRepo = makeMockDocumentsRepository();
     mockAssetsRepo = makeMockAssetsRepository();
@@ -3027,15 +3062,15 @@ describe('ContentiaBackend.restoreUser()', () => {
   });
 
   afterEach(() => {
-    delete (globalThis as any).sessionStorage;
+    Reflect.deleteProperty(globalThis, 'sessionStorage');
   });
 
   it('with devToken: skips sessionStorage and delegates to authenticate()', async () => {
     vi.mocked(unsentRequest.fetchWithTimeout).mockResolvedValue(okSessionResponse);
 
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
     const backend = new ContentiaBackend(
       makeConfig({
@@ -3046,7 +3081,7 @@ describe('ContentiaBackend.restoreUser()', () => {
           dev_token: 'dev-secret-token',
         },
       }),
-    ) as any;
+    ) as unknown as TestBackend;
 
     const user = await backend.restoreUser();
 
@@ -3059,8 +3094,8 @@ describe('ContentiaBackend.restoreUser()', () => {
     vi.mocked(unsentRequest.fetchWithTimeout).mockResolvedValue(okSessionResponse);
 
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
     const backend = new ContentiaBackend(
       makeConfig({
@@ -3071,7 +3106,7 @@ describe('ContentiaBackend.restoreUser()', () => {
           dev_token: 'dev-secret-token',
         },
       }),
-    ) as any;
+    ) as unknown as TestBackend;
 
     const user = await backend.restoreUser();
 
@@ -3082,10 +3117,10 @@ describe('ContentiaBackend.restoreUser()', () => {
 
   it('with no stored token and no devToken: rejects with AccessTokenError', async () => {
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
 
     await expect(backend.restoreUser()).rejects.toMatchObject({
       name: ACCESS_TOKEN_ERROR,
@@ -3097,10 +3132,10 @@ describe('ContentiaBackend.restoreUser()', () => {
     vi.mocked(unsentRequest.fetchWithTimeout).mockResolvedValue(okSessionResponse);
 
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => mockAssetsRepo as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => mockAssetsRepo as unknown as AssetsRepository,
     });
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
 
     const user = await backend.restoreUser();
 
@@ -3127,7 +3162,7 @@ describe('ContentiaBackend api_root resolution', () => {
           api_root: '/api',
         },
       }),
-    ) as any;
+    ) as unknown as TestBackend;
 
     expect(backend.apiUrl).toBe('https://api.example.com/api');
   });
@@ -3142,7 +3177,7 @@ describe('ContentiaBackend api_root resolution', () => {
           api_url: '/legacy-api',
         },
       }),
-    ) as any;
+    ) as unknown as TestBackend;
 
     expect(backend.apiUrl).toBe('https://api.example.com');
   });
@@ -3165,7 +3200,7 @@ describe('ContentiaBackend custom repository factories receive apiUrl as baseUrl
       Promise.resolve({
         data: { attributes: { name: 'Alice', email: 'alice@example.com' } },
       }),
-  } as any;
+  } as unknown as Response;
 
   beforeEach(() => {
     vi.mocked(unsentRequest.fetchWithTimeout).mockReset();
@@ -3180,15 +3215,15 @@ describe('ContentiaBackend custom repository factories receive apiUrl as baseUrl
       documentsApiBaseUrl: 'https://documents-override.example.com',
       getDocumentsRepository: opts => {
         receivedOptions.push(opts);
-        return mockDocRepo as any;
+        return mockDocRepo as unknown as DocumentsRepository;
       },
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
     const backend = new ContentiaBackend(
       makeConfig({
         backend: { name: 'contentia', base_url: 'https://api.example.com', api_root: '/api' },
       }),
-    ) as any;
+    ) as unknown as TestBackend;
 
     await backend.authenticate({ token: 'fake-token' });
 
@@ -3204,17 +3239,17 @@ describe('ContentiaBackend custom repository factories receive apiUrl as baseUrl
 
     const ContentiaBackend = createContentiaBackend({
       assetsApiBaseUrl: 'https://assets-override.example.com',
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
       getAssetsRepository: opts => {
         receivedOptions.push(opts);
-        return mockAssetsRepo as any;
+        return mockAssetsRepo as unknown as AssetsRepository;
       },
     });
     const backend = new ContentiaBackend(
       makeConfig({
         backend: { name: 'contentia', base_url: 'https://api.example.com', api_root: '/api' },
       }),
-    ) as any;
+    ) as unknown as TestBackend;
 
     await backend.authenticate({ token: 'fake-token' });
 
@@ -3232,10 +3267,10 @@ describe('ContentiaBackend content sync', () => {
   function makeSyncBackend(repoOverrides: Record<string, unknown>) {
     const mockDocRepo = { ...makeMockDocumentsRepository(), ...repoOverrides };
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => mockDocRepo as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => mockDocRepo as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
-    const backend = new ContentiaBackend(makeConfig()) as any;
+    const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
     backend.documentsRepository = mockDocRepo;
     backend.tokenPromise = () => Promise.resolve('fake-token');
     return { backend, mockDocRepo };
@@ -3251,7 +3286,7 @@ describe('ContentiaBackend content sync', () => {
       getSyncToken: vi.fn(() => succeed('sync-1')),
     });
     await expect(backend.getSyncToken()).resolves.toBeNull();
-    expect((mockDocRepo as any).getSyncToken).not.toHaveBeenCalled();
+    expect((mockDocRepo as unknown as DocumentsRepository).getSyncToken).not.toHaveBeenCalled();
   });
 
   it('getSyncToken() returns null when the capability probe fails', async () => {
@@ -3260,7 +3295,7 @@ describe('ContentiaBackend content sync', () => {
       getSyncToken: vi.fn(() => succeed('sync-1')),
     });
     await expect(backend.getSyncToken()).resolves.toBeNull();
-    expect((mockDocRepo as any).getSyncToken).not.toHaveBeenCalled();
+    expect((mockDocRepo as unknown as DocumentsRepository).getSyncToken).not.toHaveBeenCalled();
   });
 
   it('getSyncToken() returns the token when the capability is advertised', async () => {
@@ -3331,7 +3366,7 @@ describe('ContentiaBackend content sync', () => {
 
   it('threads the record version into published entry file ids', async () => {
     const { backend, mockDocRepo } = makeSyncBackend({});
-    (mockDocRepo as any).getDocument.mockReturnValue(
+    mockDocRepo.getDocument.mockReturnValue(
       succeed({ key: 'articles/hello', content: { title: 'Hi' }, type: 'published', version: 'v7' }),
     );
 
@@ -3351,7 +3386,7 @@ describe('ContentiaBackend content sync', () => {
 
 describe('ContentiaBackend token refresh', () => {
   let sessionStorageMock: ReturnType<typeof makeSessionStorageMock>;
-  let backend: any;
+  let backend: TestBackend;
   let now: number;
   let nowSpy: ReturnType<typeof vi.spyOn>;
   let onSessionExpired: ReturnType<typeof vi.fn>;
@@ -3362,16 +3397,16 @@ describe('ContentiaBackend token refresh', () => {
       Promise.resolve({
         data: { attributes: { name: 'Alice', email: 'alice@example.com' } },
       }),
-  } as any;
+  } as unknown as Response;
 
   function tokenEndpointResponse(body: Record<string, unknown>) {
-    return { ok: true, json: () => Promise.resolve(body) } as any;
+    return { ok: true, json: () => Promise.resolve(body) } as unknown as Response;
   }
 
   /** Routes /session vs the token endpoint; records token-endpoint calls. */
-  function routeFetch(tokenHandler: () => Promise<any> | any) {
-    const tokenCalls: Array<{ url: string, opts: any }> = [];
-    vi.mocked(unsentRequest.fetchWithTimeout).mockImplementation(async (url: any, opts?: any) => {
+  function routeFetch(tokenHandler: () => Promise<Response> | Response) {
+    const tokenCalls: Array<{ url: string, opts: RequestInit | undefined }> = [];
+    vi.mocked(unsentRequest.fetchWithTimeout).mockImplementation(async (url, opts) => {
       const u = String(url);
       if (u.includes('/oauth2/token')) {
         tokenCalls.push({ url: u, opts });
@@ -3385,13 +3420,13 @@ describe('ContentiaBackend token refresh', () => {
 
   beforeEach(() => {
     sessionStorageMock = makeSessionStorageMock();
-    (globalThis as any).sessionStorage = sessionStorageMock;
+    Reflect.set(globalThis, 'sessionStorage', sessionStorageMock);
     now = 1_000_000_000;
-    nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now) as any;
+    nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
 
     const ContentiaBackend = createContentiaBackend({
-      getDocumentsRepository: () => makeMockDocumentsRepository() as any,
-      getAssetsRepository: () => makeMockAssetsRepository() as any,
+      getDocumentsRepository: () => makeMockDocumentsRepository() as unknown as DocumentsRepository,
+      getAssetsRepository: () => makeMockAssetsRepository() as unknown as AssetsRepository,
     });
     onSessionExpired = vi.fn();
     backend = new ContentiaBackend(
@@ -3406,13 +3441,13 @@ describe('ContentiaBackend token refresh', () => {
       }),
       // Core's Backend wrapper passes this via ImplementationInitOptions.
       { onSessionExpired },
-    );
+    ) as unknown as TestBackend;
     vi.mocked(unsentRequest.fetchWithTimeout).mockReset();
   });
 
   afterEach(() => {
     nowSpy.mockRestore();
-    delete (globalThis as any).sessionStorage;
+    Reflect.deleteProperty(globalThis, 'sessionStorage');
   });
 
   it('authenticate() persists the refresh token and expiry for restoreUser', async () => {
@@ -3445,7 +3480,7 @@ describe('ContentiaBackend token refresh', () => {
 
     await expect(backend.getToken()).resolves.toBe('t2');
     expect(tokenCalls).toHaveLength(1);
-    const body = String(tokenCalls[0].opts.body);
+    const body = String(tokenCalls[0]?.opts?.body);
     expect(body).toContain('grant_type=refresh_token');
     expect(body).toContain('refresh_token=r1');
     expect(body).toContain('client_id=decap-cms');
@@ -3454,7 +3489,7 @@ describe('ContentiaBackend token refresh', () => {
   });
 
   it('concurrent getToken() calls share a single in-flight refresh (server rotates the pair)', async () => {
-    let resolveToken!: (v: any) => void;
+    let resolveToken!: (v: Response) => void;
     const tokenCalls = routeFetch(() =>
       new Promise(resolve => {
         resolveToken = resolve;
@@ -3474,7 +3509,7 @@ describe('ContentiaBackend token refresh', () => {
   });
 
   it('a dead refresh grant (400) clears the session and reports onSessionExpired', async () => {
-    routeFetch(() => ({ ok: false, status: 400 }) as any);
+    routeFetch(() => ({ ok: false, status: 400 }) as Response);
     await backend.authenticate({ token: 't1', refresh_token: 'r1', expires_in: 3600 });
 
     now += 3600_000;
@@ -3487,7 +3522,7 @@ describe('ContentiaBackend token refresh', () => {
   });
 
   it('a transient refresh failure (500) keeps the stored pair so a later call can retry', async () => {
-    routeFetch(() => ({ ok: false, status: 500 }) as any);
+    routeFetch(() => ({ ok: false, status: 500 }) as Response);
     await backend.authenticate({ token: 't1', refresh_token: 'r1', expires_in: 3600 });
 
     now += 3600_000;
@@ -3518,13 +3553,13 @@ describe('ContentiaBackend token refresh', () => {
     sessionStorageMock.setItem('contentia_token_expires_at', String(now - 1000));
 
     const sessionAuthHeaders: string[] = [];
-    vi.mocked(unsentRequest.fetchWithTimeout).mockImplementation(async (url: any, opts?: any) => {
+    vi.mocked(unsentRequest.fetchWithTimeout).mockImplementation(async (url, opts) => {
       const u = String(url);
       if (u.includes('/oauth2/token')) {
         return tokenEndpointResponse({ access_token: 't2', refresh_token: 'r2', expires_in: 3600 });
       }
       if (u.includes('/session')) {
-        sessionAuthHeaders.push(opts?.headers?.Authorization);
+        sessionAuthHeaders.push(new Headers(opts?.headers).get('Authorization') ?? '');
         return okSessionResponse;
       }
       throw new Error(`Unexpected fetch: ${u}`);

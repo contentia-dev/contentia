@@ -12,6 +12,8 @@
  * load under plain Node.
  */
 
+import type { BackendImplementation } from '@laikacms/decap-cms/lib/backend';
+import type { CmsConfig } from '@laikacms/decap-cms/lib/util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { API_ERROR, ACCESS_TOKEN_ERROR } = vi.hoisted(() => ({
@@ -51,6 +53,8 @@ vi.mock('@laikacms/decap-cms/ui-default', () => ({}));
 
 import createContentiaBackend from './contentia-backend.js';
 
+type TestBackend = Required<BackendImplementation> & { tokenPromise: () => Promise<string> };
+
 const PATH = 'posts/hello';
 const OWNER = { id: 'alice@example.com', name: 'Alice' };
 const LOCK_URL = `https://api.example.com/locks/${encodeURIComponent(PATH)}`;
@@ -60,12 +64,12 @@ function makeConfig() {
     media_folder: 'assets/uploads',
     backend: { name: 'contentia', base_url: 'https://api.example.com', api_root: '' },
     collections: [],
-  } as any;
+  } as unknown as CmsConfig;
 }
 
 function makeBackend() {
   const ContentiaBackend = createContentiaBackend();
-  const backend = new ContentiaBackend(makeConfig()) as any;
+  const backend = new ContentiaBackend(makeConfig()) as unknown as TestBackend;
   backend.tokenPromise = () => Promise.resolve('fake-token');
   return backend;
 }
@@ -85,7 +89,7 @@ const jsonResponse = (status: number, body: unknown) =>
 
 describe('contentia backend entry locking', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
-  let backend: any;
+  let backend: TestBackend;
 
   beforeEach(() => {
     fetchMock = vi.fn();
@@ -140,7 +144,7 @@ describe('contentia backend entry locking', () => {
 
       const lock = await backend.acquireEntryLock(PATH, OWNER);
 
-      expect(lock.path).toBe(PATH);
+      expect(lock?.path).toBe(PATH);
       expect(fetchMock).toHaveBeenCalledWith(
         LOCK_URL,
         expect.objectContaining({

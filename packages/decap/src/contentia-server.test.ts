@@ -15,6 +15,8 @@ import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import type { BackendImplementation } from '@laikacms/decap-cms/lib/backend';
+import type { CmsConfig } from '@laikacms/decap-cms/lib/util';
 import type { AssetsRepository } from 'contentia/assets';
 import { CatalogAssetsRepository } from 'contentia/assets/catalog';
 import { assetsContractRegistry } from 'contentia/assets/testing';
@@ -61,6 +63,13 @@ vi.mock('@laikacms/decap-cms/ui-default', () => ({}));
 
 import createContentiaBackend from './contentia-backend.js';
 
+type TestBackend = Omit<Required<BackendImplementation>, 'restoreUser' | 'persistEntry' | 'persistMedia'> & {
+  restoreUser: () => ReturnType<BackendImplementation['restoreUser']>,
+  persistEntry: (entry: unknown, options: unknown) => ReturnType<BackendImplementation['persistEntry']>,
+  persistMedia: (file: unknown, options: unknown) => ReturnType<BackendImplementation['persistMedia']>,
+  getDocumentsRepo: () => unknown,
+};
+
 const DEV_TOKEN = 'integration-dev-token';
 const EDITOR = { id: 'editor', email: 'editor@example.com', name: 'Editor' };
 
@@ -98,12 +107,12 @@ const png = () => new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'logo.png
 describe('ContentiaBackend against createEmbeddedContentia', () => {
   let contentDir: string;
   let fetchSpy: ReturnType<typeof vi.fn>;
-  let backend: any;
+  let backend: TestBackend;
   const warnings: unknown[] = [];
 
   const newBackend = async () => {
     const ContentiaBackend = createContentiaBackend({ onWarning: error => warnings.push(error) });
-    const instance = new ContentiaBackend(decapConfig as any) as any;
+    const instance = new ContentiaBackend(decapConfig as unknown as CmsConfig) as unknown as TestBackend;
     await instance.restoreUser();
     return instance;
   };
@@ -145,7 +154,9 @@ describe('ContentiaBackend against createEmbeddedContentia', () => {
     // Without dev_token, which would otherwise stand in for any token handed in.
     const { dev_token: _devToken, ...oauthBackend } = decapConfig.backend;
     const ContentiaBackend = createContentiaBackend();
-    const stranger = new ContentiaBackend({ ...decapConfig, backend: oauthBackend } as any) as any;
+    const stranger = new ContentiaBackend(
+      { ...decapConfig, backend: oauthBackend } as unknown as CmsConfig,
+    ) as unknown as TestBackend;
     vi.spyOn(console, 'error').mockImplementation(() => {});
 
     await expect(stranger.authenticate({ token: 'wrong-token' })).rejects.toMatchObject({ status: 401 });
@@ -166,7 +177,7 @@ describe('ContentiaBackend against createEmbeddedContentia', () => {
     );
 
     const listed = await backend.entriesByFolder('posts', 'json', 1);
-    expect(listed.map((entry: any) => entry.file.path)).toEqual(['posts/hello']);
+    expect(listed.map(entry => entry.file.path)).toEqual(['posts/hello']);
 
     // On update Decap hands back the path it read, which has no extension.
     await backend.persistEntry(
@@ -200,11 +211,11 @@ describe('ContentiaBackend against createEmbeddedContentia', () => {
     ]);
 
     const media = await backend.getMedia();
-    expect(media.map((file: any) => [file.id, file.path])).toEqual([['uploads/logo.png', 'uploads/logo.png']]);
+    expect(media.map(file => [file.id, file.path])).toEqual([['uploads/logo.png', 'uploads/logo.png']]);
 
     const file = await (await newBackend()).getMediaFile('uploads/logo.png');
     expect(file).toMatchObject({ id: 'uploads/logo.png', path: 'uploads/logo.png' });
-    expect(file.file.type).toBe('image/png');
+    expect(file.file?.type).toBe('image/png');
 
     await backend.deleteFiles(['uploads/logo.png'], 'Delete logo');
     expect(await backend.getMedia()).toEqual([]);
@@ -230,13 +241,16 @@ describe('ContentiaBackend against createEmbeddedContentia', () => {
 describe('ContentiaBackend against the Decap guide server', () => {
   let contentDir: string;
   let assets: AssetsRepository;
-  let backend: any;
+  let backend: TestBackend;
 
   const newBackend = async (token = DEV_TOKEN, backendSettings: Record<string, unknown> = {}) => {
     const ContentiaBackend = createContentiaBackend();
     const instance = new ContentiaBackend(
-      { ...decapConfig, backend: { ...decapConfig.backend, dev_token: token, ...backendSettings } } as any,
-    ) as any;
+      {
+        ...decapConfig,
+        backend: { ...decapConfig.backend, dev_token: token, ...backendSettings },
+      } as unknown as CmsConfig,
+    ) as unknown as TestBackend;
     await instance.restoreUser();
     return instance;
   };
@@ -285,7 +299,7 @@ describe('ContentiaBackend against the Decap guide server', () => {
       title: 'Hello',
     });
     const listed = await backend.entriesByFolder('posts', 'json', 1);
-    expect(listed.map((entry: any) => entry.file.path)).toEqual(['posts/hello']);
+    expect(listed.map(entry => entry.file.path)).toEqual(['posts/hello']);
     expect((await (await newBackend()).getEntry('posts/hello.json')).content).toMatchObject({
       data: { title: 'Hello' },
     });
@@ -295,7 +309,7 @@ describe('ContentiaBackend against the Decap guide server', () => {
     await backend.persistMedia({ path: 'uploads/logo.png', fileObj: png() }, save);
 
     expect(await assetKeys()).toEqual(['uploads/logo.png']);
-    expect((await backend.getMedia()).map((file: any) => file.path)).toEqual(['uploads/logo.png']);
+    expect((await backend.getMedia()).map(file => file.path)).toEqual(['uploads/logo.png']);
   });
 
   it('keys media by file name with assets_folder set to the bucket root', async () => {
@@ -305,7 +319,7 @@ describe('ContentiaBackend against the Decap guide server', () => {
     expect(uploaded).toMatchObject({ id: 'logo.png', name: 'logo.png', path: 'uploads/logo.png', size: 4 });
     expect(await assetKeys()).toEqual(['logo.png']);
 
-    expect((await flat.getMedia()).map((file: any) => file.path)).toEqual(['uploads/logo.png']);
+    expect((await flat.getMedia()).map(file => file.path)).toEqual(['uploads/logo.png']);
     expect(await flat.getMediaFile('uploads/logo.png')).toMatchObject({ id: 'logo.png', path: 'uploads/logo.png' });
 
     await flat.deleteFiles(['uploads/logo.png'], 'Delete logo');
@@ -361,14 +375,14 @@ describe('ContentiaBackend against the convention catalog assets repository', ()
 
   it('uploads media into media_folder, lists it, reads it back and deletes it', async () => {
     const ContentiaBackend = createContentiaBackend();
-    const backend = new ContentiaBackend(decapConfig as any) as any;
+    const backend = new ContentiaBackend(decapConfig as unknown as CmsConfig) as unknown as TestBackend;
     await backend.restoreUser();
 
     await backend.persistMedia({ path: 'uploads/logo.png', fileObj: png() }, save);
-    expect((await backend.getMedia()).map((file: any) => [file.id, file.path])).toEqual([
+    expect((await backend.getMedia()).map(file => [file.id, file.path])).toEqual([
       ['uploads/logo.png', 'uploads/logo.png'],
     ]);
-    expect((await backend.getMediaFile('uploads/logo.png')).file.type).toBe('image/png');
+    expect((await backend.getMediaFile('uploads/logo.png')).file?.type).toBe('image/png');
 
     await backend.deleteFiles(['uploads/logo.png'], 'Delete logo');
     expect(await backend.getMedia()).toEqual([]);

@@ -274,7 +274,7 @@ describe('migrateStorage', () => {
     // Seed the source so listAtomSummaries returns 'broken.md'…
     source.seed('broken.md');
     // …then make getObject throw for that key specifically
-    vi.spyOn(source, 'getObject').mockImplementation((key: string) => {
+    vi.spyOn(source, 'getObject').mockImplementation((_key: string) => {
       return ContentiaTask.fail(new Error('disk read error') as never);
     });
 

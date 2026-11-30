@@ -35,7 +35,7 @@ release, a prerelease for alpha versions.
 The checks run only on `main`, to keep Actions minutes down; `develop` relies on the hooks. To run
 them on another branch, start the workflow by hand on it (Actions → Release → Run workflow): it runs
 the checks and skips the publish. If gitleaks flags something that isn't a secret, add its
-fingerprint (printed with the finding) to `.gitleaksignore`.
+fingerprint (printed with the finding) to `.github/workflows/.gitleaksignore`.
 
 While `.changeset/pre.json` exists (pre mode), `changeset publish` publishes under the prerelease
 dist-tag (`alpha`, likewise `beta`/`rc`), so `latest` keeps pointing at the last stable release.

@@ -21,7 +21,7 @@ import {
 } from '@laikacms/decap-cms/lib/util';
 import React from 'react';
 
-import PKCEAuthenticationPage from './authentication-page.js';
+import PKCEAuthenticationPage, { type PKCEAuthPageProps } from './authentication-page.js';
 import DevAuthenticationPage from './dev-authentication-page.js';
 
 import type {
@@ -695,13 +695,13 @@ export default function createContentiaBackend(
       }
     }
 
-    authComponent(): React.ComponentType<any> {
+    authComponent(): React.ComponentType<PKCEAuthPageProps> {
       if (this.devToken) {
         const devToken = this.devToken;
         // Closure-captured dev token so the auth component doesn't need
         // its own Config plumbing — Decap renders `authComponent()` with
         // its own prop set.
-        return function DevAuthPageWithToken(props: Record<string, unknown>) {
+        return function DevAuthPageWithToken(props: PKCEAuthPageProps) {
           return React.createElement(DevAuthenticationPage, {
             ...(props as object),
             devToken,
