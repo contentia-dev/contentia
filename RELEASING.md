@@ -55,8 +55,10 @@ only it in `pnpm changeset` and release the same way; the GitHub release follows
    environment as the secret `NPM_TOKEN`. That release still gets provenance.
 3. After the first release, open each package on npmjs.com (Settings → Trusted publishing) and add
    GitHub Actions: organization `contentia-dev`, repository `contentia`, workflow `release.yml`,
-   environment `release`. Then delete the `NPM_TOKEN` secret, revoke the token, and set publishing
-   access to require two-factor authentication and disallow tokens.
+   environment `release`, with direct publishing allowed. Then delete the `NPM_TOKEN` secret, revoke
+   the token, and set publishing access to require two-factor authentication and disallow tokens.
+   The workflow does not set `NODE_AUTH_TOKEN` or ask `setup-node` to write an npm auth entry, so
+   pnpm can exchange the job's OIDC identity for a publish credential.
 
 ## Publishing from your machine
 

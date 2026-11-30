@@ -24,6 +24,9 @@ on:
 permissions:
   contents: read
 
+env:
+  DO_NOT_TRACK: '1'
+
 # One deploy at a time; a newer push supersedes an in-flight one.
 concurrency:
   group: pages

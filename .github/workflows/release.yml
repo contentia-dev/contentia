@@ -12,8 +12,7 @@ name: Release
 # branch runs the checks and skips the publish.
 #
 # npm accepts the publish through trusted publishing (OIDC), so no npm token is
-# stored anywhere. NPM_TOKEN only bridges the first release, before the
-# packages exist on npm and can be given a trusted publisher (RELEASING.md).
+# needed. See RELEASING.md for the initial package bootstrap process.
 on:
   push:
     branches: [ main ]
@@ -28,6 +27,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  DO_NOT_TRACK: '1'
   # Don't install husky's hooks: the pre-push hook would run the whole test
   # suite again on `git push --tags`. The checks job has already run it.
   HUSKY: '0'
@@ -112,17 +112,11 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
-          registry-url: https://registry.npmjs.org
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Build
         run: pnpm turbo run build --filter='./packages/*' --filter=@contentia/cli
       - name: Publish
-        env:
-          # pnpm reads PNPM_CONFIG_*, not NPM_CONFIG_*. Set explicitly so a
-          # token-authenticated publish gets provenance too.
-          PNPM_CONFIG_PROVENANCE: 'true'
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
