@@ -34,72 +34,58 @@
 One content API over any storage backend. Put your own UI or an existing admin in front of it, and
 swap storage backends without rewriting code.
 
-## Quick Start
+## Installation
 
 ```bash
-pnpm add contentia@alpha
+npm install contentia@alpha
 ```
 
-```typescript
-import { allowAll } from 'contentia/json-api';
-import { markdownSerializer } from 'contentia/serializers/markdown';
-import { buildJsonApi } from 'contentia/storage/api';
-import { FileSystemStorageRepository } from 'contentia/storage/fs';
+## Requirements
 
-const repo = new FileSystemStorageRepository('./content', { md: markdownSerializer }, 'md');
-// `allowAll` = "this surface is intentionally open". Swap it for a real policy
-// (or use `contentiaApi`) before this is reachable from an untrusted network.
-const api = buildJsonApi({ repo, authorize: allowAll });
+- Node version 24 or later, Deno, Bun, Cloudflare Workers, or a modern browser
 
-export default { fetch: api.fetch };
-```
+## Links
 
-> **⚠️ You must state a policy** — `buildJsonApi` requires an `authorize` callback; there is no
-> implicit default. It is invoked per action with the action's args + the `Request`, and returns
-> `true`/`false`/a `ContentiaError`. `allowAll` above is the explicit opt-out for a surface you know
-> is unreachable by untrusted callers. `authorize` decides _what_ a caller may do — it does not
-> authenticate them; use `contentiaApi` for built-in Bearer auth. See
-> [Getting Started](./docs/guides/getting-started.md) for both.
-
-## Cloudflare Workers
-
-```typescript
-import { allowAll } from 'contentia/json-api';
-import { markdownSerializer } from 'contentia/serializers/markdown';
-import { buildJsonApi } from 'contentia/storage/api';
-import { R2StorageRepository } from 'contentia/storage/r2';
-
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const repo = new R2StorageRepository(env.CONTENT_BUCKET, { md: markdownSerializer }, 'md');
-    return buildJsonApi({ repo, authorize: allowAll }).fetch(request);
-  },
-};
-```
+- [Website](https://contentia.dev)
 
 ## Packages
 
-This repository carries the two core packages. Some storage/asset adapters (`@contentia/aws`, …),
-`@contentia/cli`, `@contentia/git-gateway`, the `portable-text-*` mappers, and the example apps were
-moved out into their own repositories in June 2026 — see [Imports](./docs/reference/imports.md) for
-how to install each one.
+This repository publishes these npm packages separately:
 
-| Package     | Description                                                                                                                                                                               |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `contentia` | Core domain, APIs, default implementations, serializers, shared utilities (subpath exports: `contentia/storage/api`, `contentia/storage/fs`, `contentia/server/api`, `contentia/core`, …) |
+| Package                                            | Description                                                                                   |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| [`contentia`](./packages/contentia)                | Core package, contains [storage adapters](https://contentia.dev/adapters)                     |
+| [`@contentia/vite-plugin`](./packages/vite-plugin) | Vite integration                                                                              |
+| [`@contentia/astro`](./packages/astro)             | Astro loaders, live collections                                                               |
+| [`@contentia/decap`](./packages/decap)             | [Decap CMS](https://decapcms.org) backend for reading and                                     |
+| [`@contentia/cli`](./apps/cli)                     | `contentia` CLI for serving the API, local development, code generation, and data migrations. |
 
-See [docs/reference/imports.md](./docs/reference/imports.md) for every import path and its install
-command, including the packages that now live in separate repositories.
+## Providers
+
+Contentia supports local files, cloud storage, databases, Git hosts, and existing content services.
+Some commonly used options are:
+
+- [Filesystem](https://contentia.dev/adapters/fs)
+- [Cloudflare R2](https://contentia.dev/adapters/r2)
+- [S3-compatible storage](https://contentia.dev/adapters/s3)
+- [Drizzle ORM (SQL databases)](https://contentia.dev/adapters/drizzle)
+- [MongoDB](https://contentia.dev/adapters/mongodb)
+- [GitHub](https://contentia.dev/adapters/github)
+- [Contentful](https://contentia.dev/adapters/contentful)
+- [Sanity](https://contentia.dev/adapters/sanity)
+- [Notion](https://contentia.dev/adapters/notion)
+- [Cloudinary](https://contentia.dev/adapters/cloudinary)
+
+See the [full provider list](https://contentia.dev/adapters/) for every supported adapter and its
+setup instructions.
 
 ## Documentation
 
-- **[LLM-GUIDE.md](./LLM-GUIDE.md) — start here if you're an LLM/agent or want the 5-minute
-  version**
-- [Getting Started](./docs/guides/getting-started.md)
-- [Architecture](./docs/concepts/architecture.md)
-- [HTTP API](./docs/reference/json-api/index.md)
-- [API Server](./docs/guides/api-server.md): mounting, authentication, and the login server
-- [Imports](./docs/reference/imports.md)
+- [Architecture](https://contentia.dev/concepts/architecture)
+- [HTTP API](https://contentia.dev/reference/json-api/)
+- [API Server](https://contentia.dev/guides/api-server): mounting, authentication, and the login
+  server
+- [LLM-GUIDE.md](./LLM-GUIDE.md) — start here if you're an LLM/agent or want the 5-minute version
 
 ## Contributing
 
@@ -122,23 +108,14 @@ release steps.
 
 ## History
 
-Contentia predates LLMs. I started it in 2016 with the schema-to-form generator I used for client
-CMS systems. Once I could model a client's content schema with a higher-order schema, I had a
-content-model editor—a Turing-complete schema-to-form generator, if you will. That started the
-rabbit hole toward a perfectly loosely coupled CMS.
-
-I came close to releasing it roughly eight years ago, during the JAMstack era. The scale and
-maintenance of the monorepo caught up with me, together with the technical debt from all my earlier
-mistakes and bad assumptions. Trimming it further would have destroyed the mechanics that made it
-worth using.
+Contentia started as a part of [Laika CMS](https://github.com/laikacms/laikacms) in 2016. In October
+2026 Contentia became it's own project with no dependencies on Laika CMS.
 
 ### Claude
 
 Without a team or a big budget, I could not have turned these ideas into a useful library. Claude
 made that possible. It allowed me to build a large project from one mental model instead of
-splitting it across a team, which I believe has led to an amazing result. Some parts of Contentia
-may look strange at first. They have been designed, created, discarded, and rebuilt repeatedly until
-the core became truly headless, backend-agnostic, and modular.
+splitting it across a team, which I believe has led to an amazing result.
 
 Claude made it possible to revive the project and fix the assumptions that stopped the earlier
 version from shipping.
