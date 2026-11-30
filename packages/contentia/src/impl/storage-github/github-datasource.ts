@@ -1,5 +1,6 @@
 import type { createAppAuth } from '@octokit/auth-app';
 import type { Octokit } from '@octokit/rest';
+import type { ContentiaResult } from 'contentia/core';
 import {
   ConflictError,
   DirInsteadOfFile,
@@ -12,7 +13,6 @@ import {
   UpstreamUnAuthorizedError,
   VersionMismatchError,
 } from 'contentia/core';
-import type { ContentiaResult } from 'contentia/core';
 import * as Result from 'effect/Result';
 
 type GithubAppAuthOptions = {

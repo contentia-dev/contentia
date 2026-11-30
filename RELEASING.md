@@ -3,16 +3,15 @@
 The three core packages (`contentia`, `@contentia/vite-plugin`, `@contentia/astro`) are
 version-fixed via changesets and released together with `changeset publish`. Publishing MUST go
 through pnpm (never `npm publish`): pnpm resolves `catalog:` dependency ranges into the tarball, npm
-does not — `prepack` guards against this via `scripts/check-no-pnpm-catalog-deps.mjs`.
-`changeset publish` is safe here: it detects pnpm from the root `packageManager` field and runs
-`pnpm publish` per package. It also skips versions already on npm, so re-running it (or racing CI)
-is harmless.
+does not — `prepack` guards against this via `scripts/check-no-pnpm-catalog-deps.mjs`. `changeset
+publish` is safe here: it detects pnpm from the root `packageManager` field and runs `pnpm publish`
+per package. It also skips versions already on npm, so re-running it (or racing CI) is harmless.
 
 Releases are published from `main` by `.github/workflows/release.yml`, not from a laptop. Every
 package then carries npm provenance: a signed statement, in a public log, that it was built from
-that commit by that workflow. npmjs.com shows it on the package page, and users check it with
-`npm audit signatures`. The workflow authenticates with npm trusted publishing, so there is no npm
-token to leak.
+that commit by that workflow. npmjs.com shows it on the package page, and users check it with `npm
+audit signatures`. The workflow authenticates with npm trusted publishing, so there is no npm token
+to leak.
 
 Work lands on `develop`; promoting `develop` to `main` is what releases.
 
@@ -40,9 +39,8 @@ fingerprint (printed with the finding) to `.gitleaksignore`.
 
 While `.changeset/pre.json` exists (pre mode), `changeset publish` publishes under the prerelease
 dist-tag (`alpha`, likewise `beta`/`rc`), so `latest` keeps pointing at the last stable release.
-Consumers install with `npm install contentia@alpha`. Enter pre mode with
-`pnpm changeset pre enter alpha` and end it with `pnpm changeset pre exit` before versioning the
-stable release.
+Consumers install with `npm install contentia@alpha`. Enter pre mode with `pnpm changeset pre enter
+alpha` and end it with `pnpm changeset pre exit` before versioning the stable release.
 
 `@contentia/cli` is **not** part of the changeset `fixed` group: it versions independently. Select
 only it in `pnpm changeset` and release the same way; the GitHub release follows the core version.
@@ -70,10 +68,10 @@ the `prepack` guard (`scripts/check-no-pnpm-catalog-deps.mjs`) runs automaticall
 
 ## SBOM (Software Bill of Materials)
 
-The npm packages ship without an SBOM. Each consumer's tools (Dependabot, Trivy, OSV-Scanner,
-`npm sbom`) build one from their own lockfile, which covers Contentia and the dependency versions
-they actually installed. An SBOM from our lockfile would only list the versions we tested with. If
-an audit asks for one anyway, pnpm generates it:
+The npm packages ship without an SBOM. Each consumer's tools (Dependabot, Trivy, OSV-Scanner, `npm
+sbom`) build one from their own lockfile, which covers Contentia and the dependency versions they
+actually installed. An SBOM from our lockfile would only list the versions we tested with. If an
+audit asks for one anyway, pnpm generates it:
 
 ```sh
 pnpm --filter contentia sbom --sbom-format cyclonedx --prod > contentia.cdx.json

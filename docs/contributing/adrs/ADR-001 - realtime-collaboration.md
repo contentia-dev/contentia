@@ -166,9 +166,8 @@ schema change later:
 
 1. Reserve an optional `etag` field on `AtomBase` — schema-optional, always `undefined` in v1.0
    implementations — so that future implementations can populate it without a major version bump.
-2. Reserve an optional `collaborationCapability` key in the `Capabilities` schema with
-   `supported: false` as the default, so clients can feature-detect without a version negotiation
-   round trip.
+2. Reserve an optional `collaborationCapability` key in the `Capabilities` schema with `supported:
+   false` as the default, so clients can feature-detect without a version negotiation round trip.
 
 **Pros**
 
@@ -212,9 +211,9 @@ schema change later:
   Real-time collaboration is a "Planned" roadmap item, not a "v1.0" item. Introducing WebSocket
   infrastructure or a locking protocol now would delay shipping and risk destabilising the storage
   interface before it has stabilised.
-- The two future-proofing guards (reserved `etag` field,
-  `collaborationCapability: { supported: false }` in `Capabilities`) cost nothing at v1.0 and
-  prevent a breaking schema change when collaboration is implemented.
+- The two future-proofing guards (reserved `etag` field, `collaborationCapability: { supported:
+  false }` in `Capabilities`) cost nothing at v1.0 and prevent a breaking schema change when
+  collaboration is implemented.
 - If demand for concurrent editing materialises **before** v1.0 freezes (e.g. during a pilot with a
   multi-editor team), the **lowest-complexity path is pessimistic locking (Option 2)**. It requires
   no new core abstractions, no new infrastructure on any current deployment target, and can be added
@@ -253,8 +252,8 @@ schema change later:
 ### If the decision is revisited pre-v1.0 (adopt Option 2 — lock-based)
 
 - A new `StorageObjectLock` type and `_locks/` namespace convention must be defined.
-- `Capabilities` gains
-  `collaborationCapability: { supported: true, strategy: 'pessimistic-locking', ttlSeconds: number }`.
+- `Capabilities` gains `collaborationCapability: { supported: true, strategy: 'pessimistic-locking',
+  ttlSeconds: number }`.
 - `contentia-backend.ts` must call lock-acquire before rendering the edit form and lock-release on
   save/close.
 - All deployment target implementations must handle lock TTL cleanup.
@@ -268,5 +267,5 @@ schema change later:
   compaction.
 - `contentia-backend.ts` gains a Yjs provider initialization path.
 - Decap's rich-text widget is migrated from CodeMirror to Tiptap + Yjs.
-- The `Capabilities.collaborationCapability` field changes to
-  `{ supported: true, strategy: 'crdt-yjs', syncEndpoint: string }`.
+- The `Capabilities.collaborationCapability` field changes to `{ supported: true, strategy:
+  'crdt-yjs', syncEndpoint: string }`.

@@ -146,10 +146,10 @@ your project root:
 /// <reference path="./.contentia/vite-generated/types.d.ts" />
 ```
 
-Make sure your `tsconfig.json` includes it (root `*.d.ts` are included by default). Then
-`import { title } from 'contentia:doc/posts/hello'` types `title` as whatever the compiler infers
-from the actual file. For `import.meta.glob`, a per-collection union type is generated so you can
-annotate the value type (the type file is generated into git-ignored `.contentia/vite-generated/`):
+Make sure your `tsconfig.json` includes it (root `*.d.ts` are included by default). Then `import {
+title } from 'contentia:doc/posts/hello'` types `title` as whatever the compiler infers from the
+actual file. For `import.meta.glob`, a per-collection union type is generated so you can annotate
+the value type (the type file is generated into git-ignored `.contentia/vite-generated/`):
 
 ```ts
 import type { Posts } from './.contentia/vite-generated/collections/posts.js';

@@ -23,6 +23,7 @@ import type {
   JsonApiResource,
   JsonApiResponse,
 } from 'contentia/json-api';
+import type { AuthorizeDecision } from 'contentia/json-api';
 import {
   buildPaginationLinks,
   errorToJsonApiMapper,
@@ -30,7 +31,6 @@ import {
   recoverableErrorsToWarnings,
 } from 'contentia/json-api';
 import { openApiDocumentToYaml, resolveAuthorization } from 'contentia/json-api';
-import type { AuthorizeDecision } from 'contentia/json-api';
 import { LockToken, SyncToken } from 'contentia/storage';
 import {
   documentCreateFromJsonApi,

@@ -214,8 +214,8 @@ filesystem, and the browser.
 ## Serve it over HTTP
 
 [`buildJsonApi`](../reference/api/contentia/storage/api/functions/buildJsonApi) turns any storage
-repository into a [JSON:API](../reference/json-api/) handler. It returns a standard
-`fetch(request): Promise<Response>` function, so it runs on any runtime that speaks the Fetch API.
+repository into a [JSON:API](../reference/json-api/) handler. It returns a standard `fetch(request):
+Promise<Response>` function, so it runs on any runtime that speaks the Fetch API.
 
 ```typescript
 import { allowAll } from 'contentia/json-api';

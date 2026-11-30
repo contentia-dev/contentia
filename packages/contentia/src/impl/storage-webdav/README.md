@@ -141,9 +141,8 @@ a `BadRequestError` listing the available extensions — the object is not writt
 ## Behaviour notes
 
 - **Extension hiding.** Keys are extension-free at the boundary, exactly like `storage-fs`. The
-  on-server file extension is chosen via `determineExtension` (default:
-  `metadata.extension ?? defaultFileExtension`) and looked up on read by probing each registered
-  serializer extension.
+  on-server file extension is chosen via `determineExtension` (default: `metadata.extension ??
+  defaultFileExtension`) and looked up on read by probing each registered serializer extension.
 - **Parent collections.** `PUT` and `createFolder` issue `MKCOL` top-down so deeply nested writes
   succeed against servers that require parents to exist (most of them).
 - **Safe deletes.** `removeAtoms` refuses to delete a non-empty collection — even though WebDAV

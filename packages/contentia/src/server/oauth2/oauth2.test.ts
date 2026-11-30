@@ -11,8 +11,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { contentiaOauth2, handleAuthorize, handleToken } from './oauth2.js';
 import type { AuthorizationCode, OAuthCallbacks, OAuthConfig, OAuthSession, User } from './oauth2.js';
+import { contentiaOauth2, handleAuthorize, handleToken } from './oauth2.js';
 
 // ---------------------------------------------------------------------------
 // Mock contentia/crypto so tests don't run bcrypt (slow) or timing delays

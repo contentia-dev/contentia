@@ -68,8 +68,7 @@ The data source exposes four operations the repository composes on top of:
 
 - `getFileContents(path)` — fetches raw file content from the content CDN, plus a computed git blob
   sha.
-- `getFileMeta(path)` — resolves file existence/type from the cached tree and returns
-  `{ sha,
+- `getFileMeta(path)` — resolves file existence/type from the cached tree and returns `{ sha,
   createdAt, updatedAt }` (see `fetchMeta` above for how `sha` is derived).
 - `listDirectory(path)` — lists the immediate children of a directory from the cached tree.
 - `pathType(path)` — distinguishes file vs. directory, throwing `NotFoundError` for missing paths.

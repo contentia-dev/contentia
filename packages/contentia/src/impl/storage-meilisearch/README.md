@@ -97,10 +97,10 @@ with Meilisearch's filter syntax (`parent = "notes"`). `eqFilter`, `andFilter` a
   until a page comes back short. Search would stop at the index's `pagination.maxTotalHits` (1000 by
   default); `documents/fetch` isn't capped. Filters compare strings case-insensitively, so a listing
   keeps only documents whose `parent` matches exactly.
-- **Deletes.** `removeAtoms` looks each key up, then deletes all of them with one
-  `POST /indexes/{uid}/documents/delete-batch` task. A folder is deleted only when it has no
-  children; a non-empty folder is skipped with a recoverable `ForbiddenError`, and a missing key
-  with a recoverable `NotFoundError`. Deleting an object leaves its folders in place.
+- **Deletes.** `removeAtoms` looks each key up, then deletes all of them with one `POST
+  /indexes/{uid}/documents/delete-batch` task. A folder is deleted only when it has no children; a
+  non-empty folder is skipped with a recoverable `ForbiddenError`, and a missing key with a
+  recoverable `NotFoundError`. Deleting an object leaves its folders in place.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the full listing. Cursor
   pagination and `subscribeChanges` are not supported.
 

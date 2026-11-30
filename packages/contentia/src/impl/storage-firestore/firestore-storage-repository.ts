@@ -541,19 +541,21 @@ export class FirestoreStorageRepository extends StorageRepository {
           if (fields && fields[TYPE_FIELD] === 'folder') {
             // The marker read and the check for items happen in the transaction that deletes the
             // marker, so the delete commits only while the folder is still empty.
-            const deleted = yield* Effect.result(this.runTransaction(transaction =>
-              Effect.gen({ self: this }, function*() {
-                const [folder] = yield* liftResult(this.dataSource.batchGet([segments], transaction));
-                if (!folder || fromFirestoreFields(folder.fields ?? {})[TYPE_FIELD] !== 'folder') {
-                  return yield* Effect.fail(new NotFoundError(`No folder found at key "${key}"`));
-                }
-                if (yield* liftResult(this.dataSource.hasItems(segments, transaction))) {
-                  return yield* Effect.fail(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
-                }
-                const write: FirestoreWrite = { kind: 'delete', segments };
-                return { writes: [write], value: undefined };
-              })
-            ));
+            const deleted = yield* Effect.result(
+              this.runTransaction(transaction =>
+                Effect.gen({ self: this }, function*() {
+                  const [folder] = yield* liftResult(this.dataSource.batchGet([segments], transaction));
+                  if (!folder || fromFirestoreFields(folder.fields ?? {})[TYPE_FIELD] !== 'folder') {
+                    return yield* Effect.fail(new NotFoundError(`No folder found at key "${key}"`));
+                  }
+                  if (yield* liftResult(this.dataSource.hasItems(segments, transaction))) {
+                    return yield* Effect.fail(new ForbiddenError(`Refusing to delete non-empty folder "${key}"`));
+                  }
+                  const write: FirestoreWrite = { kind: 'delete', segments };
+                  return { writes: [write], value: undefined };
+                })
+              ),
+            );
             if (Result.isFailure(deleted)) {
               yield* emit.recoverableError(deleted.failure);
               skipped += 1;

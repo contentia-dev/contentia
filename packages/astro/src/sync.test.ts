@@ -370,10 +370,11 @@ describe('pushed changes from the dev server', () => {
     repo.reads.listSummaries = 0;
     fake.resetTraffic();
 
-    await runSync(repo.source, {
-      ...contextFor(fake),
-      refreshContextData: { contentia: { changes: [{ key: 'posts/a', deleted: false }] } },
-    }, {});
+    await runSync(
+      repo.source,
+      { ...contextFor(fake), refreshContextData: { contentia: { changes: [{ key: 'posts/a', deleted: false }] } } },
+      {},
+    );
 
     expect(repo.reads.listRecords).toBe(0);
     expect(repo.reads.listSummaries).toBe(0);
@@ -388,10 +389,11 @@ describe('pushed changes from the dev server', () => {
 
     repo.remove('posts/b');
     fake.resetTraffic();
-    await runSync(repo.source, {
-      ...contextFor(fake),
-      refreshContextData: { contentia: { changes: [{ key: 'posts/b', deleted: true }] } },
-    }, {});
+    await runSync(
+      repo.source,
+      { ...contextFor(fake), refreshContextData: { contentia: { changes: [{ key: 'posts/b', deleted: true }] } } },
+      {},
+    );
 
     expect(fake.traffic.delete).toEqual(['b']);
   });
@@ -402,13 +404,17 @@ describe('pushed changes from the dev server', () => {
     await runSync(repo.source, contextFor(fake), {});
 
     repo.reads.listRecords = 0;
-    await runSync(repo.source, {
-      ...contextFor(fake),
-      // A Decap collection whose directory differs from its name produces
-      // storage keys this collection cannot map. Falling back is correct;
-      // guessing would risk writing the wrong entry.
-      refreshContextData: { contentia: { changes: [{ key: 'src/posts/a', deleted: false }] } },
-    }, {});
+    await runSync(
+      repo.source,
+      {
+        ...contextFor(fake),
+        // A Decap collection whose directory differs from its name produces
+        // storage keys this collection cannot map. Falling back is correct;
+        // guessing would risk writing the wrong entry.
+        refreshContextData: { contentia: { changes: [{ key: 'src/posts/a', deleted: false }] } },
+      },
+      {},
+    );
 
     expect(repo.reads.listRecords).toBe(1);
   });
@@ -419,10 +425,11 @@ describe('pushed changes from the dev server', () => {
     await runSync(repo.source, contextFor(fake), {});
 
     fake.resetTraffic();
-    await runSync(repo.source, {
-      ...contextFor(fake),
-      refreshContextData: { contentia: { changes: [{ key: 'posts/ghost', deleted: false }] } },
-    }, {});
+    await runSync(
+      repo.source,
+      { ...contextFor(fake), refreshContextData: { contentia: { changes: [{ key: 'posts/ghost', deleted: false }] } } },
+      {},
+    );
 
     expect(fake.traffic.delete).toEqual(['ghost']);
   });

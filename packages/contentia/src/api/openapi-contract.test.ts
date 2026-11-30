@@ -84,7 +84,7 @@ describe.each(documents)('%s OpenAPI document', (_name, doc) => {
       .filter(([route]) => route !== 'GET /')
       .filter(([, operation]) =>
         responseOf(doc, operation, '403')?.content?.[JSON_API_MEDIA_TYPE]?.schema?.['$ref']
-          !== '#/components/schemas/JsonApiError'
+        !== '#/components/schemas/JsonApiError'
       )
       .map(([route]) => route);
 

@@ -115,9 +115,9 @@ DEFINE INDEX contentia_folder_path_idx   ON contentia_folder FIELDS path UNIQUE;
 
 ## Behaviour notes
 
-- **Transactions.** `removeAtoms` deletes all found files in one
-  `BEGIN TRANSACTION; … COMMIT TRANSACTION;` request. Query variables are global to the request, so
-  the data source renames them per statement (`$id` becomes `$id_0`, `$id_1`, …).
+- **Transactions.** `removeAtoms` deletes all found files in one `BEGIN TRANSACTION; … COMMIT
+  TRANSACTION;` request. Query variables are global to the request, so the data source renames them
+  per statement (`$id` becomes `$id_0`, `$id_1`, …).
 - **Removal.** Empty folders are deleted one by one after the file transaction. A folder with
   children is skipped with a recoverable `ForbiddenError`, a missing key with a recoverable
   `NotFoundError`. If a lookup fails, the whole removal fails and nothing is deleted.
@@ -128,10 +128,10 @@ DEFINE INDEX contentia_folder_path_idx   ON contentia_folder FIELDS path UNIQUE;
 - **Listings.** Listing a folder that doesn't exist completes empty with `total: 0`. The listing
   `SELECT *` reads full records, content included.
 - **Revisions.** Every file record has a `revision` token, a random string that every content write
-  replaces, and `metadata.revisionId` is that token. A content write runs
-  `UPDATE … WHERE revision = $revision` with the token it read, so a write that races another one
-  matches nothing and fails with `VersionMismatchError`. Passing a `metadata.revisionId` to
-  `updateObject` that isn't the current one fails the same way.
+  replaces, and `metadata.revisionId` is that token. A content write runs `UPDATE … WHERE revision =
+  $revision` with the token it read, so a write that races another one matches nothing and fails
+  with `VersionMismatchError`. Passing a `metadata.revisionId` to `updateObject` that isn't the
+  current one fails the same way.
 - **Capabilities.** Pagination is in-memory offset/page slicing over the `SELECT` results; `LIMIT`
   and `START` are not pushed down. Cursor pagination and `subscribeChanges` are not supported; the
   repository doesn't use `LIVE SELECT`.

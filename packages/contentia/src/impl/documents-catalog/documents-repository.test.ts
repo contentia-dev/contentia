@@ -1,5 +1,6 @@
 import type { CatalogProvider } from 'contentia/catalog';
 import type { DocumentCollectionSettings } from 'contentia/catalog';
+import type { ContentiaError } from 'contentia/core';
 import {
   BadRequestError,
   ContentiaStream,
@@ -7,7 +8,6 @@ import {
   EntryAlreadyExistsError,
   NotFoundError,
 } from 'contentia/core';
-import type { ContentiaError } from 'contentia/core';
 import type { StorageRepository } from 'contentia/storage';
 import type {
   Atom,

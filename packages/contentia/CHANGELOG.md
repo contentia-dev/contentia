@@ -67,8 +67,8 @@
 
   The Drizzle README examples now escape `LIKE` wildcards in `keyStartsWith`: unescaped, the key
   `my_post` also matched `myXpost`.
-- 7981eb2: Storage `Capabilities` gain a required `writePreconditions` field, served by
-  `GET /capabilities`, that says how each storage write holds up against concurrent writers:
+- 7981eb2: Storage `Capabilities` gain a required `writePreconditions` field, served by `GET
+  /capabilities`, that says how each storage write holds up against concurrent writers:
 
   - `ifAbsent`: `createObject` fails with `EntryAlreadyExistsError` when an object exists at the
     key.
@@ -133,9 +133,9 @@
 - fafc1ad: Add `contentia/server/mcp`, an MCP server that exposes the Contentia API to AI agents
   with two tools: `read_api_spec` (an index of the OpenAPI spec, then the full contract for selected
   operations) and `api_request` (a request to the JSON:API with the caller's own token).
-  `contentiaMcp` mounts it over Streamable HTTP next to `contentiaApi`; the CLI's new
-  `contentia local mcp` command runs it over stdio. `@modelcontextprotocol/sdk` is a new optional
-  peer dependency.
+  `contentiaMcp` mounts it over Streamable HTTP next to `contentiaApi`; the CLI's new `contentia
+  local mcp` command runs it over stdio. `@modelcontextprotocol/sdk` is a new optional peer
+  dependency.
 
   **Breaking:** `contentia/server/ai` (`decapAi`, `AiSessionCallbacks`, the AI chat and session
   endpoints) is removed, along with the optional `ai` and `@ai-sdk/*` peer dependencies.

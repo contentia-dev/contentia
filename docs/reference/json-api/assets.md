@@ -34,7 +34,7 @@ type, size, dimensions) is not an included resource: `?meta=true` inlines it on 
 
 Keys that contain `/` are percent-encoded in URLs: `images/hero.jpg` becomes `images%2Fhero.jpg`.
 
-`GET /` lists the endpoints and is the one route the access policy doesn't guard.
-`GET /openapi.json` and `GET /openapi.yaml` serve the spec the list below is rendered from.
+`GET /` lists the endpoints and is the one route the access policy doesn't guard. `GET
+/openapi.json` and `GET /openapi.yaml` serve the spec the list below is rendered from.
 
 <OASpec :spec="data.assets.spec" :tags="data.assets.tags" hide-info hide-servers hide-branding />

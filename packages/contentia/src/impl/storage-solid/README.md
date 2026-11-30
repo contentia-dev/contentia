@@ -46,10 +46,9 @@ this adapter (for example with `@inrupt/solid-client-authn-*`) and pass a `fetch
 | `ignoreList`           | no       | see below                   | [Glob patterns](../../domain/storage/README.md#ignore-lists) excluded from listings. |
 | `determineExtension`   | no       | `defaultDetermineExtension` | Overrides how the extension of a new object is chosen.                               |
 
-The default `ignoreList` is
-`['**/.keep', '**/.DS_Store', '**/Thumbs.db', '**/desktop.ini', '**/.catalog', '**/.contentia', '**/.acl', '**/.meta']`,
-so Web Access Control `.acl` and `.meta` resources stay out of listings. The repository never
-creates or edits them.
+The default `ignoreList` is `['**/.keep', '**/.DS_Store', '**/Thumbs.db', '**/desktop.ini',
+'**/.catalog', '**/.contentia', '**/.acl', '**/.meta']`, so Web Access Control `.acl` and `.meta`
+resources stay out of listings. The repository never creates or edits them.
 
 ## Operation mapping
 

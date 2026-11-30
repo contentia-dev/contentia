@@ -7,8 +7,8 @@ import { buildJsonApi as buildDocumentsApi } from 'contentia/documents/api';
 import { allowAll, errorToJsonApiMapper, isContentiaError } from 'contentia/json-api';
 import type { StorageRepository } from 'contentia/storage';
 import { buildJsonApi as buildStorageApi } from 'contentia/storage/api';
-import { buildLocksApi } from './locks.js';
 import type { LockManager } from './locks.js';
+import { buildLocksApi } from './locks.js';
 
 export type { Lock, LockManager, LockOwner, OwnedLock } from './locks.js';
 

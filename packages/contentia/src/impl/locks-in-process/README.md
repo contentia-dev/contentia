@@ -15,8 +15,7 @@ That atomicity stops at the process boundary. Two nodes each get their own map a
 holds the lock — which is exactly why this manager always reports `scope: 'in-process'`, never
 `'shared'`. Use it for single-node deployments and tests; a multi-node deployment needs a backend
 whose datasource has a real conditional write (a git-ref CAS, a `WHERE version =` row lock, `SET
-NX`,
-…) and reports `scope: 'shared'` instead.
+NX`, …) and reports `scope: 'shared'` instead.
 
 It also reports `transactional: false`: `InProcessLockManager` brackets a lock around work, it does
 not roll the work back on failure.
@@ -72,8 +71,8 @@ class MyDocumentsRepository extends DocumentsRepository {
   `LockConflictError`.
 - **`releaseLock(key, token)`** — No-op (not an error) if `token` does not match the current holder,
   so a stale client can never free somebody else's lock.
-- **`getLock(key)`** — Returns the public `Lock` projection
-  (`{ key, owner, acquiredAt, expiresAt }`, **no token**) or `null` if unheld or expired.
+- **`getLock(key)`** — Returns the public `Lock` projection (`{ key, owner, acquiredAt, expiresAt
+  }`, **no token**) or `null` if unheld or expired.
 
 Expired locks are treated as absent everywhere above — there is no background sweep; expiry is a
 plain numeric comparison against `now()` at read time.

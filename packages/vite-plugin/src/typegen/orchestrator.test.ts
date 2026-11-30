@@ -110,17 +110,19 @@ const repos = {} as never;
 
 describe('ContentiaTypegen.regenerateAll', () => {
   it('emits exact declare module blocks + collection unions over a temp fs repo', async () => {
-    await writeItem('doc', 'posts/a', { title: 'Hello', tags: ['a'] }, {
-      key: 'a',
-      language: 'en',
-      status: 'published',
-    });
+    await writeItem(
+      'doc',
+      'posts/a',
+      { title: 'Hello', tags: ['a'] },
+      { key: 'a', language: 'en', status: 'published' },
+    );
     await writeItem('doc', 'posts/b', { title: 'World' }, { key: 'b', language: 'en', status: 'published' });
-    await writeItem('store', 'images/logo', { url: '/logo.png' }, {
-      key: 'images/logo',
-      type: 'object',
-      metadata: { width: 100 },
-    });
+    await writeItem(
+      'store',
+      'images/logo',
+      { url: '/logo.png' },
+      { key: 'images/logo', type: 'object', metadata: { width: 100 } },
+    );
 
     const typegen = new ContentiaTypegen({ viteRoot, reader: fsReader() });
     await typegen.regenerateAll(repos);

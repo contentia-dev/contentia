@@ -49,10 +49,9 @@ filenames to new content, or to `null` to delete:
 }}
 ```
 
-All changes in one PATCH land as a single revision in the gist's history.
-`removeAtoms(['a', 'b',
-'c'])` resolves all three keys to filenames, then sends one PATCH with three
-`null` values. Like [`contentia/storage/bitbucket`](../storage-bitbucket)'s `POST /src` and
+All changes in one PATCH land as a single revision in the gist's history. `removeAtoms(['a', 'b',
+'c'])` resolves all three keys to filenames, then sends one PATCH with three `null` values. Like
+[`contentia/storage/bitbucket`](../storage-bitbucket)'s `POST /src` and
 [`contentia/storage/sanity`](../storage-sanity)'s `/mutate`, a batch either lands whole or not at
 all.
 

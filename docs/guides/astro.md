@@ -286,9 +286,8 @@ liveDocumentsLoader({
 });
 ```
 
-The schema is derived once per collection, not once per request. A mismatch comes back as
-`{ error }` with
-[`ValidationError`](../reference/api/contentia/core/errors/classes/ValidationError)'s code,
+The schema is derived once per collection, not once per request. A mismatch comes back as `{ error
+}` with [`ValidationError`](../reference/api/contentia/core/errors/classes/ValidationError)'s code,
 alongside every other failure the loader reports. With validation on, dates _are_ coerced — the
 `Date` half of `string | Date` becomes the real one.
 

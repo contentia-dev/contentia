@@ -29,8 +29,8 @@ mount the resulting `(Request) => Promise<Response>` handler in your framework.
 
 `contentia/server` gives you the primitives for each layer:
 
-- **`contentiaApi(...)`** (`contentia/server/api`) — the HTTP API over your repos. Returns
-  `{ fetch, authenticateRequest }`; mount `.fetch` on a catch-all route.
+- **`contentiaApi(...)`** (`contentia/server/api`) — the HTTP API over your repos. Returns `{ fetch,
+  authenticateRequest }`; mount `.fetch` on a catch-all route.
 - **`contentiaOauth2(...)`** (`contentia/server/oauth2`) — an optional PKCE OAuth2 server for
   production login.
 
@@ -78,12 +78,11 @@ const contentia = contentiaApi({
 app.all('/api/*', c => contentia.fetch(c.req.raw));
 ```
 
-> **Collections described by a Decap config?** Use
-> `new DecapCatalogProvider({ storage, configKey: 'config' })` (`contentia/catalog-decap`) instead,
-> and seed the config into storage once. It reads the Decap config object from `storage[configKey]`
-> on every request. If the key is missing, every document and asset operation throws
-> `"Decap config object not found at storage key 'config'"`. Run this once (setup script, migration,
-> or first-boot handler):
+> **Collections described by a Decap config?** Use `new DecapCatalogProvider({ storage, configKey:
+> 'config' })` (`contentia/catalog-decap`) instead, and seed the config into storage once. It reads
+> the Decap config object from `storage[configKey]` on every request. If the key is missing, every
+> document and asset operation throws `"Decap config object not found at storage key 'config'"`. Run
+> this once (setup script, migration, or first-boot handler):
 >
 > ```ts
 > await storage.createOrUpdateObject({
@@ -303,8 +302,8 @@ token.
 These are the things that consistently bite first-time integrators:
 
 1. **The HTTP API requires auth on every endpoint except `/health`.**
-   - Server-side render reads must call the repos directly (`await documents.getDocument(key)`,
-     `for await` or `.collect()` on listings), NOT through `contentia.fetch(internalRequest)`.
+   - Server-side render reads must call the repos directly (`await documents.getDocument(key)`, `for
+     await` or `.collect()` on listings), NOT through `contentia.fetch(internalRequest)`.
 
 2. **Express/Fastify/Koa: do NOT mount `express.json()` / Fastify body parsers / `koa-bodyparser` in
    front of `/api/*`.**
@@ -312,10 +311,9 @@ These are the things that consistently bite first-time integrators:
      first.
 
 3. **`contentia/storage-fs` is NOT a separate package on npm.**
-   - It's a subpath export of `contentia`. Use
-     `import { FileSystemStorageRepository } from
-     'contentia/storage-fs'`. Same for
-     `contentia/storage-api`, `contentia/documents-api`, `contentia/storage-serializers-*`, etc.
+   - It's a subpath export of `contentia`. Use `import { FileSystemStorageRepository } from
+     'contentia/storage-fs'`. Same for `contentia/storage-api`, `contentia/documents-api`,
+     `contentia/storage-serializers-*`, etc.
 
 4. **`FileSystemStorageRepository` is Node-only.** It needs `node:fs` and a writable local
    filesystem, so it can't run in Workers/edge code. On the edge, construct an edge-compatible
@@ -378,8 +376,8 @@ These are the things that consistently bite first-time integrators:
     ```
 
 12. **Packages need a `dist/` before downstream packages can type-check.** The core package is
-    `contentia`. If you run `pnpm --filter <package> exec tsc --noEmit` directly and get
-    `Cannot find module '@contentia/...'`, build the upstream package first:
+    `contentia`. If you run `pnpm --filter <package> exec tsc --noEmit` directly and get `Cannot
+    find module '@contentia/...'`, build the upstream package first:
     ```
     pnpm --filter contentia build
     ```
@@ -403,8 +401,8 @@ These are the things that consistently bite first-time integrators:
 
 14. **`CatalogDocumentsRepository` injects a `language` field into every stored content object.**
     The implementation co-locates the document language with its content in storage so reads can
-    recover it without a separate metadata file. When i18n is not configured, Decap sends
-    `language: "und"` (BCP 47 "undetermined"), so every saved `.json` file ends up with:
+    recover it without a separate metadata file. When i18n is not configured, Decap sends `language:
+    "und"` (BCP 47 "undetermined"), so every saved `.json` file ends up with:
     ```json
     { "title": "My post", "body": "...", "language": "und" }
     ```

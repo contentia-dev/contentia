@@ -215,9 +215,8 @@ filesystem, and the browser.
 ## Serve it over HTTP
 
 [`buildJsonApi`](../reference/api/contentia/storage/api/functions/buildJsonApi) turns any storage
-repository into a [JSON:API](../reference/json-api/) handler. It returns a plain
-`fetch(request): Promise<Response>` function, not an Effect, so you serve it the same way with or
-without Effect:
+repository into a [JSON:API](../reference/json-api/) handler. It returns a plain `fetch(request):
+Promise<Response>` function, not an Effect, so you serve it the same way with or without Effect:
 
 ```typescript
 import { serve } from '@hono/node-server';

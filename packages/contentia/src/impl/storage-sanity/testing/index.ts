@@ -73,7 +73,7 @@ export const createMockSanity = () => {
     }
     if (
       q
-        === `*[(_type == $folder || _type == $file) && parent == $parent && (name == $name || name match $namePattern)][0..0]`
+      === `*[(_type == $folder || _type == $file) && parent == $parent && (name == $name || name match $namePattern)][0..0]`
     ) {
       const pattern = params['namePattern'] as string;
       const re = new RegExp('^' + pattern.replace(/\./g, '\\.').replace(/\*/g, '.*') + '$');

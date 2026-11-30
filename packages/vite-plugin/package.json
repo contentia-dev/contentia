@@ -1,9 +1,6 @@
 {
   "name": "@contentia/vite-plugin",
   "version": "0.1.0-alpha.3",
-  "publishConfig": {
-    "access": "public"
-  },
   "description": "Vite plugin for Contentia: mounts the storage, documents, and assets JSON:API in the dev/preview server, backed by a repository of your choice (a filesystem repository by default).",
   "keywords": [
     "vite",
@@ -12,30 +9,24 @@
     "contentia",
     "content-management"
   ],
-  "author": {
-    "name": "Sem Postma",
-    "email": "sem@contentia.dev",
-    "url": "https://sem-postma.com"
-  },
   "homepage": "https://contentia.dev/guides/vite",
   "bugs": {
     "email": "sem@contentia.dev",
     "url": "https://github.com/contentia-dev/contentia/issues"
   },
-  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/contentia-dev/contentia.git",
     "directory": "packages/vite-plugin"
   },
-  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Sem Postma",
+    "email": "sem@contentia.dev",
+    "url": "https://sem-postma.com"
+  },
   "sideEffects": false,
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE",
-    "CHANGELOG.md"
-  ],
+  "type": "module",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -43,6 +34,12 @@
       "default": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "clean": "rimraf dist .turbo",
     "build": "tsc -p tsconfig.json",
@@ -57,6 +54,15 @@
     "es-module-lexer": "catalog:",
     "magic-string": "catalog:",
     "minimatch": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:types",
+    "minimatch": "catalog:",
+    "rimraf": "catalog:tools",
+    "rolldown": "catalog:tools",
+    "typescript": "catalog:tools",
+    "vite": "catalog:tools",
+    "vitest": "catalog:tools"
   },
   "peerDependencies": {
     "rolldown": ">=1",
@@ -74,16 +80,10 @@
       "optional": true
     }
   },
-  "devDependencies": {
-    "@types/node": "catalog:types",
-    "minimatch": "catalog:",
-    "rimraf": "catalog:tools",
-    "rolldown": "catalog:tools",
-    "typescript": "catalog:tools",
-    "vite": "catalog:tools",
-    "vitest": "catalog:tools"
-  },
   "engines": {
     "node": ">=24.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

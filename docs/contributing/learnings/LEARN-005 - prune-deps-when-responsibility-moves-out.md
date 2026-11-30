@@ -13,11 +13,11 @@ date: 2026-08-06
 
 ## Why they lingered
 
-They were added when `decap` verified tokens itself. The breaking change
-`feat(decap)!: split authentication from authorization` (67ffc311) inverted that: `decap-api` now
-delegates _all_ token handling to caller-supplied callbacks (`authenticateAccessToken` /
-`authenticateApiToken`). The responsibility left the package, but the manifest didn't follow — the
-classic residue of a clean refactor.
+They were added when `decap` verified tokens itself. The breaking change `feat(decap)!: split
+authentication from authorization` (67ffc311) inverted that: `decap-api` now delegates _all_ token
+handling to caller-supplied callbacks (`authenticateAccessToken` / `authenticateApiToken`). The
+responsibility left the package, but the manifest didn't follow — the classic residue of a clean
+refactor.
 
 ## The lesson
 

@@ -21,17 +21,16 @@ on a question framed as a binary architecture choice:
 A ground-truth check on `origin/develop` (2026-07-04) showed the dichotomy is **false**:
 
 - **Every** impl repository already returns `ContentiaTask`/`ContentiaStream` built with
-  `ContentiaTask.make(...)` / `ContentiaStream.make(...)` wrapping
-  `Effect.gen(function*() { ... })`. There is no surviving "async-generator + raw `Result`" body
-  style to choose between — everything is already `Effect.gen`.
+  `ContentiaTask.make(...)` / `ContentiaStream.make(...)` wrapping `Effect.gen(function*() { ...
+  })`. There is no surviving "async-generator + raw `Result`" body style to choose between —
+  everything is already `Effect.gen`.
 - The **only** real variation is how each impl bridges its datasource Promise:
   - **`storage-drizzle`** (`impl/storage-drizzle/storage-repository.ts`) uses the inline boundary
-    primitives directly: `Effect.tryPromise({ try, catch })`, `Effect.promise(...)`,
-    `yield* Effect.fail(...)`, `Effect.result(...)` + `emit.recoverableError(...)`.
+    primitives directly: `Effect.tryPromise({ try, catch })`, `Effect.promise(...)`, `yield*
+    Effect.fail(...)`, `Effect.result(...)` + `emit.recoverableError(...)`.
   - **5 files** — `storage-r2`, `storage-fs`, `storage-webdav`, `assets-obsidian`, `assets-r2` —
-    still route through a local `liftResult` shim
-    (`Effect.flatMap(Effect.promise(p), Effect.fromResult)`) because their datasources already
-    return `Promise<ContentiaResult<A>>`.
+    still route through a local `liftResult` shim (`Effect.flatMap(Effect.promise(p),
+    Effect.fromResult)`) because their datasources already return `Promise<ContentiaResult<A>>`.
 
 Both are `Effect.gen`-based `ContentiaTask`s; `liftResult` is a two-line convenience, not a
 competing architecture. No deeper architecture decision is actually required.

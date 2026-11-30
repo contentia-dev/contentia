@@ -34,9 +34,9 @@ breaking), or **(2)** keep per-op semantics and drop the `atomic:*` vocabulary (
 
 Measured on `origin/develop`, 2026-07-12:
 
-1. **There is no transaction primitive anywhere in the codebase.**
-   `grep -ilE "transaction|rollback"` over every non-test `.ts` in `packages/**` returns **zero**
-   hits. Not in the repository interfaces, not in any impl, not in the domain base abstractions.
+1. **There is no transaction primitive anywhere in the codebase.** `grep -ilE
+   "transaction|rollback"` over every non-test `.ts` in `packages/**` returns **zero** hits. Not in
+   the repository interfaces, not in any impl, not in the domain base abstractions.
 2. **Most shipped backends physically cannot transact.** The storage/documents surface includes
    `storage-fs`, `storage-s3`, `storage-webdav`, `storage-r2`, `assets-obsidian`, `git-gateway`.
    Object stores and filesystems have no multi-key transaction to reach for. Only the SQL-backed

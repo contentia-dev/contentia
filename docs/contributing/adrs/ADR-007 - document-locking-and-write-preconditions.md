@@ -34,8 +34,8 @@ cms-agnostic-protocol]] (decap is an adapter, not the owner of the mechanism)
 >
 > **Still deferred:** the write-precondition ladder (§2) - `precondition.ifVersion` / `ifLockHeldBy`
 > and enforcement-on-write. Locks currently inform only; nothing blocks a write. `withDocumentLock`
-> ships with the bracket default, so the combinator exists but no backend advertises
-> `transactional: true` yet.
+> ships with the bracket default, so the combinator exists but no backend advertises `transactional:
+> true` yet.
 
 ## Context
 
@@ -84,9 +84,9 @@ datasource's native transaction.
 - `ContentiaError` variants exist including **`VersionMismatchError`** (code `version_mismatch`,
   status **409**). There is **no** lock error yet. `ContentiaError` has no generic data slot — a
   subclass adds its own fields.
-- `contentia/server/api` already holds a **`DocumentsRepository` directly**
-  (`documents: DocumentsRepository`), which may itself be the `documents-jsonapi-proxy`. The
-  repository interface is the single seam; decap does not care whether it is native or a proxy.
+- `contentia/server/api` already holds a **`DocumentsRepository` directly** (`documents:
+  DocumentsRepository`), which may itself be the `documents-jsonapi-proxy`. The repository interface
+  is the single seam; decap does not care whether it is native or a proxy.
 - Effect's concurrency primitives (`Ref`, STM `TRef`/`TMap`, `Semaphore`) are **in-process only**:
   real atomicity within one node, invisible across nodes.
 
@@ -196,11 +196,11 @@ breaking capability change.
   `scope: 'shared'`, optionally `transactional: true`.
 - **`documents-jsonapi-proxy`** overrides the lock methods to forward over HTTP — this is the
   "communication across the JSON:API boundary via polling."
-- **JSON:API surface** (mirrors `/sync-token`, `/changes` as document sub-paths):
-  `GET / POST / POST …/refresh / DELETE` on `/documents/:key/lock`; `GET` returns the public `Lock`
-  (no token), `POST` returns the token to the acquirer. **`meta.lock` on document reads is
-  deferred** (Decap polls `getLock` explicitly; noted as a future optimisation for other API
-  consumers, not silently dropped).
+- **JSON:API surface** (mirrors `/sync-token`, `/changes` as document sub-paths): `GET / POST / POST
+  …/refresh / DELETE` on `/documents/:key/lock`; `GET` returns the public `Lock` (no token), `POST`
+  returns the token to the acquirer. **`meta.lock` on document reads is deferred** (Decap polls
+  `getLock` explicitly; noted as a future optimisation for other API consumers, not silently
+  dropped).
 - **decap cleanup:** delete `LockStore`, `LockManager`, `createInMemoryLockStore`,
   `DEFAULT_ENTRY_LOCK_TTL_MS`, and the `locks` / `locksTtlMs` `ContentiaApiOptions`. The `/locks`
   endpoint becomes a thin adapter over `documents.*` lock methods, capability-gated on

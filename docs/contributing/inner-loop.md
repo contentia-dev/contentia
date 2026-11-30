@@ -17,8 +17,8 @@ rebuilds/retests the packages affected by your change (see `turbo.json`).
 | `pnpm dev`          | `turbo watch dev` — watch-mode build across the workspace.                     |
 | `pnpm coverage`     | `turbo run test` with v8 coverage reporters.                                   |
 
-Per-package equivalents work too, e.g. `pnpm --filter contentia test` or
-`pnpm --filter @contentia/vite-plugin typecheck`.
+Per-package equivalents work too, e.g. `pnpm --filter contentia test` or `pnpm --filter
+@contentia/vite-plugin typecheck`.
 
 Before pushing, run at minimum:
 

@@ -126,9 +126,8 @@ const api = contentiaApi({
 });
 ```
 
-- **Automatic.** When the repository signals no lock capability, the `/locks` endpoint responds
-  `501 Not Implemented`; the admin silently degrades to "locking unsupported" (no banner, no
-  errors).
+- **Automatic.** When the repository signals no lock capability, the `/locks` endpoint responds `501
+  Not Implemented`; the admin silently degrades to "locking unsupported" (no banner, no errors).
 - **Owner identity is the authenticated principal's** (`user.email`), derived server-side — never
   trusted from the request body — so a caller can't release or override someone else's lock.
 - **Atomic by the repository.** Lock arbitration is delegated to the `DocumentsRepository`, where

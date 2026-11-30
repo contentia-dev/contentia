@@ -43,8 +43,8 @@ vi.mock('./email/email.js', () => ({
 
 // Imports after mock registration
 import { requestPasswordReset, resetPassword } from './email/email.js';
-import { contentiaOauth2, DEFAULT_TOTP_ISSUER, handleLogout, handleLogoutAll } from './oauth2.js';
 import type { OAuthCallbacks, OAuthConfig, OAuthSession, User } from './oauth2.js';
+import { contentiaOauth2, DEFAULT_TOTP_ISSUER, handleLogout, handleLogoutAll } from './oauth2.js';
 import { generateRegistrationOptions, verifyAuthentication, verifyRegistration } from './passkey/passkey.js';
 import { setupOAuthTOTP, verifyOAuthTOTPSetup } from './totp/totp.js';
 

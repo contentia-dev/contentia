@@ -67,16 +67,16 @@ CREATE TABLE contentia_storage (
 CREATE INDEX contentia_storage_parent_idx ON contentia_storage (Parent);
 ```
 
-`Path` includes the extension (`notes/hello.md`); `Parent` and `Name` don't. The
-`(Type, Parent, Name)` constraint makes extension-free lookups an index lookup, and makes a second
-object with the same key fail even when it has another extension. `Revision` is a random value the
-repository writes with every change to an object. `CreatedAt` and `UpdatedAt` are ISO 8601 UTC
-timestamps from the server's clock.
+`Path` includes the extension (`notes/hello.md`); `Parent` and `Name` don't. The `(Type, Parent,
+Name)` constraint makes extension-free lookups an index lookup, and makes a second object with the
+same key fail even when it has another extension. `Revision` is a random value the repository writes
+with every change to an object. `CreatedAt` and `UpdatedAt` are ISO 8601 UTC timestamps from the
+server's clock.
 
 ## Behaviour notes
 
-- **Statements.** Every call is a `POST /v2/pipeline`, with arguments sent as typed hrana values
-  (`{ type: 'text', value }`, `{ type: 'integer', value: '42' }` and so on). `bind`, `unbind` and
+- **Statements.** Every call is a `POST /v2/pipeline`, with arguments sent as typed hrana values (`{
+  type: 'text', value }`, `{ type: 'integer', value: '42' }` and so on). `bind`, `unbind` and
   `rowToObject` are exported for your own statements. Integers come back as strings so they keep
   their precision past 2^53.
 - **Transactions.** A write of more than one statement is one hrana `batch`: `BEGIN`, the statements

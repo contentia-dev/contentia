@@ -206,8 +206,8 @@ it, or reads it from stdin when piped:
 npx @contentia/cli hash-password
 ```
 
-A bcrypt hash contains `$` signs, so wrap it in single quotes on the command line
-(`export EDITOR_PASSWORD_HASH='$2b$12$…'`).
+A bcrypt hash contains `$` signs, so wrap it in single quotes on the command line (`export
+EDITOR_PASSWORD_HASH='$2b$12$…'`).
 
 | Setting        | Description                                                                                          |
 | -------------- | ---------------------------------------------------------------------------------------------------- |

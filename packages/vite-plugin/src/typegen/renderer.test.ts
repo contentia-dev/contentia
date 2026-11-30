@@ -52,33 +52,36 @@ describe('renderItemModule', () => {
   });
 
   it('appends `as const` in literals mode', () => {
-    const out = renderItemModule({
-      namespace: 'doc',
-      key: 'posts/a',
-      content: { title: 'Hello' },
-      meta: { key: 'a', language: 'en', status: 'published' },
-    }, { literals: true });
+    const out = renderItemModule(
+      {
+        namespace: 'doc',
+        key: 'posts/a',
+        content: { title: 'Hello' },
+        meta: { key: 'a', language: 'en', status: 'published' },
+      },
+      { literals: true },
+    );
     expect(out).toContain('} as const;');
   });
 
   it('declares the compiled body only for items that have prose', async () => {
     // The declaration has to survive tsc's emit with `mdx/types` unresolved
     // here — it resolves in the consuming project, via @types/mdx.
-    const withProse = await emitDeclarations(renderItemModule({
-      namespace: 'store',
-      key: 'platform',
-      content: { badge: 'Soon', body: 'Prose.' },
-      meta: { key: 'platform' },
-    }, { mdx: true }));
+    const withProse = await emitDeclarations(
+      renderItemModule(
+        { namespace: 'store', key: 'platform', content: { badge: 'Soon', body: 'Prose.' }, meta: { key: 'platform' } },
+        { mdx: true },
+      ),
+    );
     expect(withProse).toContain('Body: import("mdx/types").MDXContent');
     expect(withProse).toMatch(/body:\s*string/);
 
-    const withoutProse = await emitDeclarations(renderItemModule({
-      namespace: 'store',
-      key: 'nav',
-      content: { label: 'Docs' },
-      meta: { key: 'nav' },
-    }, { mdx: true }));
+    const withoutProse = await emitDeclarations(
+      renderItemModule(
+        { namespace: 'store', key: 'nav', content: { label: 'Docs' }, meta: { key: 'nav' } },
+        { mdx: true },
+      ),
+    );
     expect(withoutProse).not.toContain('Body');
   });
 

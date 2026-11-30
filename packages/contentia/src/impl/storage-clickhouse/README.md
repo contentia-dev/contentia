@@ -114,9 +114,9 @@ object, and two writers creating the same folder, still fold into one row.
 | `listAtomSummaries(folder)` | `SELECT … FROM table FINAL WHERE parent = {parent:String} ORDER BY type, name, rowId LIMIT … OFFSET …` per level                        |
 | `getCapabilities()`         | no I/O                                                                                                                                  |
 
-SQL travels in the `query` URL parameter and `INSERT` rows travel in the body as NDJSON
-(`FORMAT JSONEachRow`). Reads ask for `JSONEachRow` too. `parseNdjson` and `serializeNdjson` are
-exported for code that talks to the same tables directly.
+SQL travels in the `query` URL parameter and `INSERT` rows travel in the body as NDJSON (`FORMAT
+JSONEachRow`). Reads ask for `JSONEachRow` too. `parseNdjson` and `serializeNdjson` are exported for
+code that talks to the same tables directly.
 
 ## Behaviour notes
 

@@ -1,9 +1,6 @@
 {
   "name": "contentia",
   "version": "0.1.0-alpha.3",
-  "publishConfig": {
-    "access": "public"
-  },
   "description": "A modular, runtime-agnostic content API for any storage backend.",
   "keywords": [
     "headless-cms",
@@ -11,30 +8,24 @@
     "jamstack",
     "typescript"
   ],
-  "author": {
-    "name": "Sem Postma",
-    "email": "sem@contentia.dev",
-    "url": "https://sem-postma.com"
-  },
   "homepage": "https://contentia.dev/",
   "bugs": {
     "email": "sem@contentia.dev",
     "url": "https://github.com/contentia-dev/contentia/issues"
   },
-  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/contentia-dev/contentia.git",
     "directory": "packages/contentia"
   },
-  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Sem Postma",
+    "email": "sem@contentia.dev",
+    "url": "https://sem-postma.com"
+  },
   "sideEffects": false,
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE",
-    "CHANGELOG.md"
-  ],
+  "type": "module",
   "exports": {
     "./assets/api": {
       "types": "./dist/api/assets-api/index.d.ts",
@@ -847,6 +838,12 @@
       "default": "./dist/server/mcp/index.js"
     }
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "clean": "rimraf dist .turbo",
     "build": "tsc -p tsconfig.json && tsc-alias -p tsconfig.json",
@@ -865,26 +862,6 @@
     "json-schema": "catalog:schema",
     "trash": "catalog:"
   },
-  "peerDependencies": {
-    "@cloudflare/workers-types": "*",
-    "@octokit/auth-app": "^7.1.4",
-    "@octokit/rest": "^22.0.1",
-    "@modelcontextprotocol/sdk": "^1.32.1"
-  },
-  "peerDependenciesMeta": {
-    "@cloudflare/workers-types": {
-      "optional": true
-    },
-    "@octokit/auth-app": {
-      "optional": true
-    },
-    "@octokit/rest": {
-      "optional": true
-    },
-    "@modelcontextprotocol/sdk": {
-      "optional": true
-    }
-  },
   "devDependencies": {
     "@cloudflare/workers-types": "catalog:types",
     "@hono/node-server": "catalog:server",
@@ -899,7 +876,30 @@
     "typescript": "catalog:tools",
     "vitest": "catalog:tools"
   },
+  "peerDependencies": {
+    "@cloudflare/workers-types": "*",
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "@octokit/auth-app": "^7.1.4",
+    "@octokit/rest": "^22.0.1"
+  },
+  "peerDependenciesMeta": {
+    "@cloudflare/workers-types": {
+      "optional": true
+    },
+    "@modelcontextprotocol/sdk": {
+      "optional": true
+    },
+    "@octokit/auth-app": {
+      "optional": true
+    },
+    "@octokit/rest": {
+      "optional": true
+    }
+  },
   "engines": {
     "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

@@ -3,8 +3,8 @@
 `@contentia/cli` runs the Contentia API server from a config file, and local development workflows:
 a dev storage server, typed codegen from your CMS config, and content migrations between backends.
 
-The package installs one command, `contentia`. Without installing anything, run it as
-`npx @contentia/cli` or `pnpm dlx @contentia/cli`.
+The package installs one command, `contentia`. Without installing anything, run it as `npx
+@contentia/cli` or `pnpm dlx @contentia/cli`.
 
 ## Install
 

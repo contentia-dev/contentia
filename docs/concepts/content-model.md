@@ -88,9 +88,9 @@ Each concept maps to the narrowest suitable contract:
   screen sizes;
 - settings use the settings contract.
 
-The original entities remain application-owned. A cat can stay
-`{ name: 'Hailey', age: 11, colors: ['white', 'brown', 'black'] }`; Contentia only wraps it with the
-addressing and repository behavior required to transport it.
+The original entities remain application-owned. A cat can stay `{ name: 'Hailey', age: 11, colors:
+['white', 'brown', 'black'] }`; Contentia only wraps it with the addressing and repository behavior
+required to transport it.
 
 A Markdown file is parsed into body, frontmatter, and document metadata. For example:
 

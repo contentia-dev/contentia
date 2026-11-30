@@ -2,8 +2,8 @@
 
 `contentia/storage/sanity` is a `StorageRepository` on [Sanity](https://www.sanity.io) through the
 [Content Lake HTTP API](https://www.sanity.io/docs/http-api): GROQ queries for reads, transactional
-`/mutate` batches for writes. It only needs `fetch` and Web Crypto
-(`crypto.subtle.digest('SHA-256', …)`), so it runs on any runtime that has both.
+`/mutate` batches for writes. It only needs `fetch` and Web Crypto (`crypto.subtle.digest('SHA-256',
+…)`), so it runs on any runtime that has both.
 
 ## Usage
 

@@ -72,8 +72,8 @@ other provider). The backend talks to these endpoints:
 ## Local and remote backends: `resolveContentiaBackend()`
 
 `resolveContentiaBackend({ local, remote, dev })` picks the `backend:` block for the current build,
-so one admin config targets the local JSON:API `@contentia/vite-plugin` mounts while you run
-`vite dev`, and the remote OAuth backend everywhere else:
+so one admin config targets the local JSON:API `@contentia/vite-plugin` mounts while you run `vite
+dev`, and the remote OAuth backend everywhere else:
 
 - `import.meta.env.DEV` truthy → a local config pointing at the plugin's JSON:API, logging in with a
   dummy dev token (local mode has no auth).

@@ -56,9 +56,9 @@ db.storage.createIndex({ parent: 1 });
 db.storage.createIndex({ type: 1, parent: 1, name: 1 });
 ```
 
-The `(type, parent, name)` index makes extension-free key lookups
-(`findOne({ type: 'file', parent, name })`) an indexed read. Uniqueness comes from `_id`, see
-[Concurrent writes](#concurrent-writes). To shard the collection, shard on `_id`.
+The `(type, parent, name)` index makes extension-free key lookups (`findOne({ type: 'file', parent,
+name })`) an indexed read. Uniqueness comes from `_id`, see [Concurrent writes](#concurrent-writes).
+To shard the collection, shard on `_id`.
 
 ## Document shape
 

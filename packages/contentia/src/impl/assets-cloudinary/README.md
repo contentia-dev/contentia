@@ -85,10 +85,10 @@ configured in the account, a variation here is any Cloudinary transformation str
   characters, a control character other than newline, more than 1000 keys, and a key holding `=` or
   `|` (escaping is documented for values only). Listings ask for `context=true`, so every asset
   carries its `customMetadata`.
-- **Direct-children listing.** `listResources` reads the folder's subfolders from
-  `GET /folders/{path}`, then lists resources with the prefix `{path}/` and keeps only direct
-  children. Cloudinary's prefix is a plain string match, so the trailing `/` keeps `photos-hero` out
-  of a listing of `photos`. Both listings follow `next_cursor` to the end, 500 per page. Cloudinary
+- **Direct-children listing.** `listResources` reads the folder's subfolders from `GET
+  /folders/{path}`, then lists resources with the prefix `{path}/` and keeps only direct children.
+  Cloudinary's prefix is a plain string match, so the trailing `/` keeps `photos-hero` out of a
+  listing of `photos`. Both listings follow `next_cursor` to the end, 500 per page. Cloudinary
   returns at most 2000 root folders. A missing folder returns `total: 0` with a recoverable
   `NotFoundError`.
 - **Lookups.** `getResource` reports a failed asset lookup as that error. Only a missing asset falls

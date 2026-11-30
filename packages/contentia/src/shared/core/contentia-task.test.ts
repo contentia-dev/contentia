@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest';
 
 import { NotFoundError } from 'contentia/core';
 
-import * as Task from './contentia-task.js';
 import type { ContentiaTask } from './contentia-task.js';
+import * as Task from './contentia-task.js';
 import type { ContentiaMetadataChunk, ContentiaProgress } from './contentia-types.js';
 
 async function drainTask<A>(

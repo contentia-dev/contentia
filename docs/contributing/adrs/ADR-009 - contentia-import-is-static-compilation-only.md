@@ -67,8 +67,7 @@ Effect) has the exact same capability the shim would provide — with typed erro
 interruptibility — and the caller knows it is doing IO.
 
 **4. Local mode (dev) solves the opposite problem.** The motivation for the shim was partly
-developer experience: seeing content update live during `vite
-dev`. Local mode (LCMS-449 Slice 1,
+developer experience: seeing content update live during `vite dev`. Local mode (LCMS-449 Slice 1,
 GitHub #847) already solves this by mounting a real JSON:API under `/__contentia` on the dev server,
 and the admin points at it in dev and at the deployed API otherwise. No fetch shim is needed for
 that use case either.

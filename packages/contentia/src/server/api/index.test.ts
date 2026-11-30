@@ -17,8 +17,8 @@ import { ContentiaTask } from 'contentia/core';
 import type { DocumentsCapabilities, DocumentsRepository } from 'contentia/documents';
 import type { Capabilities, StorageRepository } from 'contentia/storage';
 
-import { contentiaApi, SECURITY_DEFAULTS } from './index.js';
 import type { ContentiaApiOptions, User } from './index.js';
+import { contentiaApi, SECURITY_DEFAULTS } from './index.js';
 
 // ---------------------------------------------------------------------------
 // Helpers

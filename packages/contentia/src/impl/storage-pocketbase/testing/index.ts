@@ -149,11 +149,10 @@ export const createMockPb = (options: { now?: () => Date } = {}) => {
   const uniquePathViolation = (record: PbRecord, message: string): Response | undefined => {
     const clash = [...records.values()].some(r => r.id !== record.id && r.path === record.path);
     if (!clash) return undefined;
-    return json({
-      data: { path: { code: 'validation_not_unique', message: 'Value must be unique.' } },
-      message,
-      status: 400,
-    }, { status: 400 });
+    return json(
+      { data: { path: { code: 'validation_not_unique', message: 'Value must be unique.' } }, message, status: 400 },
+      { status: 400 },
+    );
   };
 
   const fetchImpl: typeof fetch = async (input, init) => {

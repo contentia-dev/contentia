@@ -52,8 +52,8 @@ const assets = new S3AssetsRepository({
 ```
 
 For MinIO, B2 or any other non-AWS store, set `endpoint` (and usually `forcePathStyle: true`) on the
-`S3Client`. For R2's S3 endpoint, use `region: 'auto'` and
-`endpoint: 'https://<account-id>.r2.cloudflarestorage.com'`.
+`S3Client`. For R2's S3 endpoint, use `region: 'auto'` and `endpoint:
+'https://<account-id>.r2.cloudflarestorage.com'`.
 
 ### Pairing with `contentia/storage/s3`
 

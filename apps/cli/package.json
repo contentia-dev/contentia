@@ -1,9 +1,6 @@
 {
   "name": "@contentia/cli",
   "version": "0.1.0-alpha.2",
-  "publishConfig": {
-    "access": "public"
-  },
   "description": "The Contentia command-line interface (bin `contentia`): local dev storage server, config-to-typed-TypeScript codegen, and storage repository migrations.",
   "keywords": [
     "headless-cms",
@@ -14,33 +11,24 @@
     "local",
     "development"
   ],
-  "author": {
-    "name": "Sem Postma",
-    "email": "sem@contentia.dev",
-    "url": "https://sem-postma.com"
-  },
   "homepage": "https://contentia.dev/reference/cli",
   "bugs": {
     "email": "sem@contentia.dev",
     "url": "https://github.com/contentia-dev/contentia/issues"
   },
-  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/contentia-dev/contentia.git",
     "directory": "apps/cli"
   },
-  "type": "module",
-  "sideEffects": false,
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE",
-    "CHANGELOG.md"
-  ],
-  "bin": {
-    "contentia": "dist/cli.js"
+  "license": "MIT",
+  "author": {
+    "name": "Sem Postma",
+    "email": "sem@contentia.dev",
+    "url": "https://sem-postma.com"
   },
+  "sideEffects": false,
+  "type": "module",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -48,6 +36,15 @@
       "default": "./dist/index.js"
     }
   },
+  "bin": {
+    "contentia": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "clean": "rimraf dist .turbo",
     "build": "tsup && chmod +x dist/cli.js",
@@ -86,5 +83,8 @@
   },
   "engines": {
     "node": ">=24"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest';
 
 import { NotFoundError } from 'contentia/core';
 
-import * as Element from './contentia-element.js';
 import type { ContentiaElement } from './contentia-element.js';
+import * as Element from './contentia-element.js';
 import { iterateChunks } from './contentia-iterator.js';
 import {
   type ContentiaChunk,

@@ -107,7 +107,7 @@ const rowToStorageRow = (row: D1Row): StorageRow => ({
   parent_key: String(row.parent_key ?? ''),
   name: String(row.name ?? ''),
   stem: row.stem === null || row.stem === undefined ? null : String(row.stem),
-  type: (row.type === 'folder' ? 'folder' : 'file'),
+  type: row.type === 'folder' ? 'folder' : 'file',
   extension: row.extension === null || row.extension === undefined ? null : String(row.extension),
   content: row.content === null || row.content === undefined ? null : String(row.content),
   created_at: String(row.created_at ?? new Date(0).toISOString()),

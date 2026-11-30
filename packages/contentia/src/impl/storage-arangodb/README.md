@@ -98,9 +98,9 @@ db.contentia_folders.ensureIndex({
 });
 ```
 
-A missing collection fails every call with `InternalError`, not `NotFoundError`. The
-`(type, parent, name)` index makes extension-free key lookups an indexed read; uniqueness comes from
-`_key`, see [Concurrent writes](#concurrent-writes).
+A missing collection fails every call with `InternalError`, not `NotFoundError`. The `(type, parent,
+name)` index makes extension-free key lookups an indexed read; uniqueness comes from `_key`, see
+[Concurrent writes](#concurrent-writes).
 
 ## `_key` encoding
 
@@ -151,9 +151,9 @@ AQL responses come back as a cursor envelope (`{ result, hasMore, id, … }`). W
   empty folder document is removed with its own query, and anything else is skipped with a
   recoverable `NotFoundError`.
 - **`revisionId`** is the document's `_rev`, which ArangoDB changes on every write. Pass it back as
-  `metadata.revisionId` to `updateObject` and the update sends it as `_rev` with
-  `ignoreRevs: false`: if the document changed in the meantime, the update fails with
-  `VersionMismatchError`. Without a `revisionId` the last writer wins.
+  `metadata.revisionId` to `updateObject` and the update sends it as `_rev` with `ignoreRevs:
+  false`: if the document changed in the meantime, the update fails with `VersionMismatchError`.
+  Without a `revisionId` the last writer wins.
 - **Errors.** The ArangoDB `errorNum` decides first: 1210 → `EntryAlreadyExistsError`, 1200
   (`ERROR_ARANGO_CONFLICT`) → `VersionMismatchError`, 1202 (`ERROR_ARANGO_DOCUMENT_NOT_FOUND`) →
   `NotFoundError`. Otherwise HTTP 401 → `AuthenticationError`, 403 → `ForbiddenError`, any other 404

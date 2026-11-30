@@ -17,8 +17,8 @@ import { DocumentsRepository } from 'contentia/documents';
 import { InProcessLockManager } from 'contentia/locks/in-process';
 import type { Key, Lock, LockOwner, LockToken, OwnedLock } from 'contentia/storage';
 
-import { contentiaApi } from './index.js';
 import type { ContentiaApiOptions, User } from './index.js';
+import { contentiaApi } from './index.js';
 import { buildLocksApi } from './locks.js';
 
 const ALICE: LockOwner = { id: 'alice@example.com', name: 'Alice' };

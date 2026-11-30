@@ -1,9 +1,9 @@
 # Google Drive
 
 `contentia/storage/google-drive` is a `StorageRepository` on Google Drive through the Drive REST v3
-API. Each object is one Drive file and each folder is a real Drive folder
-(`mimeType: 'application/vnd.google-apps.folder'`). It only needs `fetch`, with no SDK dependency.
-You own the OAuth2 flow and pass in a static access token or a token provider.
+API. Each object is one Drive file and each folder is a real Drive folder (`mimeType:
+'application/vnd.google-apps.folder'`). It only needs `fetch`, with no SDK dependency. You own the
+OAuth2 flow and pass in a static access token or a token provider.
 
 ## Usage
 

@@ -69,24 +69,28 @@ async function write(
 
 function sync(documents: DocumentsRepository, fake: FakeLoaderContext) {
   const source = createDocumentsSyncSource(documents, 'posts', {});
-  return runSync(source, {
-    collection: 'posts',
-    store: fake.store,
-    meta: fake.meta,
-    logger: fake.logger,
-    entry: {},
-    generateDigest: fake.generateDigest,
-    refreshContextData: fake.refreshContextData,
-    toEntry: (record: SourceRecord) =>
-      toDataEntry(record, {
-        collection: 'posts',
-        entry: {},
-        render: {},
-        renderMarkdown: fake.renderMarkdown,
-        generateDigest: fake.generateDigest,
-        parseData: fake.parseData,
-      }),
-  }, {});
+  return runSync(
+    source,
+    {
+      collection: 'posts',
+      store: fake.store,
+      meta: fake.meta,
+      logger: fake.logger,
+      entry: {},
+      generateDigest: fake.generateDigest,
+      refreshContextData: fake.refreshContextData,
+      toEntry: (record: SourceRecord) =>
+        toDataEntry(record, {
+          collection: 'posts',
+          entry: {},
+          render: {},
+          renderMarkdown: fake.renderMarkdown,
+          generateDigest: fake.generateDigest,
+          parseData: fake.parseData,
+        }),
+    },
+    {},
+  );
 }
 
 describe.each(PROFILES)('$name', ({ create, expectedTier }) => {
@@ -193,24 +197,28 @@ describe.each(PROFILES)('$name', ({ create, expectedTier }) => {
     fake.resetTraffic();
 
     const source = createDocumentsSyncSource(documents, 'posts', {});
-    await runSync(source, {
-      collection: 'posts',
-      store: fake.store,
-      meta: fake.meta,
-      logger: fake.logger,
-      entry: {},
-      generateDigest: fake.generateDigest,
-      refreshContextData: { contentia: { changes: [{ key: 'posts/a', deleted: false }] } },
-      toEntry: (record: SourceRecord) =>
-        toDataEntry(record, {
-          collection: 'posts',
-          entry: {},
-          render: {},
-          renderMarkdown: fake.renderMarkdown,
-          generateDigest: fake.generateDigest,
-          parseData: fake.parseData,
-        }),
-    }, {});
+    await runSync(
+      source,
+      {
+        collection: 'posts',
+        store: fake.store,
+        meta: fake.meta,
+        logger: fake.logger,
+        entry: {},
+        generateDigest: fake.generateDigest,
+        refreshContextData: { contentia: { changes: [{ key: 'posts/a', deleted: false }] } },
+        toEntry: (record: SourceRecord) =>
+          toDataEntry(record, {
+            collection: 'posts',
+            entry: {},
+            render: {},
+            renderMarkdown: fake.renderMarkdown,
+            generateDigest: fake.generateDigest,
+            parseData: fake.parseData,
+          }),
+      },
+      {},
+    );
 
     expect(fake.traffic.set).toEqual(['a']);
     expect(fake.snapshot().get('a')?.data).toMatchObject({ title: 'A pushed' });

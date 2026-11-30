@@ -49,9 +49,8 @@ import.meta.glob('contentia:doc/posts/*?filter[type]=published&filter[depth]=2')
 
 The glob rewriter parses the query, maps it to `ListRecordsOptions`/`ListAtomsOptions`, and passes
 it to `listKeys` (which stops being "list-all-then-minimatch" and becomes "list-with-filters,
-minimatch only the residual pattern"). A dedicated typed helper
-(`contentiaGlob(pattern, { filter })`) is an alternative to stringly-typed query params — decide
-during design.
+minimatch only the residual pattern"). A dedicated typed helper (`contentiaGlob(pattern, { filter
+})`) is an alternative to stringly-typed query params — decide during design.
 
 **Open questions:** query-string vs typed-options ergonomics; how filters compose with the `*`/`**`
 pattern; whether to expose repository-native/custom filters generically or only the known ones; how
@@ -95,8 +94,8 @@ where the file lands.
   (`/assets/logo-a1b2c3.png`). So `import logoUrl from 'contentia:asset/media/logo.png'` yields the
   dist location of the binary.
 - **Dev:** no dist folder — serve the bytes from a dev middleware at a stable URL (e.g.
-  `/@contentia-asset/<key>`) and return that URL, so `contentia:asset/*` behaves the same in
-  `vite dev` and `vite build`.
+  `/@contentia-asset/<key>`) and return that URL, so `contentia:asset/*` behaves the same in `vite
+  dev` and `vite build`.
 - Default export = URL string. Optionally named exports for asset metadata (mime, width/height,
   size) when the repo/variations expose it. Typegen types the module as `{ default: string }` (+ any
   metadata fields).

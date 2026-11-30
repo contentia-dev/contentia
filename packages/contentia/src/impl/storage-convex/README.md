@@ -19,12 +19,12 @@ on your deployment URL (`https://<deployment>.convex.cloud`) with a body like:
 { "path": "contentia:getFile", "args": { "parent": "notes", "name": "hello" }, "format": "json" }
 ```
 
-Convex answers HTTP 200 with `{ "status": "success", "value": … }`, or HTTP 560 with
-`{ "status": "error", "errorMessage": …, "errorData": … }` when the function throws, and the data
-source unwraps that envelope. Each mutation runs as one Convex transaction, so the reference
-functions check and write in one step: `createFile` refuses a taken key, `updateFile` a stale
-revision, `removeFolder` a folder with something in it, and `removeFiles` deletes a whole batch
-atomically. See [Concurrent writes](#concurrent-writes).
+Convex answers HTTP 200 with `{ "status": "success", "value": … }`, or HTTP 560 with `{ "status":
+"error", "errorMessage": …, "errorData": … }` when the function throws, and the data source unwraps
+that envelope. Each mutation runs as one Convex transaction, so the reference functions check and
+write in one step: `createFile` refuses a taken key, `updateFile` a stale revision, `removeFolder` a
+folder with something in it, and `removeFiles` deletes a whole batch atomically. See
+[Concurrent writes](#concurrent-writes).
 
 ## Usage
 

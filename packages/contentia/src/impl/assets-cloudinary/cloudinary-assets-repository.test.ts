@@ -571,9 +571,12 @@ describe('CloudinaryAssetsRepository updateAsset', () => {
   it('fails with InvalidData for metadata Cloudinary would refuse, and sends nothing', async () => {
     seedResource('photo');
     const before = mock.requests.length;
-    const invalid: Array<Record<string, string>> = [{ alt: '' }, { 'a|b': 'x' }, { alt: 'x'.repeat(1025) }, {
-      alt: 'tab\there',
-    }];
+    const invalid: Array<Record<string, string>> = [
+      { alt: '' },
+      { 'a|b': 'x' },
+      { alt: 'x'.repeat(1025) },
+      { alt: 'tab\there' },
+    ];
     for (const customMetadata of invalid) {
       await expect(ContentiaTask.runPromise(makeRepo().updateAsset({ key: 'photo', customMetadata })))
         .rejects.toMatchObject({ code: InvalidData.CODE });

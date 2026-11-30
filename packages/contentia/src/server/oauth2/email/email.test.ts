@@ -11,7 +11,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { en, nl } from '../i18n/index.js';
 import type { User } from '../oauth2.js';
-import { requestPasswordReset, resetPassword } from './email.js';
 import type {
   EmailMessage,
   EmailProvider,
@@ -20,8 +19,9 @@ import type {
   PasswordResetConfig,
   PasswordResetToken,
 } from './email.js';
-import { renderPasswordResetEmail, renderPasswordResetText } from './templates/password-reset-email.js';
+import { requestPasswordReset, resetPassword } from './email.js';
 import type { PasswordResetEmailVars } from './templates/password-reset-email.js';
+import { renderPasswordResetEmail, renderPasswordResetText } from './templates/password-reset-email.js';
 
 // ---------------------------------------------------------------------------
 // Mock contentia/crypto so tests don't run bcrypt (slow) or timing delays

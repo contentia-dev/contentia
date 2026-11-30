@@ -90,8 +90,8 @@ parent folder, and every folder above it exists and is linked the same way.
 Every `tx/commit` body is one transaction at read committed: a read takes no lock, so a check in a
 `WHERE` can be stale by the time the same statement writes. Writing a property takes the node's
 write lock until the transaction ends, and reads after it see what other transactions committed.
-Where a check guards a write, the statement first writes a dummy property
-(`SET f._contentiaLock = true REMOVE f._contentiaLock`) to take that lock, as Neo4j's
+Where a check guards a write, the statement first writes a dummy property (`SET f._contentiaLock =
+true REMOVE f._contentiaLock`) to take that lock, as Neo4j's
 [concurrent data access](https://neo4j.com/docs/operations-manual/current/database-internals/concurrent-data-access/)
 docs describe.
 

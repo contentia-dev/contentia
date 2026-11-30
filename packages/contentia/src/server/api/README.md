@@ -126,8 +126,7 @@ authorize: ctx => {
 ## CORS
 
 Required when the Decap admin is served from a different origin than the API (e.g. `npx serve
-admin/`
-on `:5000` while the API runs on `:3000`):
+admin/` on `:5000` while the API runs on `:3000`):
 
 ```typescript
 contentiaApi({
@@ -191,9 +190,9 @@ When `locks` is omitted and the documents repository does not implement the lock
 returns `204 No Content` for every request (no-op) instead of `501`. Decap silently skips the lock
 banner rather than logging console errors on every entry navigation.
 
-The lock owner is always derived from the authenticated principal
-(`{ id: user.email, name: user.name ?? user.email }`) — never trusted from the request body — so a
-caller cannot release or override another user's lock.
+The lock owner is always derived from the authenticated principal (`{ id: user.email, name:
+user.name ?? user.email }`) — never trusted from the request body — so a caller cannot release or
+override another user's lock.
 
 ## License
 

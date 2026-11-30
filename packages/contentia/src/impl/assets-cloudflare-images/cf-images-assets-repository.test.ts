@@ -87,9 +87,10 @@ const createMockCfImages = (options: { patchMetadata?: 'merge' | 'replace' } = {
       const form = init?.body as FormData;
       const id = String(form.get('id') ?? `auto-${Date.now()}`);
       if (images.has(id)) {
-        return json({ success: false, errors: [{ code: 5409, message: 'Resource already exists' }], messages: [] }, {
-          status: 409,
-        });
+        return json(
+          { success: false, errors: [{ code: 5409, message: 'Resource already exists' }], messages: [] },
+          { status: 409 },
+        );
       }
       const fileBlob = form.get('file') as Blob | null;
       const body = fileBlob ? await fileBlob.text() : '';

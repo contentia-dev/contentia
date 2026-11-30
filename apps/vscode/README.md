@@ -64,6 +64,6 @@ After a change:
 - **`contentia`**: both bundle it, so do both.
 
 Tests: `pnpm --filter contentia-vscode test`. Besides unit tests, `serve-process.test.ts` starts the
-real `apps/cli/dist/cli.js` and browses it through the JSON:API proxy, so a change to the
-`serve --json` contract that the extension can't read fails there. Build the CLI first
-(`turbo run test` does).
+real `apps/cli/dist/cli.js` and browses it through the JSON:API proxy, so a change to the `serve
+--json` contract that the extension can't read fails there. Build the CLI first (`turbo run test`
+does).

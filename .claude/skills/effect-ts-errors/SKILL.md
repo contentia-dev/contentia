@@ -99,8 +99,8 @@ const validateAll = (data: Input) =>
 
 ## Common Mistakes
 
-- **Using `throw`**: Breaks the error channel. Always use `Effect.fail` or
-  `yield* new TaggedError()`.
+- **Using `throw`**: Breaks the error channel. Always use `Effect.fail` or `yield* new
+  TaggedError()`.
 - **Generic `catchAll`**: Swallows errors you didn't intend to handle. Prefer `catchTag`.
 - **Short-circuiting**: `Effect.all` stops at the first error by default. Use `{ mode: 'either' }`
   or `{ mode: 'validate' }` for accumulation.

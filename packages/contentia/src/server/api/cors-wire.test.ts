@@ -11,8 +11,8 @@
 import { serve, type ServerType } from '@hono/node-server';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { contentiaApi } from './index.js';
 import type { ContentiaApiOptions, User } from './index.js';
+import { contentiaApi } from './index.js';
 
 const MOCK_USER: User = { id: 'u1', email: 'test@example.com', name: 'Test User' };
 const ADMIN_ORIGIN = 'http://localhost:5000';

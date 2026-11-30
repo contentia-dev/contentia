@@ -1,10 +1,10 @@
-import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
 import type { ContentiaError } from 'contentia/core';
+import { ContentiaStream, ContentiaTask, NotFoundError } from 'contentia/core';
 import * as Effect from 'effect/Effect';
 import * as Result from 'effect/Result';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DrizzleDocumentsRepository } from './documents-repository.js';
 import type { DocumentModel, DrizzleDocumentsRepositoryOptions, RevisionModel } from './documents-repository.js';
+import { DrizzleDocumentsRepository } from './documents-repository.js';
 
 // ---- in-memory query builders + callbacks ----
 

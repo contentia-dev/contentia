@@ -1,39 +1,30 @@
 {
   "name": "@contentia/decap",
   "version": "0.1.0-alpha.3",
-  "publishConfig": {
-    "access": "public"
-  },
   "description": "Decap CMS backend for Contentia: a Decap admin reads and writes documents and media through the Contentia JSON:API.",
   "keywords": [
     "contentia",
     "headless",
     "content-management"
   ],
-  "author": {
-    "name": "Sem Postma",
-    "email": "sem@contentia.dev",
-    "url": "https://sem-postma.com"
-  },
   "homepage": "https://contentia.dev/guides/decap",
   "bugs": {
     "email": "sem@contentia.dev",
     "url": "https://github.com/contentia-dev/contentia/issues"
   },
-  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/contentia-dev/contentia.git",
     "directory": "packages/decap"
   },
-  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Sem Postma",
+    "email": "sem@contentia.dev",
+    "url": "https://sem-postma.com"
+  },
   "sideEffects": false,
-  "files": [
-    "dist",
-    "README.md",
-    "LICENSE",
-    "CHANGELOG.md"
-  ],
+  "type": "module",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -41,6 +32,12 @@
       "default": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "clean": "rimraf dist .turbo",
     "build": "tsc -p tsconfig.json",
@@ -53,21 +50,24 @@
   "dependencies": {
     "contentia": "workspace:*"
   },
-  "peerDependencies": {
-    "@laikacms/decap-cms": "^4.2.0",
-    "react": "^19.0.0"
-  },
   "devDependencies": {
     "@laikacms/decap-cms": "catalog:decap",
-    "@types/react": "catalog:types",
     "@types/node": "catalog:types",
+    "@types/react": "catalog:types",
     "effect": "catalog:default",
     "react": "catalog:react",
     "rimraf": "catalog:tools",
     "typescript": "catalog:tools",
     "vitest": "catalog:tools"
   },
+  "peerDependencies": {
+    "@laikacms/decap-cms": "^4.2.0",
+    "react": "^19.0.0"
+  },
   "engines": {
     "node": ">=24.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

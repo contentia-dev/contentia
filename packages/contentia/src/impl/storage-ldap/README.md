@@ -50,8 +50,8 @@ await repo.createObject({ type: 'object', key: 'notes/hello', content: { body: '
   throws "no such object".
 - `search` passes `attributes` to the server. The repository asks for `*` plus the revision
   attribute, because operational attributes only come back when named.
-- `del` and `modify` on a missing DN, and `add` under a missing parent, throw an error with
-  `name: 'LdapNoSuchObject'`.
+- `del` and `modify` on a missing DN, and `add` under a missing parent, throw an error with `name:
+  'LdapNoSuchObject'`.
 - `add` on an existing DN throws an error with `name: 'LdapEntryAlreadyExists'`.
 - `del` of an entry with children throws an error with `name: 'LdapNotAllowedOnNonLeaf'`.
 - `modify(dn, changes, { assertion })` sends `assertion` as the RFC 4528 Assertion Control (OID
@@ -60,10 +60,10 @@ await repo.createObject({ type: 'object', key: 'notes/hello', content: { body: '
   `unavailableCriticalExtension` (12): throw `name: 'LdapUnavailableCriticalExtension'`. Ignoring
   `assertion` silently turns a revision-checked update into a lost update.
 - Connection failures throw an error with `name: 'LdapConnectionFailed'`.
-- `bulkOps` runs a list of `add` / `modify` / `del` operations and returns one
-  `{ status: 'OK' | 'ERR', message?, name? }` per operation, where `name` is what the operation's
-  error would carry if thrown. Plain LDAP has no multi-entry transaction (RFC 5805 transactions are
-  server-dependent), so most implementations run the operations one by one.
+- `bulkOps` runs a list of `add` / `modify` / `del` operations and returns one `{ status: 'OK' |
+  'ERR', message?, name? }` per operation, where `name` is what the operation's error would carry if
+  thrown. Plain LDAP has no multi-entry transaction (RFC 5805 transactions are server-dependent), so
+  most implementations run the operations one by one.
 
 With [ldapts](https://github.com/ldapts/ldapts), the control is a small `Control` subclass, and the
 result code on its errors (`err.code`) gives the name: 32 `LdapNoSuchObject`, 66

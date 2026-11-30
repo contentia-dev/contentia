@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { defaultMessages } from '../i18n/index.js';
 import { generatePasskeyScript, getAuthorizationPageHTML } from './authorization-page.js';
 import { oauthErrorResponse, renderErrorPage } from './error.js';
+import type { TemplateVariables } from './html.js';
 import {
   buildCspWithLogo,
   escapeHtml,
@@ -17,11 +18,10 @@ import {
   processCustomLogo,
   templateVars,
 } from './html.js';
-import type { TemplateVariables } from './html.js';
 import { generateWebAuthnScript, renderEnhancedLoginPage } from './login-page.js';
 import { renderLogoutAllSuccessPage, renderLogoutSuccessPage } from './logout-page.js';
-import { renderPasskeySetupPage } from './passkey-setup-page.js';
 import type { PasskeySetupPageOptions } from './passkey-setup-page.js';
+import { renderPasskeySetupPage } from './passkey-setup-page.js';
 import {
   renderForgotPasswordPage,
   renderForgotPasswordSuccessPage,

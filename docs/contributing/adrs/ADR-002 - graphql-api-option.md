@@ -139,8 +139,8 @@ GraphQL is removed from the ROADMAP's "Planned" list and moved to a "Not current
 **Future-proofing guards (zero cost)**
 
 - The `Capabilities` schema (established by ADR-001) already supports optional capability
-  advertisement. A future GraphQL implementation could add
-  `graphqlCapability: { supported: true, endpoint: string }` without breaking existing consumers.
+  advertisement. A future GraphQL implementation could add `graphqlCapability: { supported: true,
+  endpoint: string }` without breaking existing consumers.
 - No reserved fields are required; GraphQL is purely additive.
 
 **Pros**

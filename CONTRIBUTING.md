@@ -30,9 +30,9 @@ the scan if `trufflehog` is not on `PATH`.
 
 ## Security report
 
-`pnpm security` runs every installed scanner and prints one summary: dependency advisories
-(`pnpm audit`, OSV-Scanner), static analysis (Semgrep), secrets in git history (gitleaks), and the
-repo's OpenSSF Scorecard score. Scanners that are not installed are skipped:
+`pnpm security` runs every installed scanner and prints one summary: dependency advisories (`pnpm
+audit`, OSV-Scanner), static analysis (Semgrep), secrets in git history (gitleaks), and the repo's
+OpenSSF Scorecard score. Scanners that are not installed are skipped:
 
 ```bash
 brew install osv-scanner semgrep gitleaks scorecard

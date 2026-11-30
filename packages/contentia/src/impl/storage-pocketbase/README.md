@@ -109,10 +109,10 @@ escapePbFilterValue(`hello "world"`);
 
 - **`ifAbsent`: `enforced`.** The unique index on `path` makes PocketBase refuse a second record for
   a key, also when two creates race past the duplicate lookup. An object's `path` carries no
-  extension, so this holds across extensions too. PocketBase answers 400 with
-  `data.path.code: "validation_not_unique"`, and `createObject` fails with
-  `EntryAlreadyExistsError`. A folder record that another writer creates first, while `createObject`
-  writes the ancestors of a new key, counts as created.
+  extension, so this holds across extensions too. PocketBase answers 400 with `data.path.code:
+  "validation_not_unique"`, and `createObject` fails with `EntryAlreadyExistsError`. A folder record
+  that another writer creates first, while `createObject` writes the ancestors of a new key, counts
+  as created.
 - **`ifVersion`: `best-effort`.** PocketBase's `PATCH` takes no precondition. `updateObject`
   compares the given `revisionId` with a fresh read, then patches: a write that lands in between
   wins.

@@ -24,8 +24,8 @@ import type {
   UnpublishedUpdate,
 } from 'contentia/documents';
 import { DocumentsCompatibilityDate, DocumentsRepository } from 'contentia/documents';
-import { applyPagination } from 'contentia/storage';
 import type { Key, StorageObject, StorageObjectContent, StorageRepository } from 'contentia/storage';
+import { applyPagination } from 'contentia/storage';
 
 /**
  * Run a child ContentiaStream and collect data into a flat array, forwarding any

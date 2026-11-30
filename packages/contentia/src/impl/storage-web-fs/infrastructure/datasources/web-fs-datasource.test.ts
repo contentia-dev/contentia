@@ -1,3 +1,4 @@
+import type { ContentiaResult } from 'contentia/core';
 import {
   DirInsteadOfFile,
   FileInsteadOfDir,
@@ -9,7 +10,6 @@ import {
   QuotaExceededError,
   StaleHandleError,
 } from 'contentia/core';
-import type { ContentiaResult } from 'contentia/core';
 import * as Result from 'effect/Result';
 
 import { describe, expect, it } from 'vitest';

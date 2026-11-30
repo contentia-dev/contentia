@@ -49,8 +49,8 @@ vi.mock('./email/email.js', () => ({
 // Imports after mock registration
 import { verifyPassword } from 'contentia/crypto';
 import type { PasswordResetConfig } from './email/email.js';
-import { contentiaOauth2, handleAuthorize } from './oauth2.js';
 import type { CaptchaConfig, OAuthCallbacks, OAuthConfig, User } from './oauth2.js';
+import { contentiaOauth2, handleAuthorize } from './oauth2.js';
 import { getAuthorizationPageHTML } from './templates/authorization-page.js';
 import { renderForgotPasswordPage } from './templates/password-reset-pages.js';
 

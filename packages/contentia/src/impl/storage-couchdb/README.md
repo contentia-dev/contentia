@@ -35,9 +35,9 @@ await repo.removeAtoms(['notes/hello']).collect();
 
 `CouchDbDataSource` takes `url` (the server URL including the database name), `auth` and an optional
 `fetch`. `CouchDbStorageRepository` takes `dataSource`, `serializerRegistry`,
-`defaultFileExtension`, and optionally `ignoreList` (default
-`['**/.keep', '**/.DS_Store', '**/Thumbs.db', '**/desktop.ini', '**/.catalog', '**/.contentia']`,
-see [ignore lists](../../domain/storage/README.md#ignore-lists)) and `determineExtension`.
+`defaultFileExtension`, and optionally `ignoreList` (default `['**/.keep', '**/.DS_Store',
+'**/Thumbs.db', '**/desktop.ini', '**/.catalog', '**/.contentia']`, see
+[ignore lists](../../domain/storage/README.md#ignore-lists)) and `determineExtension`.
 
 ## Document shape
 

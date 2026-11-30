@@ -1,21 +1,24 @@
 {
   "name": "contentia-vscode",
-  "private": true,
-  "version": "0.0.0",
   "displayName": "Contentia",
+  "version": "0.0.0",
+  "private": true,
   "description": "Browse Contentia content (folders, objects, documents) from VS Code.",
-  "publisher": "contentia",
-  "license": "MIT",
-  "repository": "https://github.com/contentia-dev/contentia",
-  "icon": "media/contentia-icon.png",
-  "engines": {
-    "vscode": "^1.146.0"
-  },
   "categories": [
     "Other"
   ],
+  "repository": "https://github.com/contentia-dev/contentia",
+  "license": "MIT",
+  "publisher": "contentia",
   "main": "./dist/extension.cjs",
-  "activationEvents": [],
+  "scripts": {
+    "clean": "rimraf dist .turbo",
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc -p tsconfig.test.json"
+  },
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -186,14 +189,7 @@
       }
     }
   },
-  "scripts": {
-    "clean": "rimraf dist .turbo",
-    "build": "tsup",
-    "dev": "tsup --watch",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc -p tsconfig.test.json"
-  },
+  "activationEvents": [],
   "devDependencies": {
     "@contentia/cli": "workspace:*",
     "@types/node": "catalog:types",
@@ -203,5 +199,9 @@
     "tsup": "catalog:tools",
     "typescript": "catalog:tools",
     "vitest": "catalog:tools"
-  }
+  },
+  "engines": {
+    "vscode": "^1.146.0"
+  },
+  "icon": "media/contentia-icon.png"
 }

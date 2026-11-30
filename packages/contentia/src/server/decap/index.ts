@@ -12,8 +12,8 @@ import { markdownSerializer } from 'contentia/storage-serializers-markdown';
 import { rawSerializer } from 'contentia/storage-serializers-raw';
 import { yamlSerializer } from 'contentia/storage-serializers-yaml';
 
-import { contentiaApi } from '../api/index.js';
 import type { ContentiaApi, User } from '../api/index.js';
+import { contentiaApi } from '../api/index.js';
 
 export { ContentiaApi };
 

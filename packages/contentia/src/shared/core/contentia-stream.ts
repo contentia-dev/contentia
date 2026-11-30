@@ -10,8 +10,8 @@ import type * as Scope from 'effect/Scope';
 
 import type { ContentiaError } from 'contentia/core';
 
-import * as Element from './contentia-element.js';
 import type { ContentiaElement } from './contentia-element.js';
+import * as Element from './contentia-element.js';
 import { defineMember, iterateItems } from './contentia-iterator.js';
 import type { ContentiaMetadataEmit } from './contentia-task.js';
 import type { ContentiaDone, ContentiaProgress, RunOptions } from './contentia-types.js';

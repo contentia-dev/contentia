@@ -66,11 +66,12 @@ const requestOf = (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
 };
 
 /** The fake, except that requests matching `when` get `response` instead. */
-const answering = (
-  when: (request: { method: string, path: string }) => boolean,
-  response: () => Response,
-): typeof fetch =>
-async (input, init) => (when(requestOf(input, init)) ? response() : couch.fetch(input, init));
+const answering =
+  (
+    when: (request: { method: string, path: string }) => boolean,
+    response: () => Response,
+  ): typeof fetch =>
+  async (input, init) => (when(requestOf(input, init)) ? response() : couch.fetch(input, init));
 
 const isFind = (r: { method: string, path: string }) => r.method === 'POST' && r.path === '_find';
 

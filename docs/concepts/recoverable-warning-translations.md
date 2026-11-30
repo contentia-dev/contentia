@@ -7,12 +7,12 @@ optional `translation` field:
 public translation?: { title?: TranslationKey, message?: TranslationKey };
 ```
 
-[`TranslationKey`](../reference/api/contentia/i18n/type-aliases/TranslationKey)
-(`import type { TranslationKey } from 'contentia/i18n'`) is `keyof Translation`, where `Translation`
-is the flat key→string catalog declared in `packages/contentia/src/shared/i18n/types.ts` and
-populated per-locale in `packages/contentia/src/shared/i18n/translations/{en,nl}.ts`. `en.ts` is the
-source of truth: every key added there must get a matching entry in every other locale file
-(enforced by `translations.test.ts`).
+[`TranslationKey`](../reference/api/contentia/i18n/type-aliases/TranslationKey) (`import type {
+TranslationKey } from 'contentia/i18n'`) is `keyof Translation`, where `Translation` is the flat
+key→string catalog declared in `packages/contentia/src/shared/i18n/types.ts` and populated
+per-locale in `packages/contentia/src/shared/i18n/translations/{en,nl}.ts`. `en.ts` is the source of
+truth: every key added there must get a matching entry in every other locale file (enforced by
+`translations.test.ts`).
 
 This doc defines the key-naming convention for warnings emitted via `emit.recoverableError(...)`
 (the [`ContentiaStream`](../reference/api/contentia/core/namespaces/ContentiaStream/)
@@ -66,8 +66,7 @@ Add the key to three places, in this order:
    (quoted, since it contains dots), typed `string`.
 2. `packages/contentia/src/shared/i18n/translations/en.ts` — add the canonical English string. This
    is the locale `translations.test.ts` diffs every other locale against.
-3. `packages/contentia/src/shared/i18n/translations/nl.ts` — add the Dutch translation. CI
-   (`pnpm
+3. `packages/contentia/src/shared/i18n/translations/nl.ts` — add the Dutch translation. CI (`pnpm
    test`) fails if a locale is missing a key `en.ts` declares.
 
 `TranslationKey` is exported from the package's `./i18n` subpath export (`contentia/i18n`), which is
@@ -104,8 +103,8 @@ A consumer with the `translation.message` key can resolve display text via the e
 e.g.:
 
 ```ts
-import { defaultMessages } from 'contentia/i18n';
 import type { Translation } from 'contentia/i18n';
+import { defaultMessages } from 'contentia/i18n';
 
 function localize(key: string, catalog: Translation = defaultMessages): string {
   return (catalog as Record<string, string>)[key] ?? key;

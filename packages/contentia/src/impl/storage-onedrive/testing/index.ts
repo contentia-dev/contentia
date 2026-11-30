@@ -242,9 +242,7 @@ export const createMockOneDrive = (options: MockOneDriveOptions = {}) => {
       };
       batchBodies.push(batchBody);
       if (batchBody.requests.length > MAX_BATCH_REQUESTS) {
-        return Response.json({ error: { code: 'BadRequest', message: 'Too many requests in batch' } }, {
-          status: 400,
-        });
+        return Response.json({ error: { code: 'BadRequest', message: 'Too many requests in batch' } }, { status: 400 });
       }
       const responses = batchBody.requests.map(req => {
         const result = handle(req.method.toUpperCase(), req.url, req.body);

@@ -103,8 +103,8 @@ To pass these types through without any checks, add them to `ignoreExtensions` i
 2. **Antivirus Scanning** - Use dedicated malware detection services
 3. **Access Restrictions** - Limit file access permissions
 4. **CDN Delivery** - Serve files through secure CDNs with proper headers
-5. **Content-Type Headers** - Always set correct `Content-Type` and
-   `X-Content-Type-Options: nosniff`
+5. **Content-Type Headers** - Always set correct `Content-Type` and `X-Content-Type-Options:
+   nosniff`
 
 ### Liability
 

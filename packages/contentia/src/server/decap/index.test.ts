@@ -13,8 +13,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createEmbeddedContentia, DEFAULT_DEV_TOKEN } from './index.js';
 import type { EmbeddedContentiaOptions } from './index.js';
+import { createEmbeddedContentia, DEFAULT_DEV_TOKEN } from './index.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
