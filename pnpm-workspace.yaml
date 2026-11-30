@@ -15,29 +15,29 @@ catalogs:
     "@astrojs/check": "^0.9.12"
     "@astrojs/mdx": "^8.1.6"
     "@astrojs/react": "^7.1.9"
-    "astro": "^7.4.12"
+    "astro": "^7.4.13"
 
   aws:
     "aws-jwt-verify": "^5.2.1"
   default:
-    "@effect/platform-node": "^4.1.4"
-    "@effect/platform-node-shared": "^4.1.4"
+    "@effect/platform-node": "^4.1.7"
+    "@effect/platform-node-shared": "^4.1.7"
     "@mdx-js/rollup": "^3.1.1"
     "@tailwindcss/vite": "^4.3.5"
     "bcryptjs": "^3.0.3"
-    "effect": "^4.1.4"
-    "es-module-lexer": "^3.0.4"
+    "effect": "^4.1.7"
+    "es-module-lexer": "^3.0.5"
     "gray-matter": "^4.0.3"
     "js-yaml": "^5.5.0"
     "jsonwebtoken": "^9.0.3"
     "jwt-decode": "^4.0.0"
     "magic-string": "^1.4.5"
-    "minimatch": "^11.0.8"
+    "minimatch": "^11.0.9"
     "tailwindcss": "^4.3.5"
     "trash": "^10.1.1"
-    "undici": "^8.12.4"
+    "undici": ^8.14.0
     "uuid": "^14.0.3"
-    "ws": "^8.23.0"
+    "ws": "^8.23.1"
     "yaml": "^2.9.1"
 
   # The Decap CMS distribution @contentia/decap is built against (a peer there; dev-only here).
@@ -45,19 +45,19 @@ catalogs:
     "@laikacms/decap-cms": "^4.2.0"
 
   docs:
-    "mermaid": "^12.3.0"
+    "mermaid": "^12.4.0"
     "typedoc": "^0.28.20"
     "typedoc-plugin-markdown": "^4.14.1"
     "typedoc-vitepress-theme": "^1.1.4"
-    "vitepress-openapi": "0.2.14"
+    "vitepress-openapi": "0.2.22"
 
   lint:
     "@eslint/js": "^10.0.1"
-    "@typescript-eslint/eslint-plugin": "^8.72.2"
-    "@typescript-eslint/parser": "^8.72.2"
-    "eslint": "^10.15.0"
+    "@typescript-eslint/eslint-plugin": "^8.74.0"
+    "@typescript-eslint/parser": "^8.74.0"
+    "eslint": "^10.16.0"
     "globals": "^17.14.0"
-    "typescript-eslint": "^8.72.2"
+    "typescript-eslint": "^8.74.0"
     # typescript-eslint loads `typescript` as a peer and refuses TS 7, so the root (where ESLint
     # runs) aliases it to the TS 6 API. Packages keep `catalog:tools` and build with TS 7's tsc.
     # Drop this once typescript-eslint supports TS 7:
@@ -73,6 +73,17 @@ catalogs:
     "@octokit/auth-app": "^8.3.1"
     "@octokit/rest": "^22.0.1"
 
+  peers:
+    "@cloudflare/workers-types": "*"
+    "@modelcontextprotocol/sdk": "1.x"
+    "@octokit/auth-app": ">=8"
+    "astro": ">=7"
+    "react": ">=19"
+    "rolldown": ">=1"
+    "typescript": ">=5"
+    "vite": ">=8"
+    "@octokit/rest": ">=22"
+
   react:
     "@vitejs/plugin-react": "^6.3.0"
     "react": "^19.3.1"
@@ -83,64 +94,44 @@ catalogs:
     "json-schema": "^0.4.0"
 
   server:
-    "@hono/node-server": "^2.1.8"
-    "hono": "^4.13.18"
+    "@hono/node-server": "^2.1.11"
+    "hono": "^4.13.23"
 
   tanstack:
     "@tanstack/react-router": "1.170.46"
-    "@tanstack/router-plugin": "^1.169.0"
+    "@tanstack/router-plugin": "^1.170.0"
 
   tools:
-    "@vitest/coverage-v8": "^5.1.0"
+    "@changesets/cli": "^3.1.0"
+    "@vitest/coverage-v8": "^5.1.2"
+    "dprint": "^0.65.0"
+    "husky": "^9.1.7"
     "rimraf": "^6.1.4"
-    "rolldown": "^1.3.2"
+    "rolldown": "^1.3.4"
     "tsup": "^9.0.0"
-    "turbo": "^2.11.11"
+    "tsc-alias": "^1.9.12"
+    "turbo": "^2.11.13"
     "typescript": "^6.0.3"
-    "vite": "^8.3.8"
-    "vitest": "^5.1.0"
+    "vite": "^8.4.0"
+    "vitest": "^5.1.2"
 
   types:
-    "@cloudflare/workers-types": "^5.20261115.1"
+    "@cloudflare/workers-types": "^5.20261129.1"
     "@types/bcryptjs": "^3.0.0"
     "@types/js-yaml": "^4.0.9"
     "@types/json-schema": "^7.0.15"
     "@types/jsonwebtoken": "^9.0.10"
     "@types/jwt-decode": "^3.1.0"
     "@types/mdx": "^2.0.14"
-    "@types/node": "^26.6.6"
-    "@types/react": "^19.3.0"
+    "@types/node": "^24.19.4"
+    "@types/react": "^19.3.3"
     "@types/react-dom": "^19.3.0"
     "@types/uuid": "^11.0.0"
+    "@types/vscode": "^1.146.0"
 
   vue:
     "vitepress": "^1.6.4"
-    "vue": "^3.5.45"
-
-overrides:
-  axios@>=1.0.0 <1.20.0: ^1.20.0
-  brace-expansion@>=3.0.0 <5.0.7: ^5.0.7
-  brace-expansion@>=4.0.0 <5.0.12: ^5.0.12
-  effect@>=4.0.0-beta.0 <4.0.0-beta.103: ^4.0.0
-  esbuild@<=0.24.2: ^0.25.0
-  follow-redirects@>=1.16.0 <=1.16.1: ^1.16.2
-  happy-dom@<=20.14.6: ^21.0.0
-  happy-dom@>=17.0.0 <=21.0.3: ^21.0.4
-  js-yaml@>=3.0.0 <3.15.2: ^3.15.2
-  jsdom: "^31.0.1"
-  markdown-it@<14.3.3: ^14.3.3
-  minimatch@>=7.0.0 <11.0.1: ^11.0.1
-  nanoid@<3.3.18: ^3.3.18
-  postcss@<=8.5.22: ^8.5.23
-  smol-toml@<=1.8.0: ^1.9.0
-  source-map-js@>=1.0.0 <1.2.2: ^1.2.2
-  stylus: "-"
-  toml@<=5.0.0: ^5.0.1
-  # CVE-2026-118764 has no 10.x fix, but typedoc can't run on minimatch 11 (it calls the removed
-  # `Minimatch#matchOne`). It only matches our own entry-point globs at docs-build time, so keep it
-  # on 10.x until typedoc supports 11.
-  typedoc>minimatch: ^10.2.5
-  vite@<=6.4.3: ^6.4.4
+    "vue": "^3.5.46"
 
 # Warn, do not fail, on unmet peer dependency ranges
 strictPeerDependencies: false
@@ -151,7 +142,3 @@ allowBuilds:
   esbuild: true
   msgpackr-extract: true
   vue-demi: true
-
-minimumReleaseAgeExclude:
-  - "@cloudflare/workers-types@5.20261115.1"
-  - vitepress-openapi@0.2.14

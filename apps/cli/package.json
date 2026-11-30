@@ -70,7 +70,7 @@
     "ws": "catalog:default"
   },
   "devDependencies": {
-    "@hono/node-server": "^2.1.8",
+    "@hono/node-server": "catalog:server",
     "@octokit/rest": "catalog:octokit",
     "@types/js-yaml": "catalog:types",
     "@types/node": "catalog:types",

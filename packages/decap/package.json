@@ -61,8 +61,8 @@
     "vitest": "catalog:tools"
   },
   "peerDependencies": {
-    "@laikacms/decap-cms": "^4.2.0",
-    "react": "^19.0.0"
+    "@laikacms/decap-cms": "catalog:decap",
+    "react": "catalog:peers"
   },
   "engines": {
     "node": ">=24.0.0"

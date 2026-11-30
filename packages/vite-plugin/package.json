@@ -65,9 +65,9 @@
     "vitest": "catalog:tools"
   },
   "peerDependencies": {
-    "rolldown": ">=1",
-    "typescript": ">=5",
-    "vite": ">=8"
+    "rolldown": "catalog:peers",
+    "typescript": "catalog:peers",
+    "vite": "catalog:peers"
   },
   "peerDependenciesMeta": {
     "rolldown": {

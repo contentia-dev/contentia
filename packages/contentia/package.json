@@ -872,15 +872,15 @@
     "@types/json-schema": "catalog:types",
     "@types/node": "catalog:types",
     "rimraf": "catalog:tools",
-    "tsc-alias": "^1.9.10",
+    "tsc-alias": "catalog:tools",
     "typescript": "catalog:tools",
     "vitest": "catalog:tools"
   },
   "peerDependencies": {
-    "@cloudflare/workers-types": "*",
-    "@modelcontextprotocol/sdk": "^1.32.1",
-    "@octokit/auth-app": "^7.1.4",
-    "@octokit/rest": "^22.0.1"
+    "@cloudflare/workers-types": "catalog:peers",
+    "@modelcontextprotocol/sdk": "catalog:peers",
+    "@octokit/auth-app": "catalog:peers",
+    "@octokit/rest": "catalog:peers"
   },
   "peerDependenciesMeta": {
     "@cloudflare/workers-types": {
@@ -897,7 +897,7 @@
     }
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.0.0"
   },
   "publishConfig": {
     "access": "public"

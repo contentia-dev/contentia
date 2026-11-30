@@ -94,7 +94,7 @@
     "vitest": "catalog:tools"
   },
   "peerDependencies": {
-    "astro": ">=7"
+    "astro": "catalog:peers"
   },
   "peerDependenciesMeta": {
     "astro": {

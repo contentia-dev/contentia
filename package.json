@@ -1,8 +1,8 @@
 {
   "private": true,
   "description": "Contentia workspace root.",
-  "license": "MIT",
   "repository": "https://github.com/contentia-dev/contentia",
+  "license": "MIT",
   "scripts": {
     "clean": "rimraf --glob '**/node_modules' '**/dist' '**/.turbo' '**/cdk.out' '**/.tanstack/*' '**/.wrangler/*'",
     "build": "turbo run build",
@@ -22,25 +22,25 @@
     "prepare": "husky"
   },
   "devDependencies": {
-    "@changesets/cli": "^3.0.3",
+    "@changesets/cli": "catalog:tools",
     "@eslint/js": "catalog:lint",
     "@types/node": "catalog:types",
     "@typescript-eslint/eslint-plugin": "catalog:lint",
     "@typescript-eslint/parser": "catalog:lint",
     "@vitest/coverage-v8": "catalog:tools",
-    "dprint": "^0.64.3",
+    "dprint": "catalog:tools",
     "eslint": "catalog:lint",
     "globals": "catalog:lint",
-    "husky": "^9.1.7",
+    "husky": "catalog:tools",
     "rimraf": "catalog:tools",
     "turbo": "catalog:tools",
     "typescript": "catalog:lint",
     "typescript-eslint": "catalog:lint",
     "vitest": "catalog:tools"
   },
-  "packageManager": "pnpm@12.18.0",
+  "packageManager": "pnpm@12.23.0",
   "engines": {
-    "node": "24.x",
+    "node": ">=24",
     "pnpm": ">=12 <13"
   }
 }
