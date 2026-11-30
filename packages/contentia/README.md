@@ -32,9 +32,9 @@
   <a href="https://socket.dev/npm/package/contentia"><img src="https://socket.dev/api/badge/npm/package/contentia" alt="Socket supply-chain score"></a>
 </p>
 <p align="center">
-  <a href="https://sonarcloud.io/summary/overall?id=contentia-dev_contentia"><img src="https://sonarcloud.io/api/project_badges/measure?project=contentia-dev_contentia&amp;metric=security_rating" alt="Security Rating"></a>
-  <a href="https://sonarcloud.io/summary/overall?id=contentia-dev_contentia"><img src="https://sonarcloud.io/api/project_badges/measure?project=contentia-dev_contentia&amp;metric=vulnerabilities" alt="Vulnerabilities"></a>
-  <a href="https://sonarcloud.io/summary/overall?id=contentia-dev_contentia"><img src="https://sonarcloud.io/api/project_badges/measure?project=contentia-dev_contentia&amp;metric=alert_status" alt="Quality Gate"></a>
+  <a href="https://sonarcloud.io/summary/overall?id=echo-sierra-studio_contentia"><img src="https://sonarcloud.io/api/project_badges/measure?project=echo-sierra-studio_contentia&amp;metric=security_rating" alt="Security Rating"></a>
+  <a href="https://sonarcloud.io/summary/overall?id=echo-sierra-studio_contentia"><img src="https://sonarcloud.io/api/project_badges/measure?project=echo-sierra-studio_contentia&amp;metric=vulnerabilities" alt="Vulnerabilities"></a>
+  <a href="https://sonarcloud.io/summary/overall?id=echo-sierra-studio_contentia"><img src="https://sonarcloud.io/api/project_badges/measure?project=echo-sierra-studio_contentia&amp;metric=alert_status" alt="Quality Gate"></a>
 </p>
 
 One content API over any storage backend. Put your own UI or an existing admin in front of it, and

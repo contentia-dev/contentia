@@ -1,21 +1,13 @@
-# OpenSSF Scorecard: grades the repo's supply-chain security (0-10) and
-# publishes the result to api.scorecard.dev, which serves the README badge.
-#
-# Owner-approved exception to the Actions freeze in AGENTS.md: the score can
-# only be published from this action. It is a report, not a check gate; local
-# gates stay in .husky/. `pnpm security` runs the same scan locally.
-#
-# scorecard-action refuses to publish unless this file keeps to its rules: no
-# top-level env/defaults, GitHub-hosted runner, and only these steps.
+# Run Scorecard only when main changes, alongside the package release workflow.
+# GitHub's default branch is develop, so scorecard-action cannot run here: it
+# requires the default branch even when publication is disabled. The public
+# badge is updated by Scorecard's own crawl; this workflow keeps a report for
+# the commit that releases packages.
 name: Scorecard
 
 on:
   push:
-    branches: [ develop ]
-  schedule:
-    - cron: '17 4 * * 1'
-  # Re-score when branch protection changes, since that moves the score.
-  branch_protection_rule:
+    branches: [main]
 
 permissions: read-all
 
@@ -23,25 +15,29 @@ jobs:
   analysis:
     name: Scorecard analysis
     runs-on: ubuntu-latest
-    permissions:
-      # Upload the SARIF to the Security tab.
-      security-events: write
-      # OIDC token that proves to api.scorecard.dev the result came from here.
-      id-token: write
+    timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: Download Scorecard CLI
+        env:
+          SCORECARD_VERSION: 5.7.0
+          SCORECARD_SHA256: 3b08ec0a8681806c3e744ec9210742a502c7d66f06f25523b70f7128738235d3
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/scorecard.tar.gz" \
+            "https://github.com/ossf/scorecard/releases/download/v${SCORECARD_VERSION}/scorecard_${SCORECARD_VERSION}_linux_amd64.tar.gz"
+          echo "${SCORECARD_SHA256}  $RUNNER_TEMP/scorecard.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/scorecard.tar.gz" -C "$RUNNER_TEMP" scorecard
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
-      - name: Run analysis
-        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
-        with:
-          results_file: results.sarif
-          results_format: sarif
-          publish_results: true
+      - name: Analyze release commit
+        env:
+          GITHUB_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          scorecard --repo=github.com/contentia-dev/contentia \
+            --commit="$GITHUB_SHA" --format=json --output=scorecard.json
+          jq -r '"OpenSSF Scorecard: \(.score)/10"' scorecard.json >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload to code scanning
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - name: Save Scorecard report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          sarif_file: results.sarif
+          name: scorecard-report
+          path: scorecard.json

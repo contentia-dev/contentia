@@ -12,8 +12,8 @@ pnpm test
 
 ## Local CI gate (husky hooks)
 
-CI checks run locally via husky — there are no GitHub Actions check workflows. (The weekly OpenSSF
-Scorecard workflow only publishes the README badge score; it gates nothing.)
+CI checks run locally via husky — there are no GitHub Actions check workflows. The OpenSSF Scorecard
+workflow reports on pushes to `main`; it gates nothing.
 
 | Hook         | What runs                                                                                                                 |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------- |
