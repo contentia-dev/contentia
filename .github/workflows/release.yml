@@ -1,9 +1,7 @@
 name: Release
 
-# Publishes the npm packages from main, with provenance: npm records that each
-# tarball was built from this commit by this workflow, and users can check it
-# with `npm audit signatures`. `changeset publish` skips versions that are
-# already on npm, so a push to main without a version bump publishes nothing.
+# Stages the npm packages from main, with provenance. A maintainer reviews and
+# approves each staged version on npm with 2FA before it becomes installable.
 #
 # Nothing is published unless the checks pass: the same format, lint,
 # typecheck, test and CLI smoke checks the husky hooks run, plus a gitleaks
@@ -11,8 +9,8 @@ name: Release
 # Actions minutes down; develop relies on the hooks. A manual run on any other
 # branch runs the checks and skips the publish.
 #
-# npm accepts the publish through trusted publishing (OIDC), so no npm token is
-# needed. See RELEASING.md for the initial package bootstrap process.
+# npm accepts the stage through trusted publishing (OIDC), so no npm token is
+# needed. See RELEASING.md for approval and GitHub release steps.
 on:
   push:
     branches: [ main ]
@@ -21,7 +19,7 @@ on:
 permissions:
   contents: read
 
-# One release at a time, and never cancel one halfway through publishing.
+# One release at a time, and never cancel one halfway through staging.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -92,14 +90,14 @@ jobs:
         run: pnpm smoke:cli
 
   npm:
-    name: Publish to npm
+    name: Stage on npm
     needs: [ secrets, checks ]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: release
     permissions:
-      contents: write # push the release tags and create the GitHub release
-      id-token: write # trusted publishing and provenance
+      contents: read
+      id-token: write # trusted staging and provenance
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,7 +105,7 @@ jobs:
           fetch-depth: 0
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      # No dependency cache: a poisoned cache entry would end up in what we publish.
+      # No dependency cache: a poisoned cache entry would end up in what we stage.
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -116,19 +114,20 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Build
         run: pnpm turbo run build --filter='./packages/*' --filter=@contentia/cli
-      - name: Publish
+      - name: Stage packages
         run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          pnpm release
-      - name: Push tags and create the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
+          pnpm -r --filter './packages/*' --filter @contentia/cli \
+            stage publish --tag latest --access public
+      - name: Approval instructions
         run: |
-          git push origin --tags
           version=$(node -p "require('./packages/contentia/package.json').version")
-          # changeset publish tags each package it publishes; no tag, nothing to release.
-          git rev-parse -q --verify "refs/tags/contentia@$version" >/dev/null || exit 0
-          gh release view "v$version" >/dev/null 2>&1 && exit 0
-          prerelease=$([[ $version == *-* ]] && echo --prerelease || true)
-          gh release create "v$version" --target "$GITHUB_SHA" --title "v$version" --generate-notes $prerelease
+          {
+            echo "Review the staged packages on npm and approve them with 2FA."
+            echo "Staged tag: latest. No npm dist-tag permission is required."
+            if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+              echo "GitHub release tag v$version already exists."
+            else
+              echo "After approval, tag this commit to create the GitHub release:"
+              echo "git tag v$version $GITHUB_SHA && git push origin v$version"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
