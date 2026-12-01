@@ -6,6 +6,8 @@ working tree rather than a published release. It currently contains no apps.
 
 ## Setup (for a future in-repo example)
 
+Use pnpm 12.23.0, the version pinned in the repository root.
+
 Build the library first (from the repo root), then install here:
 
 ```sh

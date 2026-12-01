@@ -17,8 +17,14 @@
   <a href="https://github.com/contentia-dev/contentia/commits/develop"><img src="https://img.shields.io/github/last-commit/contentia-dev/contentia/develop" alt="Last Commit"></a>
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/node-24.x-brightgreen" alt="Node.js">
-  <img src="https://img.shields.io/badge/pnpm-10.4.1-orange" alt="pnpm">
+  <img
+    src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcontentia-dev%2Fcontentia%2Fdevelop%2Fpackage.json&amp;query=%24.engines.node&amp;label=node&amp;color=brightgreen"
+    alt="Node.js"
+  >
+  <img
+    src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcontentia-dev%2Fcontentia%2Fdevelop%2Fpackage.json&amp;query=%24.packageManager&amp;label=package%20manager&amp;color=orange"
+    alt="pnpm"
+  >
   <a href="https://github.com/contentia-dev/contentia/network/dependencies"><img src="https://img.shields.io/librariesio/github/contentia-dev/contentia" alt="Dependencies"></a>
 </p>
 <p align="center">
@@ -37,7 +43,7 @@ swap storage backends without rewriting code.
 ## Installation
 
 ```bash
-npm install contentia@alpha
+npm install contentia
 ```
 
 ## Requirements
@@ -89,17 +95,19 @@ setup instructions.
 
 ## Contributing
 
+Use Node.js 24 and pnpm 12.23.0 for this checkout; the root `packageManager` field pins pnpm.
+
 See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ## Versions and upgrades
 
-Contentia is in alpha, and new versions are published under the `alpha` npm tag. It follows semantic
+Contentia is in alpha, and approved releases move the `latest` npm tag. It follows semantic
 versioning: until 1.0, a minor release or an alpha can include breaking changes, and the
 [changelog](./packages/contentia/CHANGELOG.md) lists each one with what to change. `contentia`,
 `@contentia/vite-plugin` and `@contentia/astro` are released together at the same version.
 
 This README follows the `develop` branch, which can be ahead of the latest release. The README on
-npm is the one that shipped with that version. Pin exact versions (`pnpm add -E contentia@alpha`),
+npm is the one that shipped with that version. Pin exact versions (`pnpm add -E contentia@latest`),
 commit your lockfile, and upgrade with the changelog open.
 
 Read the [roadmap](./ROADMAP.md), [security policy](./SECURITY.md) and
