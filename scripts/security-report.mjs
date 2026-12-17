@@ -105,7 +105,7 @@ async function gitleaks() {
     const args = [
       'git',
       '--gitleaks-ignore-path',
-      '.github/workflows/.gitleaksignore',
+      '.github/.gitleaksignore',
       '--no-banner',
       '--redact',
       '--report-format',

@@ -1,7 +1,7 @@
 name: Release
 
-# Stages the npm packages from main, with provenance. A maintainer reviews and
-# approves each staged version on npm with 2FA before it becomes installable.
+# Stages the npm packages from main, with provenance. A staged version is not
+# installable until it is approved on npm.
 #
 # Nothing is published unless the checks pass: the same format, lint,
 # typecheck, test and CLI smoke checks the husky hooks run, plus a gitleaks
@@ -10,7 +10,7 @@ name: Release
 # branch runs the checks and skips the publish.
 #
 # npm accepts the stage through trusted publishing (OIDC), so no npm token is
-# needed. See RELEASING.md for approval and GitHub release steps.
+# needed.
 on:
   push:
     branches: [ main ]
@@ -55,9 +55,9 @@ jobs:
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       # Every commit reachable from this one, not just the ones in this push:
       # the first push to main brings the whole history. Known false positives
-      # are listed by fingerprint in .github/workflows/.gitleaksignore.
+      # are listed by fingerprint in .github/.gitleaksignore.
       - name: Scan the history
-        run: gitleaks git --gitleaks-ignore-path=.github/workflows/.gitleaksignore --redact --verbose --no-banner --log-opts='--full-history
+        run: gitleaks git --gitleaks-ignore-path=.github/.gitleaksignore --redact --verbose --no-banner --log-opts='--full-history
           HEAD' .
 
   checks:
@@ -118,16 +118,3 @@ jobs:
         run: |
           pnpm -r --filter './packages/*' --filter @contentia/cli \
             stage publish --tag latest --access public
-      - name: Approval instructions
-        run: |
-          version=$(node -p "require('./packages/contentia/package.json').version")
-          {
-            echo "Review the staged packages on npm and approve them with 2FA."
-            echo "Staged tag: latest. No npm dist-tag permission is required."
-            if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-              echo "GitHub release tag v$version already exists."
-            else
-              echo "After approval, tag this commit to create the GitHub release:"
-              echo "git tag v$version $GITHUB_SHA && git push origin v$version"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
