@@ -22,10 +22,10 @@
     alt="Node.js"
   >
   <img
-    src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcontentia-dev%2Fcontentia%2Fdevelop%2Fpackage.json&amp;query=%24.packageManager&amp;label=package%20manager&amp;color=orange"
+    src="https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcontentia-dev%2Fcontentia%2Fdevelop%2Fpackage.json&amp;search=%22packageManager%22%5Cs%2A%3A%5Cs%2A%22pnpm%40%28%5B%5E%22%5D%2B%29%22&amp;replace=%241&amp;label=pnpm&amp;color=orange"
     alt="pnpm"
   >
-  <a href="https://github.com/contentia-dev/contentia/network/dependencies"><img src="https://img.shields.io/librariesio/github/contentia-dev/contentia" alt="Dependencies"></a>
+  <a href="https://github.com/contentia-dev/contentia/network/dependencies"><img src="https://img.shields.io/badge/dependencies-view-blue" alt="View dependencies"></a>
 </p>
 <p align="center">
   <a href="https://scorecard.dev/viewer/?uri=github.com/contentia-dev/contentia"><img src="https://api.scorecard.dev/projects/github.com/contentia-dev/contentia/badge" alt="OpenSSF Scorecard"></a>
