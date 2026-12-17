@@ -112,7 +112,7 @@ commit your lockfile, and upgrade with the changelog open.
 
 Read the [roadmap](./ROADMAP.md), [security policy](./SECURITY.md) and
 [contribution guide](./CONTRIBUTING.md) before adopting it. [RELEASING.md](./RELEASING.md) has the
-release steps.
+versioning rules.
 
 ## History
 
