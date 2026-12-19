@@ -49,7 +49,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Cache turbo build
-        uses: actions/cache@v6
+        uses: actions/cache@v6.1.0
         with:
           path: .turbo
           key: turbo-docs-${{ runner.os }}-${{ github.sha }}
